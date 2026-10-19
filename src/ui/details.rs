@@ -1,0 +1,1783 @@
+//! The details drawer that slides over the page from the right when an object is selected.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use base64::Engine;
+use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke};
+use kube::api::DynamicObject;
+use serde_json::Value;
+
+use super::{chips, kv, section, space};
+use crate::app::{Action, ClusterView, ObjRef};
+use crate::k8s::columns;
+use crate::k8s::conn::Connection;
+use crate::k8s::portforward::{Forward, Target};
+use crate::k8s::util::{self, Health, arr_at, str_at, varr, vi64, vstr};
+use crate::theme::Palette;
+
+#[derive(Default, PartialEq, Clone, Copy)]
+pub enum Tab {
+    #[default]
+    Overview,
+    /// The form for workloads; see [`super::configure`].
+    Configure,
+    Yaml,
+}
+
+#[derive(Default)]
+pub struct DetailsView {
+    pub tab: Tab,
+    /// Secret keys whose decoded value is shown.
+    pub revealed: BTreeSet<String>,
+    /// Every annotation is listed, not only the first few.
+    pub all_annotations: bool,
+    pub configure: Option<super::configure::Editor>,
+}
+
+/// The drawer is never narrower than this.
+const MIN_WIDTH: f32 = 400.0;
+/// How much of the page stays visible beside the widest drawer.
+const PAGE_PEEK: f32 = 160.0;
+/// Annotations shown before "Show all".
+const ANNOTATIONS_SHOWN: usize = 3;
+
+/// The drawer's area id. Its layer is rounded at the window corners with the rest of the page.
+pub fn area_id() -> egui::Id {
+    egui::Id::new("details-drawer")
+}
+
+/// The drawer floats over `area` (the page, below the top bar, down to the dock's top edge or
+/// beyond), so opening it never squeezes the list. Its left edge drags to resize; the width is
+/// remembered. Opening the logs or the YAML editor from here closes the drawer, so the dock is not
+/// left sharing the screen with it.
+pub fn drawer(
+    ctx: &egui::Context,
+    area: egui::Rect,
+    view: &mut ClusterView,
+    conn: &Arc<Connection>,
+    p: &Palette,
+    forwards: &[Forward],
+    actions: &mut Vec<Action>,
+) {
+    let Some(target) = view.details.clone() else { return };
+    let obj = conn
+        .store(&target.key)
+        .and_then(|s| s.get(&target.namespace, &target.name));
+
+    let id = area_id();
+    let width_id = id.with("width");
+    let max = (area.width() - PAGE_PEEK).max(MIN_WIDTH);
+    let width = ctx
+        .data_mut(|d| d.get_persisted::<f32>(width_id))
+        .unwrap_or((area.width() * 0.5).clamp(480.0, 720.0))
+        .clamp(MIN_WIDTH, max);
+    let rect = egui::Rect::from_min_max(egui::pos2(area.right() - width, area.top()), area.max);
+
+    egui::Area::new(id)
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let painter = ui.painter();
+            let shadow = egui::Shadow {
+                offset: [-4, 0],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if ui.visuals().dark_mode { 110 } else { 40 }),
+            };
+            painter.add(shadow.as_shape(rect, 0));
+            painter.rect_filled(rect, 0, p.panel);
+
+            let handle = egui::Rect::from_x_y_ranges((rect.left() - 4.0)..=(rect.left() + 4.0), rect.y_range());
+            let resize = ui.interact(handle, id.with("resize"), egui::Sense::drag());
+            if resize.dragged() {
+                let width = (width - resize.drag_delta().x).clamp(MIN_WIDTH, max);
+                ctx.data_mut(|d| d.insert_persisted(width_id, width));
+            }
+            let active = resize.hovered() || resize.dragged();
+            if active {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            painter.vline(
+                rect.left() + 0.5,
+                rect.y_range(),
+                if active {
+                    Stroke::new(2.0, p.accent)
+                } else {
+                    Stroke::new(1.0, p.border)
+                },
+            );
+
+            let before = actions.len();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.set_clip_rect(rect);
+                contents(ui, view, conn, &target, obj, p, forwards, actions);
+            });
+            // The logs or YAML open in the dock, so the drawer gives way to it.
+            let opens_dock = actions[before..]
+                .iter()
+                .any(|a| matches!(a, Action::OpenLogs { .. } | Action::Edit(_)));
+            if opens_dock {
+                actions.push(Action::CloseDetails);
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contents(
+    ui: &mut egui::Ui,
+    view: &mut ClusterView,
+    conn: &Arc<Connection>,
+    target: &ObjRef,
+    obj: Option<Arc<DynamicObject>>,
+    p: &Palette,
+    forwards: &[Forward],
+    actions: &mut Vec<Action>,
+) {
+    let configurable = super::configure::supports(conn, &target.key);
+    if !configurable && view.details_view.tab == Tab::Configure {
+        view.details_view.tab = Tab::Overview;
+    }
+    header(
+        ui,
+        conn,
+        target,
+        obj.as_deref(),
+        configurable,
+        &mut view.details_view.tab,
+        p,
+        actions,
+    );
+    let Some(obj) = obj else {
+        ui.add_space(30.0);
+        super::empty(
+            ui,
+            "Object not found",
+            "It may have been deleted, or the list is still loading.",
+            p,
+        );
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let mut tabs = vec![(Tab::Overview, "Overview")];
+        if configurable {
+            tabs.push((Tab::Configure, "Configure"));
+        }
+        tabs.push((Tab::Yaml, "YAML"));
+        for (tab, label) in tabs {
+            if super::tab(ui, label, view.details_view.tab == tab, p).clicked() {
+                view.details_view.tab = tab;
+            }
+        }
+    });
+    let line = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(line.x_range(), line.top(), Stroke::new(1.0, p.border));
+
+    if view.details_view.tab == Tab::Configure {
+        let editor = view
+            .details_view
+            .configure
+            .get_or_insert_with(|| super::configure::Editor::new(&target.key, &obj));
+        super::configure::show(ui, editor, target, &obj, p, actions);
+        return;
+    }
+
+    // Wrap text at the drawer's width; only unbreakable content scrolls sideways.
+    let width = ui.available_width();
+    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(width);
+        egui::Frame::new()
+            .inner_margin(Margin {
+                left: space::L as i8,
+                right: space::L as i8,
+                top: space::S as i8,
+                bottom: space::L as i8,
+            })
+            .show(ui, |ui| match view.details_view.tab {
+                Tab::Overview => {
+                    // Pods and workloads open on a summary of their state; metadata comes after.
+                    let summary_first = matches!(target.key.as_str(), "Pod") || is_workload(&target.key);
+                    if !summary_first {
+                        metadata(ui, view, conn, &obj, p, actions);
+                    }
+                    specifics(ui, view, conn, target, &obj, p, forwards, actions);
+                    if summary_first {
+                        metadata(ui, view, conn, &obj, p, actions);
+                    }
+                    events(ui, conn, &obj, p);
+                }
+                Tab::Configure => {}
+                Tab::Yaml => {
+                    let mut yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| &i.resource));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut yaml)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .interactive(true),
+                    );
+                }
+            });
+    });
+}
+
+fn is_workload(key: &str) -> bool {
+    matches!(
+        key,
+        "Deployment.apps"
+            | "StatefulSet.apps"
+            | "DaemonSet.apps"
+            | "ReplicaSet.apps"
+            | "ReplicationController"
+            | "Job.batch"
+    )
+}
+
+/// Drawer header: kind badge, name, namespace and age, status, and the main actions as buttons.
+#[allow(clippy::too_many_arguments)]
+fn header(
+    ui: &mut egui::Ui,
+    conn: &Arc<Connection>,
+    target: &ObjRef,
+    obj: Option<&DynamicObject>,
+    configurable: bool,
+    tab: &mut Tab,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    egui::Frame::new()
+        .inner_margin(Margin {
+            left: 18,
+            right: 14,
+            top: 14,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let kind = target.key.split('.').next().unwrap_or("");
+                super::pill(ui, kind, p.accent, p);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if super::icon_button(ui, "🗙", "Close (Esc)", p).clicked() {
+                        actions.push(Action::CloseDetails);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(&target.name).size(19.0).strong()).truncate());
+            let Some(obj) = obj else { return };
+            ui.horizontal(|ui| {
+                let mut meta = Vec::new();
+                if !target.namespace.is_empty() {
+                    meta.push(format!("▣ {}", target.namespace));
+                }
+                meta.push(format!("created {} ago", util::age(obj)));
+                ui.label(RichText::new(meta.join("   ·   ")).color(p.muted).size(12.5));
+                let status = match target.key.as_str() {
+                    "Pod" => Some(util::pod_status(obj)),
+                    "Node" => Some(columns::node_status(obj)),
+                    _ => None,
+                };
+                if let Some(status) = status {
+                    ui.add_space(6.0);
+                    super::pill(ui, &status, p.health(util::status_health(&status)), p);
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if target.key == "Pod" {
+                    if super::tool_button(ui, ">_  Shell", p).clicked() {
+                        actions.push(Action::OpenShell {
+                            namespace: target.namespace.clone(),
+                            pod: target.name.clone(),
+                            container: None,
+                        });
+                    }
+                    if super::tool_button(ui, "☰  Logs", p).clicked() {
+                        actions.push(Action::OpenLogs {
+                            namespace: target.namespace.clone(),
+                            pod: target.name.clone(),
+                            container: None,
+                        });
+                    }
+                }
+                // Workloads edit in the Configure form; YAML stays one click away under More.
+                if configurable {
+                    if super::tool_button(ui, "🖊  Edit", p)
+                        .on_hover_text("Change replicas, images, environment and resources")
+                        .clicked()
+                    {
+                        *tab = Tab::Configure;
+                    }
+                } else if super::tool_button(ui, "🖊  Edit", p).clicked() {
+                    actions.push(Action::Edit(target.clone()));
+                }
+                super::menu_button(ui, "More", p, |ui| {
+                    super::list::object_menu(ui, conn, &target.key, obj, actions);
+                });
+            });
+        });
+}
+
+/// Maps an owner reference kind to its kind key, for clickable "Controlled By" links.
+fn owner_key(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "ReplicaSet" => "ReplicaSet.apps",
+        "Deployment" => "Deployment.apps",
+        "StatefulSet" => "StatefulSet.apps",
+        "DaemonSet" => "DaemonSet.apps",
+        "Job" => "Job.batch",
+        "CronJob" => "CronJob.batch",
+        "ReplicationController" => "ReplicationController",
+        "Node" => "Node",
+        _ => return None,
+    })
+}
+
+fn link(ui: &mut egui::Ui, text: &str, p: &Palette) -> bool {
+    ui.add(egui::Label::new(RichText::new(text).color(p.accent)).sense(egui::Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// One figure in a [`stats`] strip: a small caption over a value, optionally a link.
+struct Stat {
+    label: &'static str,
+    value: String,
+    color: Option<Color32>,
+    link: Option<Action>,
+}
+
+impl Stat {
+    fn new(label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label,
+            value: value.into(),
+            color: None,
+            link: None,
+        }
+    }
+
+    fn color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    fn link(mut self, action: Action) -> Self {
+        self.link = Some(action);
+        self
+    }
+}
+
+/// A panel of key figures in a grid, two to four to a row depending on the drawer's width.
+fn stats(ui: &mut egui::Ui, items: Vec<Stat>, p: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(space::S);
+    egui::Frame::new()
+        .fill(p.tint(p.text, p.panel, 0.03))
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::L)
+        .inner_margin(super::margin_xy(space::L, space::M))
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            let columns = ((width / 112.0).floor() as usize).clamp(2, 4);
+            let gap = space::M;
+            let cell = (width - gap * (columns - 1) as f32) / columns as f32;
+            ui.spacing_mut().item_spacing = egui::vec2(gap, space::M);
+            for row in items.chunks(columns) {
+                ui.horizontal_top(|ui| {
+                    for stat in row {
+                        ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(cell);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(stat.label.to_uppercase())
+                                        .size(10.5)
+                                        .strong()
+                                        .extra_letter_spacing(0.5)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            );
+                            let value = if stat.value.is_empty() { "–" } else { &stat.value };
+                            let color = match (&stat.link, stat.color) {
+                                (Some(_), _) => p.accent,
+                                (None, Some(c)) => c,
+                                (None, None) => p.text,
+                            };
+                            let text = RichText::new(value).size(14.0).color(color);
+                            match &stat.link {
+                                Some(action) => {
+                                    let r = ui
+                                        .add(egui::Label::new(text).truncate().sense(egui::Sense::click()))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if r.clicked() {
+                                        actions.push(action.clone());
+                                    }
+                                }
+                                None => {
+                                    ui.add(egui::Label::new(text).truncate());
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        });
+}
+
+fn metadata(
+    ui: &mut egui::Ui,
+    view: &mut ClusterView,
+    conn: &Connection,
+    obj: &DynamicObject,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let meta = &obj.metadata;
+    section(ui, "Metadata", p);
+    super::rows(ui, |ui| {
+        if let Some(created) = &meta.creation_timestamp {
+            kv(ui, "Created", format!("{} ago ({})", util::age(obj), created.0), p);
+        }
+        if !util::namespace(obj).is_empty() {
+            super::kv_row(ui, "Namespace", p, |ui| {
+                if link(ui, util::namespace(obj), p) {
+                    actions.push(Action::Select(ObjRef::new("Namespace", "", util::namespace(obj))));
+                }
+            });
+        }
+        if let Some(owners) = &meta.owner_references
+            && !owners.is_empty()
+        {
+            super::kv_row(ui, "Controlled By", p, |ui| {
+                ui.vertical(|ui| {
+                    for owner in owners {
+                        let text = format!("{} {}", owner.kind, owner.name);
+                        match owner_key(&owner.kind).filter(|k| conn.resource(k).is_some()) {
+                            Some(k) => {
+                                if link(ui, &text, p) {
+                                    actions.push(Action::Select(ObjRef::new(k, util::namespace(obj), &owner.name)));
+                                }
+                            }
+                            None => {
+                                ui.label(text);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(labels) = &meta.labels
+            && !labels.is_empty()
+        {
+            super::kv_row(ui, "Labels", p, |ui| {
+                let items: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                chips(ui, items.iter().map(String::as_str), p.muted);
+            });
+        }
+        if let Some(annotations) = &meta.annotations {
+            let items: Vec<String> = annotations
+                .iter()
+                .filter(|(k, _)| *k != "kubectl.kubernetes.io/last-applied-configuration")
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            if !items.is_empty() {
+                super::kv_row(ui, "Annotations", p, |ui| {
+                    let all = view.details_view.all_annotations || items.len() <= ANNOTATIONS_SHOWN + 1;
+                    let shown = if all { items.len() } else { ANNOTATIONS_SHOWN };
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for item in &items[..shown] {
+                            annotation(ui, item, p);
+                        }
+                        if items.len() > ANNOTATIONS_SHOWN + 1 {
+                            let label = if all {
+                                "Show fewer".to_string()
+                            } else {
+                                format!("Show all {}", items.len())
+                            };
+                            if link(ui, &label, p) {
+                                view.details_view.all_annotations = !view.details_view.all_annotations;
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if let Some(finalizers) = &meta.finalizers
+            && !finalizers.is_empty()
+        {
+            super::kv_row(ui, "Finalizers", p, |ui| {
+                chips(ui, finalizers.iter().map(String::as_str), p.muted);
+            });
+        }
+    });
+}
+
+/// One annotation on its own line: the key muted, the value after it, cut to one line. Hovering
+/// shows the whole value and clicking copies it.
+fn annotation(ui: &mut egui::Ui, item: &str, p: &Palette) {
+    let (key, value) = item.split_once('=').unwrap_or((item, ""));
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(12.0);
+    job.append(&format!("{key}="), 0.0, egui::TextFormat::simple(font.clone(), p.muted));
+    job.append(value, 0.0, egui::TextFormat::simple(font, p.text));
+    let response = ui
+        .add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{item}\n\nClick to copy"));
+    if response.clicked() {
+        ui.ctx().copy_text(item.to_string());
+    }
+}
+
+/// Status conditions as rows: a dot for how it reads, the type, and how long it has held.
+fn conditions(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
+    let conds = arr_at(obj, "/status/conditions");
+    if conds.is_empty() {
+        return;
+    }
+    section(ui, "Conditions", p);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for c in conds {
+            let ty = vstr(c, "/type");
+            let ok = vstr(c, "/status") == "True";
+            let negative = matches!(
+                ty,
+                "MemoryPressure" | "DiskPressure" | "PIDPressure" | "NetworkUnavailable" | "Failed" | "ReplicaFailure"
+            );
+            let color = if ok != negative {
+                p.ok
+            } else if ok {
+                p.error
+            } else {
+                p.muted
+            };
+            let response = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    super::dot(ui, color);
+                    ui.label(RichText::new(ty).color(p.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let since = vstr(c, "/lastTransitionTime");
+                        let status = vstr(c, "/status");
+                        let text = if since.is_empty() {
+                            status.to_string()
+                        } else {
+                            format!("{status} · {} ago", util::ago(since))
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(p.muted));
+                    });
+                })
+                .response;
+            let why = [vstr(c, "/reason"), vstr(c, "/message")]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !why.is_empty() {
+                response.on_hover_text(why);
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn specifics(
+    ui: &mut egui::Ui,
+    view: &mut ClusterView,
+    conn: &Arc<Connection>,
+    target: &ObjRef,
+    obj: &DynamicObject,
+    p: &Palette,
+    forwards: &[Forward],
+    actions: &mut Vec<Action>,
+) {
+    let key = target.key.as_str();
+    match key {
+        "Pod" => pod(ui, conn, obj, p, forwards, actions),
+        "CronJob.batch" => cronjob(ui, conn, obj, p, actions),
+        "Service" => service(ui, conn, obj, p, forwards, actions),
+        "Node" => node(ui, conn, obj, p, actions),
+        "ConfigMap" => config_map(ui, obj, p),
+        "Secret" => secret(ui, view, obj, p),
+        "Ingress.networking.k8s.io" => ingress(ui, obj, p, actions),
+        "Event" => event(ui, obj, p),
+        "PersistentVolumeClaim" | "PersistentVolume" => volume(ui, obj, p),
+        _ if is_workload(key) => workload(ui, conn, key, obj, p, actions),
+        _ => {
+            if let Some(Value::Object(_)) = obj.data.get("status") {
+                conditions(ui, obj, p);
+            }
+        }
+    }
+}
+
+fn pod(
+    ui: &mut egui::Ui,
+    conn: &Arc<Connection>,
+    obj: &DynamicObject,
+    p: &Palette,
+    forwards: &[Forward],
+    actions: &mut Vec<Action>,
+) {
+    let summary = util::pod_summary(obj);
+    let status = util::pod_status(obj);
+    let node = str_at(obj, "/spec/nodeName");
+    let ips: Vec<&str> = arr_at(obj, "/status/podIPs").iter().map(|i| vstr(i, "/ip")).collect();
+    let mut node_stat = Stat::new("Node", node);
+    if !node.is_empty() {
+        node_stat = node_stat.link(Action::Select(ObjRef::new("Node", "", node)));
+    }
+    let ready_color = if summary.ready == summary.total {
+        p.ok
+    } else {
+        p.warning
+    };
+    let restarts_color = if summary.restarts > 0 { p.warning } else { p.text };
+    stats(
+        ui,
+        vec![
+            Stat::new("Status", &status).color(p.health(util::status_health(&status))),
+            Stat::new("Ready", format!("{}/{}", summary.ready, summary.total)).color(ready_color),
+            Stat::new("Restarts", summary.restarts.to_string()).color(restarts_color),
+            Stat::new("Age", util::age(obj)),
+            node_stat,
+            Stat::new("Pod IP", ips.join(", ")),
+            Stat::new("QoS", str_at(obj, "/status/qosClass")),
+            Stat::new("Service Account", str_at(obj, "/spec/serviceAccountName")),
+        ],
+        p,
+        actions,
+    );
+
+    let usage = conn
+        .metrics
+        .read()
+        .unwrap()
+        .pods
+        .get(&(util::namespace(obj).into(), util::name(obj).into()))
+        .cloned();
+    if let Some(u) = usage {
+        section(ui, "Usage", p);
+        let cpu = (
+            util::pod_resource(obj, "requests", "cpu"),
+            util::pod_resource(obj, "limits", "cpu"),
+        );
+        let mem = (
+            util::pod_resource(obj, "requests", "memory"),
+            util::pod_resource(obj, "limits", "memory"),
+        );
+        usage_bar(ui, "CPU", u.cpu, cpu, util::fmt_cpu, p.accent, p);
+        ui.add_space(space::S);
+        usage_bar(ui, "Memory", u.memory, mem, util::fmt_bytes, p.ok, p);
+    }
+
+    let ns = util::namespace(obj).to_string();
+    let pod_name = util::name(obj).to_string();
+    for (title, spec_ptr, status_ptr) in [
+        (
+            "Init Containers",
+            "/spec/initContainers",
+            "/status/initContainerStatuses",
+        ),
+        ("Containers", "/spec/containers", "/status/containerStatuses"),
+    ] {
+        let specs = arr_at(obj, spec_ptr);
+        if specs.is_empty() {
+            continue;
+        }
+        section(ui, &format!("{title} ({})", specs.len()), p);
+        for c in specs {
+            let st = arr_at(obj, status_ptr)
+                .iter()
+                .find(|s| vstr(s, "/name") == vstr(c, "/name"));
+            container(
+                ui,
+                conn,
+                c,
+                st,
+                title == "Containers",
+                &ns,
+                &pod_name,
+                p,
+                forwards,
+                actions,
+            );
+            ui.add_space(space::S);
+        }
+    }
+
+    conditions(ui, obj, p);
+
+    let tolerations: Vec<String> = arr_at(obj, "/spec/tolerations")
+        .iter()
+        .map(|t| {
+            let key = vstr(t, "/key");
+            let key = if key.is_empty() { "*" } else { key };
+            let rule = match vstr(t, "/operator") {
+                "Exists" => key.to_string(),
+                _ => format!("{key}={}", vstr(t, "/value")),
+            };
+            match vstr(t, "/effect") {
+                "" => rule,
+                effect => format!("{rule}:{effect}"),
+            }
+        })
+        .collect();
+    let selector = util::selector_text(util::get(obj, "/spec/nodeSelector"));
+    section(ui, "Scheduling", p);
+    super::rows(ui, |ui| {
+        let pc = str_at(obj, "/spec/priorityClassName");
+        if !pc.is_empty() {
+            kv(ui, "Priority Class", pc, p);
+        }
+        kv(ui, "Restart Policy", str_at(obj, "/spec/restartPolicy"), p);
+        let host = str_at(obj, "/status/hostIP");
+        if !host.is_empty() {
+            kv(ui, "Host IP", host, p);
+        }
+        if !selector.is_empty() {
+            super::kv_row(ui, "Node Selector", p, |ui| {
+                chips(ui, selector.split(", "), p.muted);
+            });
+        }
+        if !tolerations.is_empty() {
+            super::kv_row(ui, "Tolerations", p, |ui| {
+                chips(ui, tolerations.iter().map(String::as_str), p.muted);
+            });
+        }
+    });
+
+    let volumes = arr_at(obj, "/spec/volumes");
+    if !volumes.is_empty() {
+        section(ui, &format!("Volumes ({})", volumes.len()), p);
+        super::rows(ui, |ui| {
+            for v in volumes {
+                let kind = v
+                    .as_object()
+                    .and_then(|m| m.keys().find(|k| *k != "name").cloned())
+                    .unwrap_or_default();
+                let detail = match kind.as_str() {
+                    "configMap" => vstr(v, "/configMap/name").to_string(),
+                    "secret" => vstr(v, "/secret/secretName").to_string(),
+                    "persistentVolumeClaim" => vstr(v, "/persistentVolumeClaim/claimName").to_string(),
+                    "hostPath" => vstr(v, "/hostPath/path").to_string(),
+                    _ => String::new(),
+                };
+                super::kv_row(ui, vstr(v, "/name"), p, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        super::tag(ui, &kind, p.muted, p);
+                        ui.label(detail);
+                    });
+                });
+            }
+        });
+    }
+}
+
+/// Usage against the request and limit: a bar scaled to the limit (or the request without one),
+/// with the figures beside the caption.
+fn usage_bar(
+    ui: &mut egui::Ui,
+    label: &str,
+    used: f64,
+    (request, limit): (f64, f64),
+    fmt: fn(f64) -> String,
+    color: Color32,
+    p: &Palette,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut parts = Vec::new();
+            if request > 0.0 {
+                parts.push(format!("request {}", fmt(request)));
+            }
+            if limit > 0.0 {
+                parts.push(format!("limit {}", fmt(limit)));
+            }
+            if !parts.is_empty() {
+                ui.label(RichText::new(parts.join(" · ")).size(12.0).color(p.muted));
+            }
+            ui.label(RichText::new(fmt(used)).strong().color(p.text));
+        });
+    });
+    let scale = if limit > 0.0 { limit } else { request };
+    let fraction = if scale > 0.0 { (used / scale) as f32 } else { 0.0 };
+    let color = if limit > 0.0 && fraction > 0.9 {
+        p.warning
+    } else {
+        color
+    };
+    super::bar(ui, fraction, color, p);
+}
+
+/// One container as a card: name and state, image, then ports, resources, probes, environment
+/// and mounts, each only when set.
+#[allow(clippy::too_many_arguments)]
+fn container(
+    ui: &mut egui::Ui,
+    conn: &Arc<Connection>,
+    c: &Value,
+    st: Option<&Value>,
+    main: bool,
+    ns: &str,
+    pod_name: &str,
+    p: &Palette,
+    forwards: &[Forward],
+    actions: &mut Vec<Action>,
+) {
+    let name = vstr(c, "/name");
+    let (state, health) = container_state(st);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::L)
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                ui.label(RichText::new(name).size(14.0).strong());
+                super::pill(ui, &state, p.health(health), p);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if super::small_button(ui, "Logs", p).clicked() {
+                        actions.push(Action::OpenLogs {
+                            namespace: ns.into(),
+                            pod: pod_name.into(),
+                            container: Some(name.into()),
+                        });
+                    }
+                    if main && super::small_button(ui, "Shell", p).clicked() {
+                        actions.push(Action::OpenShell {
+                            namespace: ns.into(),
+                            pod: pod_name.into(),
+                            container: Some(name.into()),
+                        });
+                    }
+                });
+            });
+            ui.add_space(space::S);
+            // The image on its own line in a code well, since it is the longest and most copied value.
+            let image = vstr(c, "/image");
+            egui::Frame::new()
+                .fill(p.tint(p.text, p.card, 0.04))
+                .corner_radius(super::radius::S)
+                .inner_margin(super::margin_xy(space::S, 5.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let r = ui
+                        .add(
+                            egui::Label::new(RichText::new(image).monospace().size(12.0).color(p.text))
+                                .wrap()
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to copy");
+                    if r.clicked() {
+                        ui.ctx().copy_text(image.to_string());
+                    }
+                });
+            ui.add_space(space::S);
+
+            super::rows(ui, |ui| {
+                if let Some(st) = st {
+                    let restarts = vi64(st, "/restartCount").unwrap_or(0);
+                    if restarts > 0 {
+                        let last = vstr(st, "/lastState/terminated/reason");
+                        let text = if last.is_empty() {
+                            restarts.to_string()
+                        } else {
+                            format!("{restarts} (last: {last})")
+                        };
+                        kv(ui, "Restarts", RichText::new(text).color(p.warning), p);
+                    }
+                }
+                let ports = varr(c, "/ports");
+                if !ports.is_empty() {
+                    super::kv_row(ui, "Ports", p, |ui| {
+                        ui.vertical(|ui| {
+                            for port in ports {
+                                let n = vi64(port, "/containerPort").unwrap_or(0) as u16;
+                                ui.horizontal(|ui| {
+                                    let pname = vstr(port, "/name");
+                                    let proto = vstr(port, "/protocol");
+                                    let proto = if proto.is_empty() { "TCP" } else { proto };
+                                    let text = if pname.is_empty() {
+                                        format!("{n}/{proto}")
+                                    } else {
+                                        format!("{pname}  {n}/{proto}")
+                                    };
+                                    ui.label(text);
+                                    forward_button(
+                                        ui,
+                                        Target::Pod,
+                                        ns,
+                                        pod_name,
+                                        n,
+                                        forwards,
+                                        &conn.entry.id,
+                                        p,
+                                        actions,
+                                    );
+                                });
+                            }
+                        });
+                    });
+                }
+                let res = |field: &str| {
+                    let cpu = vstr(c, &format!("/resources/{field}/cpu"));
+                    let mem = vstr(c, &format!("/resources/{field}/memory"));
+                    match (cpu.is_empty(), mem.is_empty()) {
+                        (true, true) => String::new(),
+                        _ => format!(
+                            "CPU {}  ·  Memory {}",
+                            if cpu.is_empty() { "–" } else { cpu },
+                            if mem.is_empty() { "–" } else { mem }
+                        ),
+                    }
+                };
+                let (req, lim) = (res("requests"), res("limits"));
+                if !req.is_empty() {
+                    kv(ui, "Requests", req, p);
+                }
+                if !lim.is_empty() {
+                    kv(ui, "Limits", lim, p);
+                }
+                for (label, ptr) in [
+                    ("Liveness", "/livenessProbe"),
+                    ("Readiness", "/readinessProbe"),
+                    ("Startup", "/startupProbe"),
+                ] {
+                    if let Some(probe) = c.pointer(ptr) {
+                        let (how, timing) = probe_text(probe);
+                        super::kv_row(ui, label, p, |ui| {
+                            ui.add(egui::Label::new(RichText::new(how).monospace().size(12.0)).wrap());
+                            ui.label(RichText::new(timing).size(12.0).color(p.muted));
+                        });
+                    }
+                }
+            });
+
+            let env = varr(c, "/env");
+            if !env.is_empty() {
+                ui.add_space(space::S);
+                fold(
+                    ui,
+                    (name, "env"),
+                    &format!("Environment ({})", env.len()),
+                    env.len() <= 8,
+                    p,
+                    |ui| {
+                        pairs(ui, p, env.iter().map(|e| (vstr(e, "/name").to_string(), env_value(e))));
+                    },
+                );
+            }
+            let mounts = varr(c, "/volumeMounts");
+            if !mounts.is_empty() {
+                ui.add_space(space::XS);
+                fold(
+                    ui,
+                    (name, "mounts"),
+                    &format!("Mounts ({})", mounts.len()),
+                    mounts.len() <= 4,
+                    p,
+                    |ui| {
+                        pairs(
+                            ui,
+                            p,
+                            mounts.iter().map(|m| {
+                                let ro = m.get("readOnly").and_then(Value::as_bool) == Some(true);
+                                let sub = vstr(m, "/subPath");
+                                let mut from = vstr(m, "/name").to_string();
+                                if !sub.is_empty() {
+                                    from = format!("{from}/{sub}");
+                                }
+                                if ro {
+                                    from.push_str("  (read-only)");
+                                }
+                                (vstr(m, "/mountPath").to_string(), EnvValue::Plain(from))
+                            }),
+                        );
+                    },
+                );
+            }
+        });
+}
+
+/// A value in a [`pairs`] list: literal text, or a reference shown in the accent colour.
+enum EnvValue {
+    Plain(String),
+    Reference(String),
+}
+
+fn env_value(e: &Value) -> EnvValue {
+    if let Some(v) = e.get("value").and_then(Value::as_str) {
+        return EnvValue::Plain(v.to_string());
+    }
+    let reference = if let Some(r) = e.pointer("/valueFrom/secretKeyRef") {
+        format!("secret {} › {}", vstr(r, "/name"), vstr(r, "/key"))
+    } else if let Some(r) = e.pointer("/valueFrom/configMapKeyRef") {
+        format!("config map {} › {}", vstr(r, "/name"), vstr(r, "/key"))
+    } else if let Some(r) = e.pointer("/valueFrom/fieldRef") {
+        format!("field {}", vstr(r, "/fieldPath"))
+    } else if let Some(r) = e.pointer("/valueFrom/resourceFieldRef") {
+        format!("resource {}", vstr(r, "/resource"))
+    } else {
+        String::new()
+    };
+    if reference.is_empty() {
+        EnvValue::Plain(String::new())
+    } else {
+        EnvValue::Reference(reference)
+    }
+}
+
+/// A collapsible block inside a card, with a quiet header.
+fn fold(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    open: bool,
+    p: &Palette,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(RichText::new(title).color(p.muted).size(12.5).strong())
+        .id_salt(id)
+        .default_open(open)
+        .show_unindented(ui, |ui| {
+            ui.add_space(space::XS);
+            add(ui);
+        });
+}
+
+/// Name/value lines in monospace: names in a column sized to the longest (within reason), values
+/// wrapping beside them.
+fn pairs(ui: &mut egui::Ui, p: &Palette, items: impl Iterator<Item = (String, EnvValue)>) {
+    let items: Vec<(String, EnvValue)> = items.collect();
+    let font = egui::FontId::monospace(12.0);
+    let widest = items
+        .iter()
+        .map(|(k, _)| ui.painter().layout_no_wrap(k.clone(), font.clone(), p.muted).size().x)
+        .fold(0.0, f32::max);
+    let key_width = widest.clamp(80.0, ui.available_width() * 0.45) + space::M;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (key, value) in &items {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(egui::vec2(key_width, 16.0), Layout::left_to_right(Align::Min), |ui| {
+                    ui.set_width(key_width);
+                    ui.add(egui::Label::new(RichText::new(key).font(font.clone()).color(p.muted)).truncate())
+                        .on_hover_text(key);
+                });
+                let text = match value {
+                    EnvValue::Plain(v) => RichText::new(v).font(font.clone()).color(p.text),
+                    EnvValue::Reference(r) => RichText::new(r).font(font.clone()).color(p.accent),
+                };
+                ui.add(egui::Label::new(text).wrap());
+            });
+        }
+    });
+}
+
+/// How a probe checks the container, and its timing, as two short lines.
+fn probe_text(probe: &Value) -> (String, String) {
+    let port = |v: &Value| {
+        v.get("port")
+            .map(|p| p.to_string().trim_matches('"').to_string())
+            .unwrap_or_default()
+    };
+    let how = if let Some(h) = probe.get("httpGet") {
+        let scheme = vstr(h, "/scheme");
+        let scheme = if scheme.is_empty() { "HTTP" } else { scheme };
+        format!("{scheme} GET :{}{}", port(h), vstr(h, "/path"))
+    } else if let Some(t) = probe.get("tcpSocket") {
+        format!("TCP :{}", port(t))
+    } else if let Some(e) = probe.get("exec") {
+        let cmd: Vec<&str> = varr(e, "/command").iter().filter_map(Value::as_str).collect();
+        format!("exec {}", cmd.join(" "))
+    } else if let Some(g) = probe.get("grpc") {
+        format!("gRPC :{}", port(g))
+    } else {
+        "custom".into()
+    };
+    let timing = format!(
+        "every {}s · timeout {}s · delay {}s · fails after {}",
+        vi64(probe, "/periodSeconds").unwrap_or(10),
+        vi64(probe, "/timeoutSeconds").unwrap_or(1),
+        vi64(probe, "/initialDelaySeconds").unwrap_or(0),
+        vi64(probe, "/failureThreshold").unwrap_or(3),
+    );
+    (how, timing)
+}
+
+fn container_state(st: Option<&Value>) -> (String, Health) {
+    let Some(st) = st else {
+        return ("waiting".into(), Health::Pending);
+    };
+    if st.pointer("/state/running").is_some() {
+        let ready = st.get("ready").and_then(Value::as_bool) == Some(true);
+        return (
+            if ready {
+                "running, ready".into()
+            } else {
+                "running".into()
+            },
+            if ready { Health::Ok } else { Health::Pending },
+        );
+    }
+    if let Some(w) = st.pointer("/state/waiting") {
+        let reason = vstr(w, "/reason");
+        let health = if reason.contains("BackOff") || reason.contains("Err") {
+            Health::Error
+        } else {
+            Health::Pending
+        };
+        return (format!("waiting: {reason}"), health);
+    }
+    if let Some(t) = st.pointer("/state/terminated") {
+        let code = vi64(t, "/exitCode").unwrap_or(0);
+        return (
+            format!("terminated: {} (exit {code})", vstr(t, "/reason")),
+            if code == 0 { Health::Neutral } else { Health::Error },
+        );
+    }
+    ("unknown".into(), Health::Warning)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_button(
+    ui: &mut egui::Ui,
+    target: Target,
+    ns: &str,
+    name: &str,
+    port: u16,
+    forwards: &[Forward],
+    cluster: &str,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let active = forwards.iter().position(|f| {
+        f.cluster_id == cluster && f.target == target && f.namespace == ns && f.name == name && f.remote_port == port
+    });
+    match active {
+        Some(i) => {
+            let url = forwards[i].url();
+            if link(ui, &url, p) {
+                actions.push(Action::OpenUrl(url));
+            }
+            if super::small_button(ui, "Stop", p).clicked() {
+                actions.push(Action::StopForward(i));
+            }
+        }
+        None => {
+            if super::small_button(ui, "Forward…", p).clicked() {
+                actions.push(Action::ForwardDialog {
+                    target,
+                    namespace: ns.into(),
+                    name: name.into(),
+                    port,
+                });
+            }
+        }
+    }
+}
+
+/// Pods in `ns` whose labels match a workload's selector.
+fn matching_pods(conn: &Connection, ns: &str, selector: &Value) -> Vec<Arc<DynamicObject>> {
+    conn.store("Pod")
+        .map(|s| s.list())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pod| util::namespace(pod) == ns && util::selector_matches(selector, pod))
+        .collect()
+}
+
+fn pod_table(ui: &mut egui::Ui, pods: &[Arc<DynamicObject>], p: &Palette, actions: &mut Vec<Action>) {
+    section(ui, &format!("Pods ({})", pods.len()), p);
+    if pods.is_empty() {
+        ui.label(RichText::new("No pods").color(p.muted));
+        return;
+    }
+    let headers = [
+        ("Name", None),
+        ("Node", Some(110.0)),
+        ("Age", Some(60.0)),
+        ("Status", Some(150.0)),
+    ];
+    super::data_table(ui, "pods", &headers, pods.len(), p, |ui, row, column| {
+        let pod = &pods[row];
+        match column {
+            0 => {
+                if super::link(ui, util::name(pod), p) {
+                    actions.push(Action::Select(ObjRef::new(
+                        "Pod",
+                        util::namespace(pod),
+                        util::name(pod),
+                    )));
+                }
+            }
+            1 => {
+                ui.label(RichText::new(str_at(pod, "/spec/nodeName")).color(p.muted));
+            }
+            2 => {
+                ui.label(RichText::new(util::age(pod)).color(p.muted));
+            }
+            _ => {
+                let s = util::pod_status(pod);
+                super::pill(ui, &s, p.health(util::status_health(&s)), p);
+            }
+        }
+    });
+}
+
+fn workload(
+    ui: &mut egui::Ui,
+    conn: &Connection,
+    key: &str,
+    obj: &DynamicObject,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let n = |ptr: &str| util::i64_at(obj, ptr).unwrap_or(0);
+    let ratio = |ready: i64, want: i64| {
+        let color = if ready >= want { p.ok } else { p.warning };
+        Stat::new("Ready", format!("{ready}/{want}")).color(color)
+    };
+    let figures = match key {
+        "DaemonSet.apps" => vec![
+            ratio(n("/status/numberReady"), n("/status/desiredNumberScheduled")),
+            Stat::new("Up to date", n("/status/updatedNumberScheduled").to_string()),
+            Stat::new("Available", n("/status/numberAvailable").to_string()),
+            Stat::new("Age", util::age(obj)),
+        ],
+        "Job.batch" => {
+            let failed = n("/status/failed");
+            vec![
+                Stat::new(
+                    "Completions",
+                    format!(
+                        "{}/{}",
+                        n("/status/succeeded"),
+                        util::i64_at(obj, "/spec/completions").unwrap_or(1)
+                    ),
+                ),
+                Stat::new("Active", n("/status/active").to_string()),
+                Stat::new("Failed", failed.to_string()).color(if failed > 0 { p.error } else { p.text }),
+                Stat::new("Age", util::age(obj)),
+            ]
+        }
+        _ => {
+            let want = util::i64_at(obj, "/spec/replicas").unwrap_or(1);
+            vec![
+                ratio(n("/status/readyReplicas"), want),
+                Stat::new("Up to date", n("/status/updatedReplicas").to_string()),
+                Stat::new("Available", n("/status/availableReplicas").to_string()),
+                Stat::new("Age", util::age(obj)),
+            ]
+        }
+    };
+    stats(ui, figures, p, actions);
+
+    section(ui, "Spec", p);
+    super::rows(ui, |ui| {
+        let selector = util::get(obj, "/spec/selector/matchLabels").or(util::get(obj, "/spec/selector"));
+        let sel = util::selector_text(selector);
+        if !sel.is_empty() {
+            super::kv_row(ui, "Selector", p, |ui| {
+                chips(ui, sel.split(", "), p.muted);
+            });
+        }
+        if key == "Job.batch" {
+            kv(
+                ui,
+                "Parallelism",
+                util::i64_at(obj, "/spec/parallelism").unwrap_or(1).to_string(),
+                p,
+            );
+        }
+        let strategy = str_at(obj, "/spec/strategy/type");
+        let strategy = if strategy.is_empty() {
+            str_at(obj, "/spec/updateStrategy/type")
+        } else {
+            strategy
+        };
+        if !strategy.is_empty() {
+            kv(ui, "Strategy", strategy, p);
+        }
+        let containers = arr_at(obj, "/spec/template/spec/containers");
+        if !containers.is_empty() {
+            super::kv_row(ui, "Images", p, |ui| {
+                for c in containers {
+                    ui.add(egui::Label::new(RichText::new(vstr(c, "/image")).monospace().size(12.0)).wrap());
+                }
+            });
+        }
+    });
+    conditions(ui, obj, p);
+    let selector = util::get(obj, "/spec/selector/matchLabels").or(util::get(obj, "/spec/selector"));
+    if let Some(selector) = selector {
+        // Job selectors use controller-uid; matching on the template labels finds the same pods.
+        let selector = if key == "Job.batch" {
+            util::get(obj, "/spec/template/metadata/labels").unwrap_or(selector)
+        } else {
+            selector
+        };
+        let mut pods = matching_pods(conn, util::namespace(obj), selector);
+        pods.sort_by(|a, b| util::name(a).cmp(util::name(b)));
+        pod_table(ui, &pods, p, actions);
+    }
+}
+
+fn cronjob(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
+    super::rows(ui, |ui| {
+        kv(ui, "Schedule", str_at(obj, "/spec/schedule"), p);
+        let tz = str_at(obj, "/spec/timeZone");
+        if !tz.is_empty() {
+            kv(ui, "Time Zone", tz, p);
+        }
+        let suspended = util::get(obj, "/spec/suspend")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        kv(ui, "Suspend", if suspended { "True" } else { "False" }, p);
+        kv(ui, "Concurrency", str_at(obj, "/spec/concurrencyPolicy"), p);
+        let last = str_at(obj, "/status/lastScheduleTime");
+        kv(
+            ui,
+            "Last Schedule",
+            if last.is_empty() {
+                "never".into()
+            } else {
+                format!("{} ago", util::ago(last))
+            },
+            p,
+        );
+    });
+    let uid = util::uid(obj);
+    let mut jobs: Vec<Arc<DynamicObject>> = conn
+        .store("Job.batch")
+        .map(|s| s.list())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j.metadata.owner_references.iter().flatten().any(|o| o.uid == uid))
+        .collect();
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.metadata.creation_timestamp.as_ref().map(|t| t.0)));
+    section(ui, &format!("Jobs ({})", jobs.len()), p);
+    egui::Grid::new("jobs")
+        .num_columns(3)
+        .striped(true)
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            for job in &jobs {
+                if link(ui, util::name(job), p) {
+                    actions.push(Action::Select(ObjRef::new(
+                        "Job.batch",
+                        util::namespace(job),
+                        util::name(job),
+                    )));
+                }
+                ui.label(util::age(job));
+                let done = util::i64_at(job, "/status/succeeded").unwrap_or(0);
+                let failed = util::i64_at(job, "/status/failed").unwrap_or(0);
+                let (text, h) = if failed > 0 {
+                    ("Failed", Health::Error)
+                } else if done > 0 {
+                    ("Complete", Health::Ok)
+                } else {
+                    ("Running", Health::Pending)
+                };
+                ui.label(RichText::new(text).color(p.health(h)));
+                ui.end_row();
+            }
+        });
+}
+
+fn service(
+    ui: &mut egui::Ui,
+    conn: &Arc<Connection>,
+    obj: &DynamicObject,
+    p: &Palette,
+    forwards: &[Forward],
+    actions: &mut Vec<Action>,
+) {
+    let ns = util::namespace(obj).to_string();
+    let name = util::name(obj).to_string();
+    super::rows(ui, |ui| {
+        let sel = util::selector_text(util::get(obj, "/spec/selector"));
+        if !sel.is_empty() {
+            super::kv_row(ui, "Selector", p, |ui| {
+                chips(ui, sel.split(", "), p.muted);
+            });
+        }
+        kv(ui, "Type", str_at(obj, "/spec/type"), p);
+        kv(ui, "Session Affinity", str_at(obj, "/spec/sessionAffinity"), p);
+        let ips: Vec<&str> = arr_at(obj, "/spec/clusterIPs")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        kv(ui, "Cluster IPs", ips.join(", "), p);
+        let lb: Vec<String> = arr_at(obj, "/status/loadBalancer/ingress")
+            .iter()
+            .map(|i| format!("{}{}", vstr(i, "/ip"), vstr(i, "/hostname")))
+            .collect();
+        if !lb.is_empty() {
+            kv(ui, "Load Balancer", lb.join(", "), p);
+        }
+        super::kv_row(ui, "Ports", p, |ui| {
+            ui.vertical(|ui| {
+                for port in arr_at(obj, "/spec/ports") {
+                    let n = vi64(port, "/port").unwrap_or(0) as u16;
+                    ui.horizontal(|ui| {
+                        let target = port
+                            .get("targetPort")
+                            .map(|t| t.to_string().trim_matches('"').to_string())
+                            .unwrap_or_default();
+                        let pname = vstr(port, "/name");
+                        ui.label(format!(
+                            "{}{n}->{target}/{}",
+                            if pname.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{pname}: ")
+                            },
+                            vstr(port, "/protocol")
+                        ));
+                        forward_button(ui, Target::Service, &ns, &name, n, forwards, &conn.entry.id, p, actions);
+                    });
+                }
+            });
+        });
+    });
+    if let Some(ep) = conn.store("Endpoints").and_then(|s| s.get(&ns, &name)) {
+        section(ui, "Endpoints", p);
+        for subset in arr_at(&ep, "/subsets") {
+            for (label, ptr) in [("Ready", "/addresses"), ("Not ready", "/notReadyAddresses")] {
+                let addrs = varr(subset, ptr);
+                if addrs.is_empty() {
+                    continue;
+                }
+                ui.label(RichText::new(label).color(p.muted));
+                for a in addrs {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(vstr(a, "/ip")).monospace());
+                        let target = vstr(a, "/targetRef/name");
+                        if !target.is_empty() && link(ui, target, p) {
+                            actions.push(Action::Select(ObjRef::new("Pod", &ns, target)));
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn node(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
+    let name = util::name(obj);
+    super::rows(ui, |ui| {
+        let status = columns::node_status(obj);
+        super::kv_row(ui, "Status", p, |ui| {
+            ui.label(RichText::new(&status).color(p.health(util::status_health(&status))));
+        });
+        let addrs: Vec<String> = arr_at(obj, "/status/addresses")
+            .iter()
+            .map(|a| format!("{}: {}", vstr(a, "/type"), vstr(a, "/address")))
+            .collect();
+        kv(ui, "Addresses", addrs.join("\n"), p);
+        kv(ui, "Roles", columns::node_roles(obj), p);
+        for (label, ptr) in [
+            ("OS", "/status/nodeInfo/osImage"),
+            ("Kernel", "/status/nodeInfo/kernelVersion"),
+            ("Container Runtime", "/status/nodeInfo/containerRuntimeVersion"),
+            ("Kubelet", "/status/nodeInfo/kubeletVersion"),
+            ("Architecture", "/status/nodeInfo/architecture"),
+        ] {
+            kv(ui, label, str_at(obj, ptr), p);
+        }
+        kv(
+            ui,
+            "Capacity",
+            format!(
+                "CPU {} · Memory {} · Pods {}",
+                str_at(obj, "/status/capacity/cpu"),
+                util::fmt_bytes(util::bytes(str_at(obj, "/status/capacity/memory"))),
+                str_at(obj, "/status/capacity/pods")
+            ),
+            p,
+        );
+        kv(
+            ui,
+            "Allocatable",
+            format!(
+                "CPU {} · Memory {} · Pods {}",
+                str_at(obj, "/status/allocatable/cpu"),
+                util::fmt_bytes(util::bytes(str_at(obj, "/status/allocatable/memory"))),
+                str_at(obj, "/status/allocatable/pods")
+            ),
+            p,
+        );
+        let taints: Vec<String> = arr_at(obj, "/spec/taints")
+            .iter()
+            .map(|t| format!("{}={}:{}", vstr(t, "/key"), vstr(t, "/value"), vstr(t, "/effect")))
+            .collect();
+        if !taints.is_empty() {
+            super::kv_row(ui, "Taints", p, |ui| {
+                chips(ui, taints.iter().map(String::as_str), p.warning);
+            });
+        }
+    });
+    conditions(ui, obj, p);
+    if let Some(u) = conn.metrics.read().unwrap().nodes.get(name) {
+        let cap_cpu = util::cpu_millis(str_at(obj, "/status/allocatable/cpu"));
+        let cap_mem = util::bytes(str_at(obj, "/status/allocatable/memory"));
+        section(ui, "Usage", p);
+        ui.label(format!("CPU {} of {}", util::fmt_cpu(u.cpu), util::fmt_cpu(cap_cpu)));
+        super::bar(ui, (u.cpu / cap_cpu.max(1.0)) as f32, p.accent, p);
+        ui.label(format!(
+            "Memory {} of {}",
+            util::fmt_bytes(u.memory),
+            util::fmt_bytes(cap_mem)
+        ));
+        super::bar(ui, (u.memory / cap_mem.max(1.0)) as f32, p.ok, p);
+    }
+    let mut pods: Vec<Arc<DynamicObject>> = conn
+        .store("Pod")
+        .map(|s| s.list())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pod| str_at(pod, "/spec/nodeName") == name)
+        .collect();
+    pods.sort_by(|a, b| util::name(a).cmp(util::name(b)));
+    pod_table(ui, &pods, p, actions);
+}
+
+fn config_map(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
+    let Some(data) = util::get(obj, "/data").and_then(Value::as_object) else {
+        return;
+    };
+    section(ui, "Data", p);
+    for (k, v) in data {
+        ui.label(RichText::new(k).strong());
+        let mut text = v.as_str().unwrap_or_default().to_string();
+        ui.add(
+            egui::TextEdit::multiline(&mut text)
+                .code_editor()
+                .desired_rows(1)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(6.0);
+    }
+    ui.label(RichText::new("Use Edit to change values.").color(p.muted).size(12.0));
+}
+
+fn secret(ui: &mut egui::Ui, view: &mut ClusterView, obj: &DynamicObject, p: &Palette) {
+    super::rows(ui, |ui| {
+        kv(ui, "Type", str_at(obj, "/type"), p);
+    });
+    let Some(data) = util::get(obj, "/data").and_then(Value::as_object) else {
+        return;
+    };
+    section(ui, "Data", p);
+    for (k, v) in data {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(k).strong());
+            let shown = view.details_view.revealed.contains(k);
+            if super::small_button(ui, if shown { "Hide" } else { "Show" }, p).clicked() {
+                if shown {
+                    view.details_view.revealed.remove(k);
+                } else {
+                    view.details_view.revealed.insert(k.clone());
+                }
+            }
+        });
+        if view.details_view.revealed.contains(k) {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(v.as_str().unwrap_or_default())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_else(|_| "(not valid base64)".into());
+            let mut text = decoded;
+            ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .code_editor()
+                    .desired_rows(1)
+                    .desired_width(f32::INFINITY),
+            );
+        } else {
+            ui.label(RichText::new("••••••••").color(p.muted));
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn ingress(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
+    super::rows(ui, |ui| {
+        kv(ui, "Class", str_at(obj, "/spec/ingressClassName"), p);
+    });
+    let tls_hosts: BTreeSet<&str> = arr_at(obj, "/spec/tls")
+        .iter()
+        .flat_map(|t| varr(t, "/hosts").iter().filter_map(Value::as_str))
+        .collect();
+    section(ui, "Rules", p);
+    egui::Grid::new("rules")
+        .num_columns(3)
+        .striped(true)
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            for h in ["URL", "Backend", ""] {
+                ui.label(RichText::new(h).color(p.muted).strong());
+            }
+            ui.end_row();
+            for rule in arr_at(obj, "/spec/rules") {
+                let host = vstr(rule, "/host");
+                for path in varr(rule, "/http/paths") {
+                    let scheme = if tls_hosts.contains(host) { "https" } else { "http" };
+                    let url = format!(
+                        "{scheme}://{}{}",
+                        if host.is_empty() { "*" } else { host },
+                        vstr(path, "/path")
+                    );
+                    if !host.is_empty() && link(ui, &url, p) {
+                        actions.push(Action::OpenUrl(url.clone()));
+                    } else if host.is_empty() {
+                        ui.label(&url);
+                    }
+                    let port = path
+                        .pointer("/backend/service/port/number")
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| vstr(path, "/backend/service/port/name").to_string());
+                    ui.label(format!("{}:{port}", vstr(path, "/backend/service/name")));
+                    ui.label("");
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn event(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
+    super::rows(ui, |ui| {
+        kv(ui, "Message", str_at(obj, "/message"), p);
+        kv(ui, "Reason", str_at(obj, "/reason"), p);
+        kv(ui, "Type", str_at(obj, "/type"), p);
+        kv(
+            ui,
+            "Involved Object",
+            format!(
+                "{} {}/{}",
+                str_at(obj, "/involvedObject/kind"),
+                str_at(obj, "/involvedObject/namespace"),
+                str_at(obj, "/involvedObject/name")
+            ),
+            p,
+        );
+        kv(
+            ui,
+            "Source",
+            format!("{} {}", str_at(obj, "/source/component"), str_at(obj, "/source/host")),
+            p,
+        );
+        kv(ui, "First Seen", util::ago(str_at(obj, "/firstTimestamp")), p);
+        kv(ui, "Last Seen", util::ago(columns::event_time(obj)), p);
+        kv(ui, "Count", util::i64_at(obj, "/count").unwrap_or(1).to_string(), p);
+    });
+}
+
+fn volume(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
+    super::rows(ui, |ui| {
+        let status = str_at(obj, "/status/phase");
+        super::kv_row(ui, "Status", p, |ui| {
+            ui.label(RichText::new(status).color(p.health(util::status_health(status))));
+        });
+        kv(ui, "Storage Class", str_at(obj, "/spec/storageClassName"), p);
+        let modes: Vec<&str> = arr_at(obj, "/spec/accessModes")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        kv(ui, "Access Modes", modes.join(", "), p);
+        let cap = str_at(obj, "/status/capacity/storage");
+        let cap = if cap.is_empty() {
+            str_at(obj, "/spec/capacity/storage")
+        } else {
+            cap
+        };
+        kv(ui, "Capacity", cap, p);
+        let vol = str_at(obj, "/spec/volumeName");
+        if !vol.is_empty() {
+            kv(ui, "Volume", vol, p);
+        }
+        let claim = str_at(obj, "/spec/claimRef/name");
+        if !claim.is_empty() {
+            kv(
+                ui,
+                "Claim",
+                format!("{}/{claim}", str_at(obj, "/spec/claimRef/namespace")),
+                p,
+            );
+        }
+        kv(
+            ui,
+            "Reclaim Policy",
+            str_at(obj, "/spec/persistentVolumeReclaimPolicy"),
+            p,
+        );
+    });
+}
+
+fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette) {
+    let uid = util::uid(obj);
+    if uid.is_empty() || obj.types.as_ref().is_some_and(|t| t.kind == "Event") {
+        return;
+    }
+    let Some(store) = conn.store("Event") else { return };
+    let mut evs: Vec<Arc<DynamicObject>> = store
+        .list()
+        .into_iter()
+        .filter(|e| str_at(e, "/involvedObject/uid") == uid)
+        .collect();
+    evs.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
+    section(ui, "Events", p);
+    if evs.is_empty() {
+        ui.label(RichText::new("No events").color(p.muted));
+        return;
+    }
+    for e in evs.iter().take(30) {
+        let warning = str_at(e, "/type") == "Warning";
+        egui::Frame::new()
+            .stroke(Stroke::new(
+                1.0,
+                if warning {
+                    p.warning.gamma_multiply(0.6)
+                } else {
+                    p.border
+                },
+            ))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(str_at(e, "/reason")).strong().color(if warning {
+                        p.warning
+                    } else {
+                        p.text
+                    }));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ago · ×{}",
+                            util::ago(columns::event_time(e)),
+                            util::i64_at(e, "/count").unwrap_or(1)
+                        ))
+                        .color(p.muted)
+                        .size(12.0),
+                    );
+                });
+                ui.add(egui::Label::new(str_at(e, "/message")).wrap());
+            });
+        ui.add_space(4.0);
+    }
+}

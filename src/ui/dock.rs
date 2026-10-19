@@ -1,0 +1,699 @@
+//! The bottom dock: terminals, pod logs and YAML editors as tabs, like Lens' dock.
+
+use std::sync::Arc;
+
+use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
+use kube::api::DynamicObject;
+
+use crate::app::{Action, ClusterView, ObjRef};
+use crate::catalog::{self, ClusterEntry};
+use crate::k8s::conn::Connection;
+use crate::k8s::logs::{LogQuery, LogStream};
+use crate::k8s::{ops, util};
+use crate::settings::Settings;
+use crate::task::{self, Task};
+use crate::term::TermSession;
+use crate::theme::Palette;
+use crate::ui::terminal::{self, TermView};
+use crate::ui::yaml;
+
+pub struct TerminalTab {
+    label: String,
+    pending: Option<Task<TermSession>>,
+    session: Option<TermSession>,
+    error: Option<String>,
+    view: TermView,
+}
+
+pub struct LogsTab {
+    pub query: LogQuery,
+    pub containers: Vec<String>,
+    stream: LogStream,
+    search: String,
+    wrap: bool,
+    /// The query the current stream was started with; a change restarts the stream.
+    started: LogQuery,
+}
+
+pub struct EditTab {
+    pub obj: ObjRef,
+    text: String,
+    original: String,
+    saving: Option<Task<DynamicObject>>,
+    error: Option<String>,
+    message: Option<String>,
+    editor: yaml::Editor,
+}
+
+pub struct CreateTab {
+    namespace: String,
+    text: String,
+    creating: Option<Task<Vec<String>>>,
+    error: Option<String>,
+    message: Option<String>,
+    editor: yaml::Editor,
+}
+
+pub enum DockKind {
+    Terminal(Box<TerminalTab>),
+    Logs(Box<LogsTab>),
+    Edit(Box<EditTab>),
+    Create(Box<CreateTab>),
+}
+
+pub struct DockTab {
+    pub title: String,
+    pub kind: DockKind,
+}
+
+pub struct Dock {
+    pub tabs: Vec<DockTab>,
+    pub active: usize,
+    pub open: bool,
+    pub maximized: bool,
+    /// Height of the open dock, changed by dragging its top edge.
+    pub height: f32,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            open: false,
+            maximized: false,
+            height: 320.0,
+        }
+    }
+}
+
+impl Dock {
+    pub fn open_tab(&mut self, kind: DockKind) {
+        let title = match &kind {
+            DockKind::Terminal(t) => t.label.clone(),
+            DockKind::Logs(l) => format!("Logs: {}", l.query.pod),
+            DockKind::Edit(e) => format!("Edit: {}", e.obj.name),
+            DockKind::Create(_) => "Create resource".into(),
+        };
+        self.tabs.push(DockTab { title, kind });
+        self.active = self.tabs.len() - 1;
+        self.open = true;
+    }
+}
+
+impl DockKind {
+    pub fn local_terminal(entry: &ClusterEntry, shell: &str, ctx: &egui::Context) -> Self {
+        let result = catalog::kubeconfig_env(entry).and_then(|kubeconfig| {
+            let envs = vec![("KUBECONFIG".to_string(), kubeconfig)];
+            TermSession::local(shell, &envs, ctx.clone())
+        });
+        let (session, error) = match result {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        Self::Terminal(Box::new(TerminalTab {
+            label: format!("Terminal: {}", entry.context),
+            pending: None,
+            session,
+            error,
+            view: TermView::default(),
+        }))
+    }
+
+    pub fn pod_shell(
+        conn: Arc<Connection>,
+        namespace: String,
+        pod: String,
+        container: String,
+        ctx: &egui::Context,
+    ) -> Self {
+        let c = ctx.clone();
+        let label = format!("Shell: {pod}");
+        let task = Task::spawn(ctx, async move {
+            TermSession::pod_exec(conn, namespace, pod, container, c).await
+        });
+        Self::Terminal(Box::new(TerminalTab {
+            label,
+            pending: Some(task),
+            session: None,
+            error: None,
+            view: TermView::default(),
+        }))
+    }
+
+    pub fn logs(conn: &Connection, query: LogQuery, containers: Vec<String>, ctx: &egui::Context) -> Self {
+        let stream = LogStream::start(conn, query.clone(), ctx.clone());
+        Self::Logs(Box::new(LogsTab {
+            started: query.clone(),
+            query,
+            containers,
+            stream,
+            search: String::new(),
+            wrap: false,
+        }))
+    }
+
+    pub fn edit(conn: &Connection, obj: ObjRef) -> Self {
+        let text = conn
+            .store(&obj.key)
+            .and_then(|s| s.get(&obj.namespace, &obj.name))
+            .map(|o| util::to_yaml(&o, conn.resource(&obj.key).map(|i| &i.resource)))
+            .unwrap_or_else(|| "# object not found in the cluster cache\n".into());
+        Self::Edit(Box::new(EditTab {
+            obj,
+            original: text.clone(),
+            text,
+            saving: None,
+            error: None,
+            message: None,
+            editor: Default::default(),
+        }))
+    }
+
+    pub fn create(namespace: String) -> Self {
+        let text = TEMPLATES[0].1.replace("{ns}", &namespace);
+        Self::Create(Box::new(CreateTab {
+            namespace,
+            text,
+            creating: None,
+            error: None,
+            message: None,
+            editor: Default::default(),
+        }))
+    }
+}
+
+/// Starter manifests for the Create resource tab. `{ns}` is replaced with the target namespace.
+const TEMPLATES: &[(&str, &str)] = &[
+    (
+        "Pod",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  containers:\n    - name: main\n      image: nginx:stable\n      ports:\n        - containerPort: 80\n",
+    ),
+    (
+        "Deployment",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: example\n  template:\n    metadata:\n      labels:\n        app: example\n    spec:\n      containers:\n        - name: main\n          image: nginx:stable\n          ports:\n            - containerPort: 80\n",
+    ),
+    (
+        "Service",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  selector:\n    app: example\n  ports:\n    - port: 80\n      targetPort: 80\n",
+    ),
+    (
+        "ConfigMap",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: example\n  namespace: {ns}\ndata:\n  key: value\n",
+    ),
+    (
+        "Secret",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: example\n  namespace: {ns}\ntype: Opaque\nstringData:\n  password: change-me\n",
+    ),
+    (
+        "Job",
+        "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n        - name: main\n          image: busybox:stable\n          command: [\"sh\", \"-c\", \"echo hello\"]\n",
+    ),
+    (
+        "CronJob",
+        "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          restartPolicy: OnFailure\n          containers:\n            - name: main\n              image: busybox:stable\n              command: [\"sh\", \"-c\", \"date\"]\n",
+    ),
+    (
+        "Ingress",
+        "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  rules:\n    - host: example.local\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: example\n                port:\n                  number: 80\n",
+    ),
+    (
+        "PersistentVolumeClaim",
+        "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: example\n  namespace: {ns}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources:\n    requests:\n      storage: 1Gi\n",
+    ),
+    (
+        "Namespace",
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: example\n",
+    ),
+];
+
+pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p: &Palette, actions: &mut Vec<Action>) {
+    let dock = &mut view.dock;
+    let conn = match &view.state {
+        crate::app::ConnState::Ready(c) => c.clone(),
+        _ => return,
+    };
+    poll(dock, &conn, actions);
+    // No tabs, no dock: the top bar already offers a terminal and Create.
+    if dock.tabs.is_empty() {
+        return;
+    }
+
+    // A fixed-size panel with our own drag handle: egui's resizable panels shrink to their content
+    // on the first frame, which would leave a just-opened terminal a few lines tall.
+    let max_height = (root.available_height() - 80.0).max(140.0);
+    dock.height = dock.height.clamp(120.0, max_height);
+    let height = match (dock.open, dock.maximized) {
+        (false, _) => 33.0,
+        (true, true) => max_height + 20.0,
+        (true, false) => dock.height,
+    };
+    let panel = egui::Panel::bottom("dock")
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin::symmetric(0, 0)))
+        .resizable(false)
+        .exact_size(height);
+    panel.show(root, |ui| {
+        if dock.open && !dock.maximized {
+            let edge = egui::Rect::from_min_size(
+                ui.max_rect().min - egui::vec2(0.0, 3.0),
+                egui::vec2(ui.max_rect().width(), 6.0),
+            );
+            let handle = ui.interact(edge, ui.id().with("dock-resize"), egui::Sense::drag());
+            if handle.hovered() || handle.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if handle.dragged() {
+                dock.height = (dock.height - handle.drag_delta().y).clamp(120.0, max_height);
+            }
+        }
+        let mut close = None;
+        egui::Frame::new()
+            .fill(p.sidebar)
+            .inner_margin(Margin {
+                left: 6,
+                right: 8,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_height(32.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (i, tab) in dock.tabs.iter().enumerate() {
+                        let selected = dock.open && i == dock.active;
+                        let icon = match tab.kind {
+                            DockKind::Terminal(_) => ">_",
+                            DockKind::Logs(_) => "☰",
+                            DockKind::Edit(_) => "🖊",
+                            DockKind::Create(_) => "✚",
+                        };
+                        let (clicked, closed) = dock_tab(ui, icon, &tab.title, selected, p);
+                        if clicked {
+                            if selected {
+                                dock.open = false;
+                            } else {
+                                dock.active = i;
+                                dock.open = true;
+                            }
+                        }
+                        if closed {
+                            close = Some(i);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if super::icon_button(ui, ">_", "New terminal", p).clicked() {
+                        actions.push(Action::OpenTerminal);
+                    }
+                    if super::icon_button(ui, "✚", "Create resource", p).clicked() {
+                        actions.push(Action::Create);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !dock.tabs.is_empty() {
+                            let (arrow, tip) = if dock.open {
+                                ("⏷", "Hide panel")
+                            } else {
+                                ("⏶", "Show panel")
+                            };
+                            if super::icon_button(ui, arrow, tip, p).clicked() {
+                                dock.open = !dock.open;
+                            }
+                            if dock.open {
+                                let (icon, tip) = if dock.maximized {
+                                    ("🗗", "Restore")
+                                } else {
+                                    ("🗖", "Maximize")
+                                };
+                                if super::icon_button(ui, icon, tip, p).clicked() {
+                                    dock.maximized = !dock.maximized;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(i) = close {
+            dock.tabs.remove(i);
+            if dock.active >= dock.tabs.len() {
+                dock.active = dock.tabs.len().saturating_sub(1);
+            }
+            if dock.tabs.is_empty() {
+                dock.open = false;
+                dock.maximized = false;
+            }
+        }
+        if !dock.open || dock.tabs.is_empty() {
+            return;
+        }
+        let active = dock.active;
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                let tab = &mut dock.tabs[active];
+                match &mut tab.kind {
+                    DockKind::Terminal(t) => terminal_tab(ui, t, settings, p),
+                    DockKind::Logs(l) => logs_tab(ui, l, &conn, p),
+                    DockKind::Edit(e) => edit_tab(ui, e, &conn, p),
+                    DockKind::Create(c) => create_tab(ui, c, &conn, p),
+                }
+            });
+    });
+}
+
+/// A VS Code style editor tab: the active one is lifted onto the panel colour with an accent top
+/// edge; the close button shows on the active or hovered tab. Returns (clicked, close clicked).
+fn dock_tab(ui: &mut egui::Ui, icon: &str, title: &str, selected: bool, p: &Palette) -> (bool, bool) {
+    let font = egui::FontId::proportional(13.0);
+    let text_color = if selected { p.text } else { p.muted };
+    let galley = ui.painter().layout_no_wrap(title.to_string(), font, text_color);
+    let width = galley.size().x + 64.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 0.0, p.panel);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.0)),
+            0.0,
+            p.accent,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0.0, p.tint(p.text, p.sidebar, 0.05));
+    }
+    painter.vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.border));
+    painter.text(
+        rect.left_center() + egui::vec2(16.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(12.0),
+        if selected { p.accent } else { p.muted },
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+    let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(18.0, 18.0));
+    let close = ui.interact(close_rect, response.id.with("close"), egui::Sense::click());
+    if selected || response.hovered() || close.hovered() {
+        if close.hovered() {
+            ui.painter().rect_filled(close_rect, 4.0, p.tint(p.text, p.panel, 0.12));
+        }
+        ui.painter().text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(14.0),
+            p.muted,
+        );
+    }
+    let closed = close.clicked() || response.middle_clicked();
+    (response.clicked() && !closed, closed)
+}
+
+fn poll(dock: &mut Dock, conn: &Connection, actions: &mut Vec<Action>) {
+    for tab in &mut dock.tabs {
+        match &mut tab.kind {
+            DockKind::Terminal(t) => {
+                if let Some(result) = task::poll(&mut t.pending) {
+                    match result {
+                        Ok(s) => t.session = Some(s),
+                        Err(e) => t.error = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            DockKind::Edit(e) => {
+                if let Some(result) = task::poll(&mut e.saving) {
+                    match result {
+                        Ok(obj) => {
+                            e.text = util::to_yaml(&obj, conn.resource(&e.obj.key).map(|i| &i.resource));
+                            e.original = e.text.clone();
+                            e.error = None;
+                            e.message = Some(format!(
+                                "Saved, resourceVersion {}",
+                                obj.metadata.resource_version.unwrap_or_default()
+                            ));
+                            actions.push(Action::Toast(format!("{} updated", e.obj.label()), false));
+                        }
+                        Err(err) => e.error = Some(format!("{err:#}")),
+                    }
+                }
+            }
+            DockKind::Create(c) => {
+                if let Some(result) = task::poll(&mut c.creating) {
+                    match result {
+                        Ok(names) => {
+                            c.error = None;
+                            c.message = Some(format!("Created {}", names.join(", ")));
+                            actions.push(Action::Toast(format!("Created {}", names.join(", ")), false));
+                        }
+                        Err(err) => c.error = Some(format!("{err:#}")),
+                    }
+                }
+            }
+            DockKind::Logs(_) => {}
+        }
+    }
+}
+
+fn terminal_tab(ui: &mut egui::Ui, t: &mut TerminalTab, settings: &Settings, p: &Palette) {
+    if let Some(err) = &t.error {
+        ui.colored_label(p.error, err);
+        return;
+    }
+    let Some(session) = &t.session else {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new());
+            ui.label("Connecting…");
+        });
+        return;
+    };
+    if let Some(reason) = session.exited.lock().unwrap().clone() {
+        ui.label(RichText::new(format!("[process {reason}]")).color(p.muted));
+    }
+    terminal::show(ui, session, &mut t.view, p, settings.terminal_font_size);
+}
+
+fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{}/{}", l.query.namespace, l.query.pod)).strong());
+        if l.containers.len() > 1 {
+            let current = l.query.container.clone();
+            super::select(ui, &current, 180.0, p, |ui| {
+                for c in &l.containers {
+                    ui.selectable_value(&mut l.query.container, c.clone(), c);
+                }
+            });
+        } else {
+            ui.label(RichText::new(&l.query.container).color(p.muted));
+        }
+        ui.separator();
+        super::checkbox(ui, &mut l.query.follow, "Follow", p);
+        super::checkbox(ui, &mut l.query.timestamps, "Timestamps", p);
+        super::checkbox(ui, &mut l.query.previous, "Previous container", p);
+        super::checkbox(ui, &mut l.wrap, "Wrap", p);
+        ui.label("Tail");
+        super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if super::tool_button(ui, "Save…", p)
+                .on_hover_text("Save the loaded lines to ~/Downloads")
+                .clicked()
+            {
+                let lines: Vec<String> = l.stream.buffer.lock().unwrap().lines.iter().cloned().collect();
+                let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+                let path = dir.join(format!("{}-{}.log", l.query.pod, l.query.container));
+                match std::fs::write(&path, lines.join("\n")) {
+                    Ok(()) => {
+                        let _ = open::that_detached(&dir);
+                    }
+                    Err(e) => tracing::warn!("saving logs to {}: {e}", path.display()),
+                }
+            }
+            super::search_field(ui, &mut l.search, "Search logs", 220.0, p);
+        });
+    });
+    if l.query != l.started {
+        l.stream = LogStream::start(conn, l.query.clone(), ui.ctx().clone());
+        l.started = l.query.clone();
+    }
+
+    let buffer = l.stream.buffer.lock().unwrap();
+    if let Some(err) = &buffer.error {
+        ui.colored_label(p.error, err);
+    }
+    let needle = l.search.to_lowercase();
+    let lines: Vec<&String> = if needle.is_empty() {
+        buffer.lines.iter().collect()
+    } else {
+        buffer
+            .lines
+            .iter()
+            .filter(|line| line.to_lowercase().contains(&needle))
+            .collect()
+    };
+    if !needle.is_empty() {
+        ui.label(
+            RichText::new(format!("{} matching lines", lines.len()))
+                .color(p.muted)
+                .size(12.0),
+        );
+    }
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(p.terminal_bg)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            let row_h = 16.0;
+            let font = egui::FontId::monospace(12.5);
+            let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
+            if l.query.follow && needle.is_empty() {
+                area = area.stick_to_bottom(true);
+            }
+            if l.wrap {
+                area = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(l.query.follow && needle.is_empty());
+                area.show(ui, |ui| {
+                    for line in &lines {
+                        ui.add(egui::Label::new(RichText::new(line.as_str()).font(font.clone())).wrap());
+                    }
+                });
+            } else {
+                area.show_rows(ui, row_h, lines.len(), |ui, range| {
+                    for line in &lines[range] {
+                        let text = RichText::new(line.as_str()).font(font.clone());
+                        let text = if !needle.is_empty() {
+                            text.color(p.text)
+                        } else {
+                            text.color(p.terminal_fg)
+                        };
+                        ui.add(egui::Label::new(text).extend());
+                    }
+                });
+            }
+            if lines.is_empty() && buffer.finished && buffer.error.is_none() {
+                ui.label(RichText::new("No logs").color(p.muted));
+            }
+        });
+}
+
+fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(e.obj.label()).strong());
+        let dirty = e.text != e.original;
+        if dirty {
+            ui.label(RichText::new("⏺ modified").color(p.pending));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let busy = e.saving.is_some();
+            if ui
+                .add_enabled(dirty && !busy, super::Button::new("Save", p).primary())
+                .clicked()
+            {
+                // Formatting only runs when it can keep everything; a document it refuses is saved as typed.
+                if let Ok(formatted) = util::format_yaml(&e.text) {
+                    e.text = formatted;
+                }
+                let (c, text) = (conn.clone(), e.text.clone());
+                e.message = None;
+                e.saving = Some(Task::spawn(ui.ctx(), async move { ops::replace_yaml(c, text).await }));
+            }
+            if ui
+                .add_enabled(dirty && !busy, super::Button::new("Revert", p))
+                .clicked()
+            {
+                e.text = e.original.clone();
+                e.error = None;
+            }
+            if super::tool_button(ui, "Format", p)
+                .on_hover_text("Sort the top-level fields and re-indent. Documents with comments are left alone.")
+                .clicked()
+            {
+                match util::format_yaml(&e.text) {
+                    Ok(formatted) => {
+                        e.text = formatted;
+                        e.error = None;
+                    }
+                    Err(err) => e.error = Some(format!("{err:#}")),
+                }
+            }
+            if super::tool_button(ui, "Reload", p)
+                .on_hover_text("Discard edits and load the latest version")
+                .clicked()
+                && let Some(o) = conn
+                    .store(&e.obj.key)
+                    .and_then(|s| s.get(&e.obj.namespace, &e.obj.name))
+            {
+                e.text = util::to_yaml(&o, conn.resource(&e.obj.key).map(|i| &i.resource));
+                e.original = e.text.clone();
+                e.error = None;
+            }
+            if busy {
+                ui.add(egui::Spinner::new());
+            }
+        });
+    });
+    if let Some(err) = &e.error {
+        ui.colored_label(p.error, err);
+    }
+    if let Some(msg) = &e.message {
+        ui.colored_label(p.ok, msg);
+    }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        e.editor.show(ui, &mut e.text, &conn.client, p);
+    });
+}
+
+fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.label("Template");
+        super::select(ui, "Choose…", 180.0, p, |ui| {
+            for (name, body) in TEMPLATES {
+                if ui.selectable_label(false, *name).clicked() {
+                    c.text = body.replace("{ns}", &c.namespace);
+                }
+            }
+        });
+        ui.label(RichText::new(format!("Default namespace: {}", c.namespace)).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let busy = c.creating.is_some();
+            if super::tool_button(ui, "Format", p)
+                .on_hover_text("Sort the top-level fields and re-indent. Documents with comments are left alone.")
+                .clicked()
+            {
+                match util::format_yaml(&c.text) {
+                    Ok(formatted) => {
+                        c.text = formatted;
+                        c.error = None;
+                    }
+                    Err(err) => c.error = Some(format!("{err:#}")),
+                }
+            }
+            if ui
+                .add_enabled(!busy, super::Button::new("Create", p).primary())
+                .clicked()
+            {
+                if let Ok(formatted) = util::format_yaml(&c.text) {
+                    c.text = formatted;
+                }
+                let (conn, text, ns) = (conn.clone(), c.text.clone(), c.namespace.clone());
+                c.message = None;
+                c.creating = Some(Task::spawn(
+                    ui.ctx(),
+                    async move { ops::create_yaml(conn, text, ns).await },
+                ));
+            }
+            if busy {
+                ui.add(egui::Spinner::new());
+            }
+        });
+    });
+    if let Some(err) = &c.error {
+        ui.colored_label(p.error, err);
+    }
+    if let Some(msg) = &c.message {
+        ui.colored_label(p.ok, msg);
+    }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        c.editor.show(ui, &mut c.text, &conn.client, p);
+    });
+}

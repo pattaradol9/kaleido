@@ -1,0 +1,202 @@
+//! Write operations on cluster objects: the actions in Lens' object menus.
+
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use k8s_openapi::api::core::v1::Pod;
+use kube::Api;
+use kube::api::{DeleteParams, DynamicObject, EvictParams, ListParams, Patch, PatchParams, PostParams};
+use serde_json::{Value, json};
+
+use super::conn::{Connection, kind_key};
+
+fn api(conn: &Connection, key: &str, namespace: &str) -> Result<Api<DynamicObject>> {
+    conn.api(key, Some(namespace))
+        .with_context(|| format!("the cluster does not serve {key}"))
+}
+
+pub async fn delete(conn: Arc<Connection>, key: String, namespace: String, name: String) -> Result<()> {
+    let params = DeleteParams::background();
+    api(&conn, &key, &namespace)?.delete(&name, &params).await?;
+    Ok(())
+}
+
+async fn merge_patch(conn: &Connection, key: &str, namespace: &str, name: &str, patch: Value) -> Result<()> {
+    api(conn, key, namespace)?
+        .patch(name, &PatchParams::default(), &Patch::Merge(patch))
+        .await?;
+    Ok(())
+}
+
+pub async fn patch(conn: Arc<Connection>, key: String, namespace: String, name: String, patch: Value) -> Result<()> {
+    merge_patch(&conn, &key, &namespace, &name, patch).await
+}
+
+pub async fn scale(conn: Arc<Connection>, key: String, namespace: String, name: String, replicas: i64) -> Result<()> {
+    merge_patch(&conn, &key, &namespace, &name, json!({"spec": {"replicas": replicas}})).await
+}
+
+/// Same patch as `kubectl rollout restart`: bump an annotation on the pod template.
+pub async fn restart(conn: Arc<Connection>, key: String, namespace: String, name: String) -> Result<()> {
+    let now = jiff::Timestamp::now().to_string();
+    let patch = json!({"spec": {"template": {"metadata": {"annotations": {
+        "kubectl.kubernetes.io/restartedAt": now
+    }}}}});
+    merge_patch(&conn, &key, &namespace, &name, patch).await
+}
+
+pub async fn set_unschedulable(conn: Arc<Connection>, node: String, unschedulable: bool) -> Result<()> {
+    merge_patch(
+        &conn,
+        "Node",
+        "",
+        &node,
+        json!({"spec": {"unschedulable": unschedulable}}),
+    )
+    .await
+}
+
+/// Cordons the node and evicts its pods, skipping DaemonSet-managed and mirror pods like `kubectl drain`.
+pub async fn drain(conn: Arc<Connection>, node: String) -> Result<usize> {
+    set_unschedulable(conn.clone(), node.clone(), true).await?;
+    let pods: Api<Pod> = Api::all(conn.client.clone());
+    let list = pods
+        .list(&ListParams::default().fields(&format!("spec.nodeName={node}")))
+        .await?;
+    let mut evicted = 0;
+    for pod in list.items {
+        let owned_by_ds = pod
+            .metadata
+            .owner_references
+            .iter()
+            .flatten()
+            .any(|o| o.kind == "DaemonSet");
+        let mirror = pod
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"));
+        if owned_by_ds || mirror {
+            continue;
+        }
+        let (Some(ns), Some(name)) = (pod.metadata.namespace, pod.metadata.name) else {
+            continue;
+        };
+        Api::<Pod>::namespaced(conn.client.clone(), &ns)
+            .evict(&name, &EvictParams::default())
+            .await
+            .with_context(|| format!("evicting {ns}/{name}"))?;
+        evicted += 1;
+    }
+    Ok(evicted)
+}
+
+pub async fn set_suspend(conn: Arc<Connection>, namespace: String, name: String, suspend: bool) -> Result<()> {
+    merge_patch(
+        &conn,
+        "CronJob.batch",
+        &namespace,
+        &name,
+        json!({"spec": {"suspend": suspend}}),
+    )
+    .await
+}
+
+/// Runs a CronJob now by creating a Job from its template, like `kubectl create job --from=cronjob/x`.
+pub async fn trigger_cronjob(conn: Arc<Connection>, namespace: String, name: String) -> Result<String> {
+    let cronjobs = api(&conn, "CronJob.batch", &namespace)?;
+    let cj = cronjobs.get(&name).await?;
+    let template = cj.data.pointer("/spec/jobTemplate").cloned().unwrap_or(json!({}));
+    let stamp = jiff::Timestamp::now().as_second() % 100_000;
+    let base: String = name.chars().take(52).collect();
+    let job_name = format!("{base}-manual-{stamp}");
+    let mut annotations = template.pointer("/metadata/annotations").cloned().unwrap_or(json!({}));
+    annotations["cronjob.kubernetes.io/instantiate"] = json!("manual");
+    let job = json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": job_name,
+            "namespace": namespace,
+            "labels": template.pointer("/metadata/labels").cloned().unwrap_or(json!({})),
+            "annotations": annotations,
+            "ownerReferences": [{
+                "apiVersion": "batch/v1",
+                "kind": "CronJob",
+                "name": name,
+                "uid": cj.metadata.uid,
+                "controller": true,
+                "blockOwnerDeletion": true,
+            }],
+        },
+        "spec": template.pointer("/spec").cloned().unwrap_or(json!({})),
+    });
+    let job: DynamicObject = serde_json::from_value(job)?;
+    api(&conn, "Job.batch", &namespace)?
+        .create(&PostParams::default(), &job)
+        .await?;
+    Ok(job_name)
+}
+
+fn key_of(obj: &DynamicObject) -> Result<String> {
+    let types = obj.types.as_ref().context("document has no apiVersion/kind")?;
+    let group = types.api_version.rsplit_once('/').map(|(g, _)| g).unwrap_or("");
+    Ok(kind_key(group, &types.kind))
+}
+
+/// Parses one or more YAML documents into objects.
+pub fn parse_yaml(text: &str) -> Result<Vec<DynamicObject>> {
+    let mut objects = Vec::new();
+    for doc in serde_yaml_ng::Deserializer::from_str(text) {
+        let value: Value = serde::Deserialize::deserialize(doc).context("invalid YAML")?;
+        if value.is_null() {
+            continue;
+        }
+        objects.push(serde_json::from_value(value).context("not a Kubernetes object")?);
+    }
+    if objects.is_empty() {
+        bail!("no objects in the document");
+    }
+    Ok(objects)
+}
+
+/// Creates every object in a YAML stream; returns `Kind/name` for each one created.
+pub async fn create_yaml(conn: Arc<Connection>, text: String, default_namespace: String) -> Result<Vec<String>> {
+    let mut created = Vec::new();
+    for mut obj in parse_yaml(&text)? {
+        let key = key_of(&obj)?;
+        let info = conn
+            .resource(&key)
+            .with_context(|| format!("the cluster does not serve {key}"))?;
+        let namespace = if info.namespaced {
+            let ns = obj.metadata.namespace.clone().unwrap_or(default_namespace.clone());
+            obj.metadata.namespace = Some(ns.clone());
+            ns
+        } else {
+            String::new()
+        };
+        let made = api(&conn, &key, &namespace)?
+            .create(&PostParams::default(), &obj)
+            .await
+            .with_context(|| format!("creating {key} {}", obj.metadata.name.clone().unwrap_or_default()))?;
+        created.push(format!(
+            "{}/{}",
+            info.resource.kind,
+            made.metadata.name.unwrap_or_default()
+        ));
+    }
+    Ok(created)
+}
+
+/// Replaces an object with edited YAML. The resourceVersion in the text guards against lost updates.
+pub async fn replace_yaml(conn: Arc<Connection>, text: String) -> Result<DynamicObject> {
+    let mut objects = parse_yaml(&text)?;
+    anyhow::ensure!(objects.len() == 1, "edit one object at a time");
+    let obj = objects.remove(0);
+    let key = key_of(&obj)?;
+    let name = obj.metadata.name.clone().context("metadata.name is required")?;
+    let namespace = obj.metadata.namespace.clone().unwrap_or_default();
+    Ok(api(&conn, &key, &namespace)?
+        .replace(&name, &PostParams::default(), &obj)
+        .await?)
+}

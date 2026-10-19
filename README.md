@@ -1,0 +1,102 @@
+# Kaleido
+
+A desktop Kubernetes IDE written in Rust (egui + kube-rs), rebuilt from the workflow of Lens Desktop.
+It is a functional reimplementation: Lens' shipped app was analysed with REA to map its features, and
+everything here is new Rust code. No Lens source code, assets or branding are reused.
+
+## Features
+
+| Area | What works |
+| --- | --- |
+| Catalog and hotbar | Clusters from `$KUBECONFIG`, `~/.kube/config` and added files or folders, or pasted YAML. Pin clusters to the hotbar, rename them, connect to several at once. |
+| Resource lists | Every sidebar kind Lens has (Workloads, Config, Network, Storage, Namespaces, Events, Access Control) plus CRDs and custom resources, using each CRD's printer columns. Live updates over the watch API, namespace multi-select, search, sortable resizable columns, multi-select bulk delete. In narrow windows the least useful columns step aside (the Columns button shows how many) so Status and Age stay on screen. |
+| Status parity | Pod status, READY and RESTARTS follow kubectl's printer, native sidecars included. Checked against `kubectl get pods -A` on two clusters (59 and 14 pods, identical). |
+| Details drawer | Metadata, labels and annotations (click a chip to copy it), owner links, conditions and events. Plus per-kind sections: pod containers, ports, env, mounts, probes and volumes; workload pods; service endpoints; node capacity and usage; secret reveal; ingress rules; PV and PVC. |
+| Actions | Edit YAML (replace guarded by resourceVersion), create from templates or multi-document YAML, delete, scale, rollout restart, cordon, uncordon and drain, CronJob trigger and suspend. Destructive actions ask for confirmation. |
+| Dock | Pod shell (bash, falling back to sh), local terminal with `KUBECONFIG` set to the cluster's context, pod logs (follow, timestamps, previous container, search, wrap, save; 500-line tail as in Lens) and YAML editors as tabs. |
+| Port forwarding | Pod and service ports (services resolve `targetPort` to a ready pod), with a list page, open in browser and stop. |
+| Helm | Releases: values (edit and upgrade), history and rollback, notes, manifest, uninstall. Charts: repo add and remove, search, README, versions, install. Works with Helm 3 and 4. |
+| Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events. |
+| Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Pick one from the gallery in Preferences, or type "theme" in the command palette, which previews each theme as you move through the list. |
+| Navigation | Sidebar with live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
+
+## Build and run
+
+```bash
+cargo build --release
+./target/release/kaleido                         # opens the catalog
+./target/release/kaleido rke-home-local          # connect to a context straight away
+./target/release/kaleido rke-home-local --page Deployment.apps --select backend-dev/echo-service
+./target/release/kaleido --demo                  # a made-up cluster: no kubeconfig, no network
+```
+
+`--demo` opens a built-in cluster with pods, workloads, services, config, events and a CRD in
+every common state. Nothing reaches the network, time stands still so ages never change, and
+settings are never saved.
+
+`--page` takes a kind key (`Pod`, `Deployment.apps`, `Application.argoproj.io`, …) or one of
+`overview`, `workloads`, `port-forwards`, `helm-charts`, `helm-releases`.
+
+Requirements: `helm` on `PATH` (or set its path in Preferences) for the Helm pages. `kubectl` is only
+needed inside the terminal. Settings, including the theme, live in `~/.config/kaleido/settings.json`
+(`~/Library/Application Support/kaleido` on macOS, `%APPDATA%\kaleido` on Windows). A Nerd Font found through
+fontconfig (or in the system and user font folders on Windows and macOS) is used as a fallback, so
+shell prompts with powerline glyphs render in the terminal.
+
+## Checks
+
+```bash
+cargo test                                         # pod status, quantities, JSONPath, helm parsing, palette,
+                                                   # and the UI tests below
+cargo test --test ui                               # UI on the demo cluster: screenshots at 1024, 1440 and
+                                                   # 1920 wide, plus clicks, typing and window resizing
+UPDATE_SNAPSHOTS=1 cargo test --test ui            # accept new screenshots after an intended change
+cargo run --example pods -- <context>              # print pod status lines to diff against kubectl
+cargo run --example smoke -- <context>             # read-only end-to-end check of the cluster layer
+cargo run --example smoke -- <context> --write     # also create/scale/edit/exec/port-forward/delete
+                                                   # in a kaleido-smoke namespace: disposable clusters only
+cargo run --example glyphs                         # list UI glyphs egui's fonts cannot draw
+```
+
+## Packages
+
+Linux, macOS and Windows, each on x86_64 and arm64. `.github/workflows/release.yml` builds them all
+when a `v*` tag is pushed and attaches them to the GitHub release; it can also be run by hand.
+
+| OS | Formats |
+| --- | --- |
+| Linux | `.deb`, `.AppImage`, pacman (`PKGBUILD`), plain `.tar.gz` |
+| macOS (Apple Silicon, Intel) | `.app`, `.dmg` |
+| Windows | NSIS `-setup.exe`, `.msi` (x64 only), plain `.zip` |
+
+To package on the current machine (`cargo install cargo-packager` first):
+
+```bash
+cargo build --release
+cargo packager --release --formats deb,appimage        # Linux; app,dmg on macOS; nsis,wix on Windows
+```
+
+Packages land in `target/release/` (or `target/<triple>/release/` with `--target`). The settings
+live in `[package.metadata.packager]` in `Cargo.toml`. Builds are not code-signed, so macOS
+Gatekeeper and Windows SmartScreen warn on first launch.
+
+The logo is `assets/icon.svg`. `assets/build-icons.sh` renders it to the PNG, `.ico` and `.icns`
+files in `assets/icons/` (needs `resvg` and Python with Pillow). `build.rs` embeds the `.ico` in
+Windows executables.
+
+## Layout
+
+- `src/k8s/`: cluster connection and discovery (`conn`), watch-backed stores (`store`), the navigation
+  model (`kinds`), table columns (`columns`), write operations (`ops`), logs, port forwarding and Helm.
+- `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
+- `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
+  command palette and preferences. `src/ui/mod.rs` holds the shared widgets and the spacing,
+  radius and size scales every view uses.
+- `src/demo.rs`: the made-up cluster behind `--demo` and the UI tests (`tests/ui.rs`, screenshots in
+  `tests/snapshots/`). The UI tests use egui_kittest, which renders with wgpu, so they need a GPU
+  or a software Vulkan driver such as Mesa's lavapipe.
+
+## Not implemented yet
+
+Lens' Prometheus charts, node shell (privileged pod), attach to a running process, the extension API,
+Lens ID and team features, and the AI assistant.

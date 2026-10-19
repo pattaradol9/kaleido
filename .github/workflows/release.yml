@@ -1,0 +1,86 @@
+# Builds Kaleido for Linux, macOS and Windows (x86_64 and arm64) and packages installers.
+# Runs on version tags (v*) and by hand; tagged runs attach the packages to a GitHub release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
+          - { os: macos-14, target: aarch64-apple-darwin, formats: "app,dmg" }
+          - { os: macos-14, target: x86_64-apple-darwin, formats: "app,dmg" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, formats: "nsis,wix" }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, formats: "nsis" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libfuse2
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          cargo install cargo-packager --locked
+          cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          out=dist && mkdir -p "$out"
+          dir=target/${{ matrix.target }}/release
+          # Packages, plus a plain archive of the binary for people who skip installers.
+          find "$dir" -maxdepth 1 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' \
+            -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.tar.gz' -o -name 'PKGBUILD' \) -exec cp {} "$out" \;
+          name=kaleido-${{ github.ref_name }}-${{ matrix.target }}
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            7z a "$out/$name.zip" "./$dir/kaleido.exe"
+          else
+            tar -czf "$out/$name.tar.gz" -C "$dir" kaleido
+          fi
+          ls -la "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kaleido-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

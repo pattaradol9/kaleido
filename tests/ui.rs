@@ -1,0 +1,589 @@
+//! UI tests on the demo cluster: screenshots at several window sizes, compared with the PNGs in
+//! `tests/snapshots/`, plus a few interactions. `UPDATE_SNAPSHOTS=1 cargo test --test ui` accepts
+//! new screenshots after an intended visual change.
+
+use eframe::egui;
+use egui_kittest::Harness;
+use kaleido::app::{App, ObjRef, Screen};
+use kaleido::k8s::kinds::Page;
+
+/// kube's client needs a Tokio runtime even though the demo connection never sends a request.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
+}
+
+/// The app on the demo cluster in a window of `width` × `height` logical points.
+fn harness(width: f32, height: f32) -> Harness<'static, App> {
+    let _runtime = runtime().enter();
+    // Built as an eframe app, so it gets the root Ui exactly as in the real window.
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(width, height))
+        .with_pixels_per_point(1.0)
+        .wgpu()
+        .build_eframe(|cc| App::demo(&cc.egui_ctx).expect("demo cluster"));
+    settle(&mut harness);
+    harness
+}
+
+/// Runs a few frames: enough for layout to settle, without waiting on repaint timers.
+fn settle(harness: &mut Harness<'_, App>) {
+    for _ in 0..4 {
+        harness.step();
+    }
+}
+
+fn go(harness: &mut Harness<'_, App>, page: Page) {
+    let view = harness
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.set_page(page);
+    settle(harness);
+}
+
+/// One test per window size: kittest wants one harness per test for snapshot bookkeeping.
+macro_rules! at_sizes {
+    ($name:ident, |$harness:ident| $body:block) => {
+        mod $name {
+            use super::*;
+            fn run(size: &str, width: f32, height: f32) {
+                let mut $harness = harness(width, height);
+                $body
+                $harness.snapshot(format!("{}_{size}", stringify!($name)));
+            }
+            #[test]
+            fn small() {
+                run("1024", 1024.0, 640.0)
+            }
+            #[test]
+            fn medium() {
+                run("1440", 1440.0, 900.0)
+            }
+            #[test]
+            fn large() {
+                run("1920", 1920.0, 1080.0)
+            }
+        }
+    };
+}
+
+at_sizes!(pods, |h| {
+    go(&mut h, Page::Kind("Pod".into()));
+});
+
+at_sizes!(deployments, |h| {
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+});
+
+at_sizes!(overview, |h| {
+    go(&mut h, Page::ClusterOverview);
+});
+
+/// Opens the details drawer on the first `key` object whose name starts with `prefix`.
+fn open_details(harness: &mut Harness<'_, App>, key: &str, prefix: &str) {
+    let view = harness
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    let obj = view
+        .conn()
+        .and_then(|c| c.store(key))
+        .and_then(|s| {
+            let mut all = s.list();
+            all.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+            all.into_iter()
+                .find(|o| o.metadata.name.as_deref().is_some_and(|n| n.starts_with(prefix)))
+        })
+        .expect("demo object");
+    view.details = Some(ObjRef::new(
+        key,
+        obj.metadata.namespace.as_deref().unwrap_or_default(),
+        obj.metadata.name.as_deref().unwrap_or_default(),
+    ));
+    settle(harness);
+}
+
+at_sizes!(details, |h| {
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+});
+
+at_sizes!(deployment_details, |h| {
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+});
+
+at_sizes!(configure, |h| {
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+    h.get_by_label("Configure").click();
+    settle(&mut h);
+});
+
+#[test]
+fn drawer_floats_over_the_list() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    let columns = |h: &Harness<'_, App>| h.get_by_label_contains("Columns").rect();
+    let before = columns(&h);
+    open_details(&mut h, "Pod", "api-gateway");
+    assert_eq!(before, columns(&h), "opening the drawer must not reflow the list");
+}
+
+#[test]
+fn each_page_keeps_its_own_drawer() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    let drawer = |h: &Harness<'_, App>| h.state().clusters[kaleido::demo::CLUSTER_ID].details.clone();
+    assert!(drawer(&h).is_some(), "the pod drawer is open");
+
+    h.get_by_label("Deployments").click();
+    settle(&mut h);
+    assert!(drawer(&h).is_none(), "deployments never opened a drawer");
+
+    h.get_by_label("Pods").click();
+    settle(&mut h);
+    let back = drawer(&h).expect("the pod drawer comes back on Pods");
+    assert!(back.key == "Pod" && back.name.starts_with("api-gateway"));
+}
+
+#[test]
+fn row_hover_spans_the_card() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    let row = h
+        .get_all_by_label_contains("checkout")
+        .next()
+        .expect("checkout pod")
+        .rect();
+    h.hover_at(egui::pos2(row.center().x, row.center().y));
+    settle(&mut h);
+    h.snapshot("row_hover");
+}
+
+#[test]
+fn configure_scales_a_deployment() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+    h.get_by_label("Configure").click();
+    settle(&mut h);
+    h.get_by_label("+").click();
+    settle(&mut h);
+    h.snapshot("configure_edited");
+    let _runtime = runtime().enter();
+    h.get_by_label("Apply").click();
+    // The demo cluster can't take writes, so the patch comes back as a failed operation.
+    for _ in 0..200 {
+        h.step();
+        if !h.state().toasts.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let toast = h.state().toasts.first().expect("Apply must send the patch");
+    assert!(
+        toast.text.contains("Update Deployment web/api-gateway"),
+        "{}",
+        toast.text
+    );
+}
+
+at_sizes!(catalog, |h| {
+    h.state_mut().screen = Screen::Catalog;
+    settle(&mut h);
+});
+
+at_sizes!(workloads, |h| {
+    go(&mut h, Page::WorkloadsOverview);
+});
+
+at_sizes!(events, |h| {
+    go(&mut h, Page::Kind("Event".into()));
+});
+
+// Interactions, driven through the accessibility tree like a user would.
+
+use eframe::egui::accesskit::Role;
+use egui_kittest::kittest::Queryable;
+
+fn page(harness: &Harness<'_, App>) -> Page {
+    harness.state().clusters[kaleido::demo::CLUSTER_ID].page.clone()
+}
+
+#[test]
+fn sidebar_click_opens_a_page() {
+    let mut h = harness(1440.0, 900.0);
+    h.get_by_label("Deployments").click();
+    settle(&mut h);
+    assert_eq!(page(&h), Page::Kind("Deployment.apps".into()));
+}
+
+#[test]
+fn find_a_resource_by_typing() {
+    let mut h = harness(1440.0, 900.0);
+    let find = h.get_by(|node| node.placeholder() == Some("Find a resource"));
+    find.focus();
+    find.type_text("ingress");
+    settle(&mut h);
+    // The tree turns into a flat list of matches; Enter opens the first.
+    assert!(h.query_by_label("Ingress Classes").is_some());
+    assert!(h.query_by_label("Pods").is_none());
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(page(&h), Page::Kind("Ingress.networking.k8s.io".into()));
+}
+
+#[test]
+fn bulk_delete_asks_first() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    // The first checkbox is the header's: it checks every row.
+    h.get_all_by_role(Role::CheckBox)
+        .next()
+        .expect("header checkbox")
+        .click();
+    settle(&mut h);
+    assert!(h.query_by_label("26 selected").is_some());
+    h.get_by_label("Delete").click();
+    settle(&mut h);
+    assert!(h.state().dialog.is_some(), "Delete must ask before deleting");
+    // The dialog's own button says Delete too; there must be exactly one per surface.
+    assert_eq!(h.get_all_by_label("Delete").count(), 2);
+    h.snapshot("confirm_delete");
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+}
+
+#[test]
+fn columns_give_way_in_narrow_windows() {
+    let mut h = harness(1920.0, 1080.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    assert!(
+        h.query_by_label_contains("Columns  +").is_none(),
+        "all columns fit at 1920"
+    );
+    h.set_size(egui::vec2(1024.0, 640.0));
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains("Columns  +").is_some(),
+        "some columns hide at 1024"
+    );
+}
+
+#[test]
+fn sidebar_keeps_its_width() {
+    let mut h = harness(1440.0, 900.0);
+    let width = |h: &Harness<'_, App>| {
+        h.get_by(|node| node.placeholder() == Some("Find a resource"))
+            .rect()
+            .width()
+    };
+    let before = width(&h);
+    for _ in 0..30 {
+        h.step();
+    }
+    assert_eq!(before, width(&h), "the sidebar must not grow frame by frame");
+}
+
+at_sizes!(preferences, |h| {
+    // The shell field's hint comes from $SHELL; pin it so the snapshot is the same everywhere.
+    h.state_mut().settings.shell = "/bin/bash".into();
+    h.state_mut().screen = Screen::Preferences;
+    settle(&mut h);
+});
+
+// Every colour must come from the palette, so a light theme has to look as finished as the dark one.
+at_sizes!(light_theme, |h| {
+    let light = kaleido::theme::theme("kaleido-light");
+    kaleido::theme::apply(&h.ctx, light);
+    h.state_mut().palette = light.palette;
+    go(&mut h, Page::Kind("Pod".into()));
+});
+
+fn on_catalog(h: &mut Harness<'_, App>) {
+    // Disconnect the demo cluster, so its card offers Connect like a fresh one.
+    h.state_mut().clusters.clear();
+    h.state_mut().screen = Screen::Catalog;
+    settle(h);
+}
+
+fn screen_is_cluster(h: &Harness<'_, App>) -> bool {
+    matches!(h.state().screen, Screen::Cluster(_))
+}
+
+#[test]
+fn catalog_connect_button_takes_one_click() {
+    let mut h = harness(1440.0, 900.0);
+    on_catalog(&mut h);
+    let _runtime = runtime().enter();
+    h.get_by_label("Connect").click();
+    settle(&mut h);
+    assert!(screen_is_cluster(&h), "one click on Connect must open the cluster");
+}
+
+#[test]
+fn catalog_card_opens_on_one_click() {
+    let mut h = harness(1440.0, 900.0);
+    on_catalog(&mut h);
+    let _runtime = runtime().enter();
+    // The middle of the card, between the status pill and the kubeconfig path, away from its buttons.
+    // The widest node with the cluster's name is the card; the hotbar avatar has it too.
+    let card = h
+        .get_all_by_label("demo-cluster")
+        .map(|n| n.rect())
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .expect("demo card");
+    h.hover_at(egui::pos2(card.center().x, card.center().y));
+    settle(&mut h);
+    h.snapshot("catalog_hover");
+    h.drag_at(egui::pos2(card.center().x, card.center().y));
+    h.step();
+    h.drop_at(egui::pos2(card.center().x, card.center().y));
+    settle(&mut h);
+    assert!(screen_is_cluster(&h), "one click on the card must open the cluster");
+}
+
+#[test]
+fn logs_from_drawer_closes_it() {
+    let _runtime = runtime().enter();
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    h.get_by_label("☰  Logs").click();
+    settle(&mut h);
+    let view = h.state().clusters.get(kaleido::demo::CLUSTER_ID).expect("demo view");
+    assert!(view.details.is_none(), "Logs must close the drawer");
+    assert!(!view.dock.tabs.is_empty(), "Logs must open in the dock");
+}
+
+#[test]
+fn pods_follow_a_live_resize() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    h.set_size(egui::vec2(1000.0, 680.0));
+    settle(&mut h);
+    h.snapshot("pods_resized_live");
+}
+
+#[test]
+fn catalog_compact_layout() {
+    let mut h = harness(1440.0, 900.0);
+    h.state_mut().settings.catalog_layout = kaleido::settings::CatalogLayout::Compact;
+    h.state_mut().screen = Screen::Catalog;
+    settle(&mut h);
+    h.snapshot("catalog_compact");
+}
+
+#[test]
+fn catalog_list_layout() {
+    let mut h = harness(1440.0, 900.0);
+    h.state_mut().settings.catalog_layout = kaleido::settings::CatalogLayout::List;
+    h.state_mut().screen = Screen::Catalog;
+    settle(&mut h);
+    h.snapshot("catalog_list");
+}
+
+#[test]
+fn workloads_collapses_while_its_page_is_open() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    // The breadcrumb also says "Workloads"; the sidebar header is the first match.
+    h.get_all_by_label("Workloads").next().expect("sidebar header").click();
+    settle(&mut h);
+    let view = h.state().clusters.get(kaleido::demo::CLUSTER_ID).expect("demo view");
+    assert!(
+        view.collapsed.contains("Workloads"),
+        "the header must close the open group"
+    );
+}
+
+/// The About dialog open, with the update check in `state`.
+fn about(state: kaleido::update::State) -> Harness<'static, App> {
+    let mut h = harness(1024.0, 640.0);
+    h.state_mut().dialog = Some(kaleido::app::Dialog::About);
+    h.state_mut().update = state;
+    settle(&mut h);
+    h
+}
+
+#[test]
+fn about_dialog() {
+    let mut h = about(Default::default());
+    h.snapshot("about_dialog");
+}
+
+#[test]
+fn about_up_to_date() {
+    let mut h = about(kaleido::update::State::UpToDate);
+    h.snapshot("about_up_to_date");
+}
+
+#[test]
+fn about_update_available() {
+    use kaleido::update::{Asset, Release, State};
+    let release = Release {
+        version: semver::Version::new(0, 2, 0),
+        page: "https://github.com/pattaradol9/kaleido/releases/tag/v0.2.0".into(),
+        notes: "Faster log streaming.\n\n- Logs keep their place when you scroll.\n- Port forwards show their status.".into(),
+        archive: Some(Asset {
+            name: "kaleido-v0.2.0-x86_64-unknown-linux-gnu.tar.gz".into(),
+            url: "https://example.test/kaleido.tar.gz".into(),
+        }),
+    };
+    let mut h = about(State::Available(release));
+    h.snapshot("about_update_available");
+}
+
+#[test]
+fn toasts() {
+    let mut h = harness(1024.0, 640.0);
+    h.state_mut().toast("Found 3 clusters", false);
+    h.state_mut().toast("Port forward failed: connection refused by the pod at 10.42.0.17:8080", true);
+    settle(&mut h);
+    h.snapshot("toasts");
+}
+
+/// A slice of the apps/v1 Deployment schema, served from the cache instead of the cluster.
+fn deployment_schema() -> std::sync::Arc<serde_json::Value> {
+    let doc = serde_json::json!({
+        "components": { "schemas": {
+            "io.k8s.api.apps.v1.Deployment": {
+                "x-kubernetes-group-version-kind": [{"group": "apps", "version": "v1", "kind": "Deployment"}],
+                "properties": {
+                    "apiVersion": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "metadata": {"type": "object"},
+                    "spec": {"$ref": "#/components/schemas/DeploymentSpec"}
+                }
+            },
+            "DeploymentSpec": {
+                "properties": {
+                    "replicas": {"type": "integer"},
+                    "selector": {"type": "object"},
+                    "strategy": {"type": "object"},
+                    "template": {"type": "object"}
+                }
+            }
+        }}
+    });
+    std::sync::Arc::new(doc)
+}
+
+#[test]
+fn edit_tab_shows_the_type_of_the_object() {
+    kaleido::k8s::schema::remember("apps/v1", Some(deployment_schema()));
+    let mut h = harness(1440.0, 900.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let conn = view.conn().expect("demo connection").clone();
+    let kind = kaleido::ui::dock::DockKind::edit(&conn, ObjRef::new("Deployment.apps", "web", "api-gateway"));
+    view.dock.open_tab(kind);
+    settle(&mut h);
+    h.snapshot("edit_tab_type");
+}
+
+/// A slice of the v1 Pod schema, for the Create tab's default Pod template.
+fn pod_schema() -> std::sync::Arc<serde_json::Value> {
+    let doc = serde_json::json!({
+        "components": { "schemas": {
+            "io.k8s.api.core.v1.Pod": {
+                "x-kubernetes-group-version-kind": [{"group": "", "version": "v1", "kind": "Pod"}],
+                "properties": {
+                    "apiVersion": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "metadata": {"type": "object"},
+                    "spec": {"$ref": "#/components/schemas/PodSpec"}
+                }
+            },
+            "PodSpec": {
+                "properties": {
+                    "containers": {"type": "array", "items": {"$ref": "#/components/schemas/Container"}},
+                    "restartPolicy": {"type": "string", "enum": ["Always", "OnFailure", "Never"]},
+                    "serviceAccountName": {"type": "string"}
+                }
+            },
+            "Container": {
+                "properties": {"image": {"type": "string"}, "name": {"type": "string"}}
+            }
+        }}
+    });
+    std::sync::Arc::new(doc)
+}
+
+#[test]
+fn create_tab_completes_field_names() {
+    // The editor fetches schemas on the runtime, so the typing steps run inside it too.
+    let _runtime = runtime().enter();
+    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
+    let mut h = harness(1440.0, 900.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
+    settle(&mut h);
+    h.get_by(|node| node.role() == Role::MultilineTextInput).click();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
+    h.get_by(|node| node.role() == Role::MultilineTextInput).type_text("  cont");
+    settle(&mut h);
+    h.snapshot("create_tab_completion");
+}
+
+#[test]
+fn enter_takes_the_completion_and_then_indents() {
+    let _runtime = runtime().enter();
+    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
+    let mut h = harness(1440.0, 900.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
+    settle(&mut h);
+    h.get_by(|node| node.role() == Role::MultilineTextInput).click();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
+    h.get_by(|node| node.role() == Role::MultilineTextInput).type_text("  cont");
+    settle(&mut h);
+    // Enter takes the highlighted suggestion instead of starting a new line.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    assert!(text.ends_with("  containers:"), "after accepting: {text:?}");
+    // The next Enter is a plain newline, indented one level under the list's key.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    assert!(text.ends_with("  containers:\n    "), "after Enter: {text:?}");
+}
+
+#[test]
+fn tab_indents_in_the_editor() {
+    let _runtime = runtime().enter();
+    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
+    let mut h = harness(1440.0, 900.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
+    settle(&mut h);
+    h.get_by(|node| node.role() == Role::MultilineTextInput).click();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
+    h.key_press(egui::Key::Tab);
+    settle(&mut h);
+    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    assert!(text.ends_with("\n  "), "after Tab: {text:?}");
+}
+
+#[test]
+fn shift_tab_outdents_the_line() {
+    let _runtime = runtime().enter();
+    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
+    let mut h = harness(1440.0, 900.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
+    settle(&mut h);
+    h.get_by(|node| node.role() == Role::MultilineTextInput).click();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
+    h.key_press(egui::Key::Tab);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    settle(&mut h);
+    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    assert!(text.ends_with("\n"), "after Shift+Tab: {text:?}");
+}

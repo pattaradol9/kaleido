@@ -1,0 +1,1333 @@
+//! Application state, the action dispatcher and the top-level frame layout.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, RichText};
+
+use crate::catalog::{self, Catalog, ClusterEntry};
+use crate::k8s::conn::Connection;
+use crate::k8s::kinds::Page;
+use crate::k8s::logs::LogQuery;
+use crate::k8s::portforward::{Forward, Target};
+use crate::k8s::{ops, util};
+use crate::settings::Settings;
+use crate::task::Task;
+use crate::theme::{self, Palette};
+use crate::ui;
+use crate::ui::dock::{Dock, DockKind};
+use crate::update;
+
+/// An object in a cluster, addressed by kind key, namespace and name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ObjRef {
+    pub key: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl ObjRef {
+    pub fn new(key: &str, namespace: &str, name: &str) -> Self {
+        Self {
+            key: key.into(),
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let kind = self.key.split('.').next().unwrap_or(&self.key);
+        if self.namespace.is_empty() {
+            format!("{kind} {}", self.name)
+        } else {
+            format!("{kind} {}/{}", self.namespace, self.name)
+        }
+    }
+}
+
+/// Cluster-changing operations. Destructive ones go through a confirmation dialog first.
+#[derive(Debug, Clone)]
+pub enum Op {
+    Delete(Vec<ObjRef>),
+    Restart(ObjRef),
+    Scale(ObjRef, i64),
+    Cordon(String),
+    Uncordon(String),
+    Drain(String),
+    Suspend(ObjRef, bool),
+    TriggerCronJob(ObjRef),
+    /// A merge patch, from the details drawer's Configure form.
+    Patch(ObjRef, serde_json::Value),
+    HelmUninstall {
+        namespace: String,
+        name: String,
+    },
+    HelmRollback {
+        namespace: String,
+        name: String,
+        revision: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Navigate(Page),
+    Back,
+    Forward,
+    Select(ObjRef),
+    CloseDetails,
+    OpenLogs {
+        namespace: String,
+        pod: String,
+        container: Option<String>,
+    },
+    OpenShell {
+        namespace: String,
+        pod: String,
+        container: Option<String>,
+    },
+    OpenTerminal,
+    Edit(ObjRef),
+    Create,
+    Confirm {
+        title: String,
+        message: String,
+        op: Op,
+    },
+    Run(Op),
+    ScaleDialog(ObjRef, i64),
+    ForwardDialog {
+        target: Target,
+        namespace: String,
+        name: String,
+        port: u16,
+    },
+    StopForward(usize),
+    OpenUrl(String),
+    Connect(String),
+    Disconnect(String),
+    ShowCatalog,
+    ShowPreferences,
+    /// Opens the About dialog.
+    ShowAbout,
+    Pin(String),
+    Unpin(String),
+    AddKubeconfig,
+    ReloadCatalog,
+    CommandPalette,
+    SetTheme(String),
+    Toast(String, bool),
+    /// Hides the window; the app keeps running from the tray.
+    HideWindow,
+    /// The titlebar's close button.
+    CloseWindow,
+    /// Opens the icon editor for a cluster.
+    EditIcon(String),
+    /// Sets the avatar colour; `None` goes back to the default.
+    SetClusterColor(String, Option<String>),
+    /// Opens a file dialog for the cluster's picture.
+    PickClusterImage(String),
+    SetClusterImage(String, PathBuf),
+    ClearClusterImage(String),
+    /// Quits for real, from the tray or the titlebar's File menu.
+    Quit,
+}
+
+pub enum ConnState {
+    Connecting(Task<Connection>),
+    Ready(Arc<Connection>),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct ListState {
+    pub sort: Option<(usize, bool)>,
+    pub checked: BTreeSet<(String, String)>,
+    pub cache: Option<ui::list::RowCache>,
+    /// Column titles the user switched off; `None` until first shown, then seeded with defaults.
+    pub hidden: Option<BTreeSet<String>>,
+}
+
+pub struct ClusterView {
+    pub entry: ClusterEntry,
+    pub state: ConnState,
+    pub page: Page,
+    pub back: Vec<Page>,
+    pub forward: Vec<Page>,
+    /// Selected namespaces; empty means all.
+    pub namespaces: BTreeSet<String>,
+    pub search: String,
+    pub lists: HashMap<String, ListState>,
+    /// The object open in the details drawer on the current page.
+    pub details: Option<ObjRef>,
+    pub details_view: ui::details::DetailsView,
+    /// Drawers left open on other pages, restored when the user goes back to that page.
+    pub parked: HashMap<Page, (ObjRef, ui::details::DetailsView)>,
+    pub dock: Dock,
+    /// Sidebar groups the user opened.
+    pub expanded: BTreeSet<String>,
+    /// Sidebar groups the user closed, which stay closed even while they hold the current page.
+    pub collapsed: BTreeSet<String>,
+    /// Text in the sidebar's "Find a resource" field.
+    pub nav_filter: String,
+    pub helm: ui::helm::HelmState,
+}
+
+impl ClusterView {
+    pub fn new(entry: ClusterEntry, state: ConnState, namespaces: BTreeSet<String>) -> Self {
+        Self {
+            entry,
+            state,
+            page: Page::ClusterOverview,
+            back: Vec::new(),
+            forward: Vec::new(),
+            namespaces,
+            search: String::new(),
+            lists: HashMap::new(),
+            details: None,
+            details_view: Default::default(),
+            parked: HashMap::new(),
+            dock: Dock::default(),
+            expanded: BTreeSet::from(["Workloads".to_string()]),
+            collapsed: BTreeSet::new(),
+            nav_filter: String::new(),
+            helm: Default::default(),
+        }
+    }
+
+    /// Switches to `page`, parking the current page's drawer and bringing back the one left open
+    /// on `page`, so each page keeps its own drawer. Returns the page left.
+    pub fn set_page(&mut self, page: Page) -> Page {
+        let view = std::mem::take(&mut self.details_view);
+        if let Some(obj) = self.details.take() {
+            self.parked.insert(self.page.clone(), (obj, view));
+        }
+        if let Some((obj, view)) = self.parked.remove(&page) {
+            self.details = Some(obj);
+            self.details_view = view;
+        }
+        std::mem::replace(&mut self.page, page)
+    }
+
+    pub fn conn(&self) -> Option<&Arc<Connection>> {
+        match &self.state {
+            ConnState::Ready(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Default namespace for new objects: the single selected namespace, else the context's.
+    pub fn target_namespace(&self) -> String {
+        if self.namespaces.len() == 1 {
+            return self.namespaces.iter().next().cloned().unwrap_or_default();
+        }
+        self.conn()
+            .map(|c| c.default_namespace.clone())
+            .unwrap_or_else(|| "default".into())
+    }
+}
+
+pub enum Screen {
+    Catalog,
+    Preferences,
+    Cluster(String),
+}
+
+pub enum Dialog {
+    Confirm {
+        title: String,
+        message: String,
+        op: Op,
+    },
+    Scale {
+        obj: ObjRef,
+        replicas: i64,
+    },
+    Forward {
+        target: Target,
+        namespace: String,
+        name: String,
+        port: u16,
+        local: String,
+        open: bool,
+    },
+    AddKubeconfig {
+        path: String,
+        pasted: String,
+        error: Option<String>,
+    },
+    About,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub catalog: Catalog,
+    pub clusters: HashMap<String, ClusterView>,
+    pub screen: Screen,
+    pub palette: Palette,
+    pub dialog: Option<Dialog>,
+    pub toasts: Vec<Toast>,
+    /// The About dialog's update check and download, kept while the dialog is closed.
+    pub update: update::State,
+    pub forwards: Vec<Forward>,
+    pending_forwards: Vec<(Task<Forward>, bool)>,
+    ops: Vec<(String, Task<String>)>,
+    pub catalog_view: ui::catalog::CatalogView,
+    pub command_palette: Option<ui::palette::PaletteState>,
+    /// Theme shown while the palette highlights a theme entry; reverted if the palette is dismissed.
+    previewing: Option<String>,
+    /// Context and page from the command line, opened on the first frame.
+    startup: Option<Startup>,
+    /// The tray icon, when the platform has one. Without it, closing the window quits the app.
+    tray: Option<crate::tray::Tray>,
+    /// Set when the user asked to quit, so the close request is not turned into a hide.
+    quitting: bool,
+    /// True while the window is hidden in the tray.
+    hidden: bool,
+    /// Decoded cluster pictures, loaded on first use and dropped when the picture changes.
+    pub icon_textures: HashMap<String, egui::TextureHandle>,
+    /// The file dialog open for a cluster's picture, and the cluster it is for.
+    icon_pick: Option<(String, Task<Option<PathBuf>>)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = Settings::load();
+        theme::apply(&cc.egui_ctx, theme::theme(&settings.theme));
+        theme::install_fallback_fonts(&cc.egui_ctx);
+        let catalog = catalog::load(&settings.kubeconfigs);
+        Self {
+            palette: theme::theme(&settings.theme).palette,
+            settings,
+            catalog,
+            clusters: HashMap::new(),
+            screen: Screen::Catalog,
+            dialog: None,
+            toasts: Vec::new(),
+            update: Default::default(),
+            forwards: Vec::new(),
+            pending_forwards: Vec::new(),
+            ops: Vec::new(),
+            catalog_view: Default::default(),
+            command_palette: None,
+            previewing: None,
+            startup: startup_args(),
+            tray: None,
+            quitting: false,
+            hidden: false,
+            icon_textures: HashMap::new(),
+            icon_pick: None,
+        }
+    }
+
+    /// Gives the app its tray icon, which keeps the window reachable after it is closed.
+    pub fn set_tray(&mut self, tray: crate::tray::Tray) {
+        self.tray = Some(tray);
+    }
+
+    /// The app on the made-up demo cluster, already connected. Settings are read-only, so a demo
+    /// session never changes the user's real settings.
+    pub fn demo(ctx: &egui::Context) -> anyhow::Result<Self> {
+        let settings = Settings {
+            read_only: true,
+            hotbar: vec![crate::demo::CLUSTER_ID.into()],
+            ..Default::default()
+        };
+        theme::apply(ctx, theme::theme(&settings.theme));
+        let entry = crate::demo::entry();
+        let conn = Arc::new(crate::demo::connection(ctx.clone())?);
+        let view = ClusterView::new(entry.clone(), ConnState::Ready(conn), BTreeSet::new());
+        Ok(Self {
+            palette: theme::theme(&settings.theme).palette,
+            settings,
+            catalog: catalog::Catalog {
+                clusters: vec![entry.clone()],
+                errors: Vec::new(),
+            },
+            clusters: HashMap::from([(entry.id.clone(), view)]),
+            screen: Screen::Cluster(entry.id),
+            dialog: None,
+            toasts: Vec::new(),
+            update: Default::default(),
+            forwards: Vec::new(),
+            pending_forwards: Vec::new(),
+            ops: Vec::new(),
+            catalog_view: Default::default(),
+            command_palette: None,
+            previewing: None,
+            startup: None,
+            tray: None,
+            quitting: false,
+            hidden: false,
+            icon_textures: HashMap::new(),
+            icon_pick: None,
+        })
+    }
+
+    /// Tray commands, and the window's close button: with a tray icon, closing hides the window
+    /// instead of ending the process.
+    fn window_events(&mut self, ctx: &egui::Context) {
+        let commands = self.tray.as_ref().map(|tray| tray.poll()).unwrap_or_default();
+        for command in commands {
+            match command {
+                crate::tray::Command::Show => self.show_window(ctx),
+                crate::tray::Command::Quit => self.quit(ctx),
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_window(ctx);
+        }
+        // A hidden window gets no frames of its own, so wake up now and then to read the tray.
+        if self.hidden {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// The close button: hides to the tray where that works, and quits where it does not.
+    fn close_window(&mut self, ctx: &egui::Context) {
+        if crate::tray::can_hide_window() {
+            self.hide_window(ctx);
+        } else {
+            self.quit(ctx);
+        }
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        // Without a tray there is no way back to a hidden window, so minimize it instead.
+        if self.tray.is_none() {
+            return ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        self.hidden = true;
+        // Wayland cannot hide a window (winit ignores `Visible` there), so minimizing is what
+        // works on every session. X11 also unmaps the window.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+
+    /// Changes one cluster's icon settings, dropping the entry once it is back to the defaults.
+    /// Returns whether anything changed.
+    fn edit_icon(&mut self, id: &str, change: impl FnOnce(&mut crate::settings::ClusterIcon)) -> bool {
+        let mut icon = self.settings.cluster_icons.get(id).cloned().unwrap_or_default();
+        let before = icon.clone();
+        change(&mut icon);
+        if icon == before {
+            return false;
+        }
+        if icon == Default::default() {
+            self.settings.cluster_icons.remove(id);
+        } else {
+            self.settings.cluster_icons.insert(id.to_string(), icon);
+        }
+        true
+    }
+
+    /// Decodes the uploaded pictures that are not on the GPU yet.
+    fn load_icons(&mut self, ctx: &egui::Context) {
+        for (id, icon) in &self.settings.cluster_icons {
+            let Some(file) = &icon.image else { continue };
+            if self.icon_textures.contains_key(id) {
+                continue;
+            }
+            if let Some(image) = crate::icons::load(file) {
+                let texture = ctx.load_texture(format!("cluster-icon-{id}"), image, Default::default());
+                self.icon_textures.insert(id.clone(), texture);
+            }
+        }
+    }
+
+    /// The action for a picture the file dialog returned, if the user picked one.
+    fn take_icon_pick(&mut self) -> Option<Action> {
+        let result = self.icon_pick.as_ref()?.1.take()?;
+        let (id, _) = self.icon_pick.take()?;
+        match result {
+            Ok(Some(path)) => Some(Action::SetClusterImage(id, path)),
+            Ok(None) => None,
+            Err(err) => {
+                self.toast(format!("Couldn't open the file dialog: {err}"), true);
+                None
+            }
+        }
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // Closing needs the UI to run. If it stalls, end the process instead of leaving it running.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            std::process::exit(0);
+        });
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn active_view(&mut self) -> Option<&mut ClusterView> {
+        match &self.screen {
+            Screen::Cluster(id) => self.clusters.get_mut(id),
+            _ => None,
+        }
+    }
+
+    fn connect(&mut self, ctx: &egui::Context, id: &str) {
+        if let Some(view) = self.clusters.get(id)
+            && !matches!(view.state, ConnState::Failed(_))
+        {
+            self.screen = Screen::Cluster(id.to_string());
+            return;
+        }
+        let Some(entry) = self.catalog.clusters.iter().find(|c| c.id == id).cloned() else {
+            self.toast(format!("Cluster {id} is no longer in any kubeconfig"), true);
+            return;
+        };
+        let repaint = ctx.clone();
+        let e = entry.clone();
+        let task = Task::spawn(ctx, async move { Connection::connect(e, repaint).await });
+        let namespaces = self.settings.namespaces.get(id).cloned().unwrap_or_default();
+        self.clusters.insert(
+            id.to_string(),
+            ClusterView::new(entry, ConnState::Connecting(task), namespaces.into_iter().collect()),
+        );
+        self.screen = Screen::Cluster(id.to_string());
+    }
+
+    fn run_op(&mut self, ctx: &egui::Context, op: Op) {
+        let Some(view) = self.active_view() else { return };
+        let Some(conn) = view.conn().cloned() else { return };
+        let helm = ui::helm::helm_for(&self.settings, &conn.entry);
+        if let Op::Delete(objs) = &op
+            && let Some(view) = self.active_view()
+            && view.details.as_ref().is_some_and(|d| objs.contains(d))
+        {
+            view.details = None;
+        }
+        if let Op::Delete(objs) = &op
+            && let Some(view) = self.active_view()
+        {
+            view.parked.retain(|_, (obj, _)| !objs.contains(obj));
+        }
+        if matches!(op, Op::HelmUninstall { .. } | Op::HelmRollback { .. })
+            && let Some(view) = self.active_view()
+        {
+            view.helm.refresh_after_op = true;
+        }
+        let (label, task): (String, Task<String>) = match op {
+            Op::Delete(objs) => {
+                let label = if objs.len() == 1 {
+                    format!("Delete {}", objs[0].label())
+                } else {
+                    format!("Delete {} objects", objs.len())
+                };
+                let n = objs.len();
+                (
+                    label,
+                    Task::spawn(ctx, async move {
+                        for o in objs {
+                            ops::delete(conn.clone(), o.key, o.namespace, o.name).await?;
+                        }
+                        Ok(if n == 1 {
+                            "Deleted".into()
+                        } else {
+                            format!("Deleted {n} objects")
+                        })
+                    }),
+                )
+            }
+            Op::Restart(o) => (
+                format!("Restart {}", o.label()),
+                Task::spawn(ctx, async move {
+                    ops::restart(conn, o.key, o.namespace, o.name).await?;
+                    Ok("Rollout restart triggered".into())
+                }),
+            ),
+            Op::Scale(o, n) => (
+                format!("Scale {}", o.label()),
+                Task::spawn(ctx, async move {
+                    ops::scale(conn, o.key, o.namespace, o.name, n).await?;
+                    Ok(format!("Scaled to {n} replicas"))
+                }),
+            ),
+            Op::Cordon(node) => (
+                format!("Cordon {node}"),
+                Task::spawn(ctx, async move {
+                    ops::set_unschedulable(conn, node, true).await?;
+                    Ok("Node cordoned".into())
+                }),
+            ),
+            Op::Uncordon(node) => (
+                format!("Uncordon {node}"),
+                Task::spawn(ctx, async move {
+                    ops::set_unschedulable(conn, node, false).await?;
+                    Ok("Node uncordoned".into())
+                }),
+            ),
+            Op::Drain(node) => (
+                format!("Drain {node}"),
+                Task::spawn(ctx, async move {
+                    let n = ops::drain(conn, node).await?;
+                    Ok(format!("Node drained, {n} pods evicted"))
+                }),
+            ),
+            Op::Suspend(o, s) => (
+                format!("{} {}", if s { "Suspend" } else { "Resume" }, o.label()),
+                Task::spawn(ctx, async move {
+                    ops::set_suspend(conn, o.namespace, o.name, s).await?;
+                    Ok(if s { "Suspended".into() } else { "Resumed".into() })
+                }),
+            ),
+            Op::TriggerCronJob(o) => (
+                format!("Trigger {}", o.label()),
+                Task::spawn(ctx, async move {
+                    let job = ops::trigger_cronjob(conn, o.namespace, o.name).await?;
+                    Ok(format!("Created Job {job}"))
+                }),
+            ),
+            Op::Patch(o, patch) => (
+                format!("Update {}", o.label()),
+                Task::spawn(ctx, async move {
+                    ops::patch(conn, o.key, o.namespace, o.name, patch).await?;
+                    Ok("Changes applied".into())
+                }),
+            ),
+            Op::HelmUninstall { namespace, name } => (
+                format!("Uninstall release {name}"),
+                Task::spawn(ctx, async move {
+                    helm.uninstall(namespace, name)
+                        .await
+                        .map(|_| "Release uninstalled".into())
+                }),
+            ),
+            Op::HelmRollback {
+                namespace,
+                name,
+                revision,
+            } => (
+                format!("Rollback {name}"),
+                Task::spawn(ctx, async move {
+                    helm.rollback(namespace, name, revision)
+                        .await
+                        .map(|_| format!("Rolled back to revision {revision}"))
+                }),
+            ),
+        };
+        self.ops.push((label, task));
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Navigate(page) => {
+                if let Some(view) = self.active_view()
+                    && view.page != page
+                {
+                    let previous = view.set_page(page);
+                    view.back.push(previous);
+                    view.forward.clear();
+                }
+            }
+            Action::Back => {
+                if let Some(view) = self.active_view()
+                    && let Some(page) = view.back.pop()
+                {
+                    let current = view.set_page(page);
+                    view.forward.push(current);
+                }
+            }
+            Action::Forward => {
+                if let Some(view) = self.active_view()
+                    && let Some(page) = view.forward.pop()
+                {
+                    let current = view.set_page(page);
+                    view.back.push(current);
+                }
+            }
+            Action::Select(obj) => {
+                if let Some(view) = self.active_view() {
+                    view.details = Some(obj);
+                    view.details_view = Default::default();
+                }
+            }
+            Action::CloseDetails => {
+                if let Some(view) = self.active_view() {
+                    view.details = None;
+                }
+            }
+            Action::OpenLogs {
+                namespace,
+                pod,
+                container,
+            } => {
+                let (tail, timestamps) = (self.settings.log_tail_lines, self.settings.log_timestamps);
+                if let Some(view) = self.active_view()
+                    && let Some(conn) = view.conn().cloned()
+                {
+                    let containers = view_containers(&conn, &namespace, &pod);
+                    let container = container.or_else(|| containers.first().cloned()).unwrap_or_default();
+                    let query = LogQuery {
+                        namespace,
+                        pod,
+                        container,
+                        tail_lines: tail,
+                        timestamps,
+                        previous: false,
+                        follow: true,
+                    };
+                    view.dock.open_tab(DockKind::logs(&conn, query, containers, ctx));
+                }
+            }
+            Action::OpenShell {
+                namespace,
+                pod,
+                container,
+            } => {
+                if let Some(view) = self.active_view()
+                    && let Some(conn) = view.conn().cloned()
+                {
+                    let containers = view_containers(&conn, &namespace, &pod);
+                    let container = container.or_else(|| containers.first().cloned()).unwrap_or_default();
+                    view.dock
+                        .open_tab(DockKind::pod_shell(conn, namespace, pod, container, ctx));
+                }
+            }
+            Action::OpenTerminal => {
+                let shell = self.settings.shell();
+                if let Some(view) = self.active_view() {
+                    let kind = DockKind::local_terminal(&view.entry, &shell, ctx);
+                    view.dock.open_tab(kind);
+                }
+            }
+            Action::Edit(obj) => {
+                if let Some(view) = self.active_view()
+                    && let Some(conn) = view.conn().cloned()
+                {
+                    view.dock.open_tab(DockKind::edit(&conn, obj));
+                }
+            }
+            Action::Create => {
+                if let Some(view) = self.active_view() {
+                    let ns = view.target_namespace();
+                    view.dock.open_tab(DockKind::create(ns));
+                }
+            }
+            Action::Confirm { title, message, op } => self.dialog = Some(Dialog::Confirm { title, message, op }),
+            Action::Run(op) => self.run_op(ctx, op),
+            Action::ScaleDialog(obj, replicas) => self.dialog = Some(Dialog::Scale { obj, replicas }),
+            Action::ForwardDialog {
+                target,
+                namespace,
+                name,
+                port,
+            } => {
+                self.dialog = Some(Dialog::Forward {
+                    target,
+                    namespace,
+                    name,
+                    port,
+                    local: String::new(),
+                    open: true,
+                });
+            }
+            Action::StopForward(i) => {
+                if i < self.forwards.len() {
+                    let f = self.forwards.remove(i);
+                    self.toast(format!("Stopped forwarding localhost:{}", f.local_port), false);
+                }
+            }
+            Action::OpenUrl(url) => {
+                if let Err(err) = open::that_detached(&url) {
+                    self.toast(format!("Opening {url}: {err}"), true);
+                }
+            }
+            Action::Connect(id) => self.connect(ctx, &id),
+            Action::Disconnect(id) => {
+                self.clusters.remove(&id);
+                self.forwards.retain(|f| f.cluster_id != id);
+                if matches!(&self.screen, Screen::Cluster(active) if *active == id) {
+                    self.screen = Screen::Catalog;
+                }
+            }
+            Action::ShowCatalog => self.screen = Screen::Catalog,
+            Action::ShowPreferences => self.screen = Screen::Preferences,
+            Action::ShowAbout => self.dialog = Some(Dialog::About),
+            Action::Pin(id) => {
+                if !self.settings.hotbar.contains(&id) {
+                    self.settings.hotbar.push(id);
+                    self.settings.save();
+                }
+            }
+            Action::Unpin(id) => {
+                self.settings.hotbar.retain(|h| *h != id);
+                self.settings.save();
+            }
+            Action::AddKubeconfig => {
+                self.dialog = Some(Dialog::AddKubeconfig {
+                    path: String::new(),
+                    pasted: String::new(),
+                    error: None,
+                });
+            }
+            Action::ReloadCatalog => {
+                self.catalog = catalog::load(&self.settings.kubeconfigs);
+                let n = self.catalog.clusters.len();
+                self.toast(format!("Found {n} clusters"), false);
+            }
+            Action::CommandPalette => self.command_palette = Some(Default::default()),
+            Action::SetTheme(id) => {
+                let t = theme::theme(&id);
+                theme::apply(ctx, t);
+                self.palette = t.palette;
+                self.settings.theme = t.id.to_string();
+                self.settings.save();
+            }
+            Action::Toast(text, error) => self.toast(text, error),
+            Action::HideWindow => self.hide_window(ctx),
+            // The titlebar's X: hides to the tray, or quits when there is no tray to come back from.
+            Action::CloseWindow if self.tray.is_some() => self.close_window(ctx),
+            Action::EditIcon(id) => self.catalog_view.icon_editor = Some(id),
+            Action::SetClusterColor(id, color) => {
+                if self.edit_icon(&id, |icon| icon.color = color) {
+                    self.settings.save();
+                }
+            }
+            Action::PickClusterImage(id) => {
+                if self.icon_pick.is_none() {
+                    let task = Task::spawn(ctx, async {
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Choose a picture for this cluster")
+                            .add_filter("Pictures", &["png", "jpg", "jpeg"])
+                            .pick_file()
+                            .await;
+                        Ok(picked.map(|file| file.path().to_path_buf()))
+                    });
+                    self.icon_pick = Some((id, task));
+                }
+            }
+            Action::SetClusterImage(id, path) => {
+                if self.settings.read_only {
+                    self.toast("Demo mode doesn't change icons", true);
+                    return;
+                }
+                match crate::icons::import(&id, &path) {
+                    Ok(file) => {
+                        self.edit_icon(&id, |icon| icon.image = Some(file));
+                        self.icon_textures.remove(&id);
+                        self.settings.save();
+                    }
+                    Err(err) => self.toast(format!("Couldn't use that picture: {err}"), true),
+                }
+            }
+            Action::ClearClusterImage(id) => {
+                if let Some(file) = self.settings.cluster_icons.get(&id).and_then(|i| i.image.clone()) {
+                    crate::icons::remove(&file);
+                }
+                self.icon_textures.remove(&id);
+                if self.edit_icon(&id, |icon| icon.image = None) {
+                    self.settings.save();
+                }
+            }
+            Action::CloseWindow => self.quit(ctx),
+            Action::Quit => self.quit(ctx),
+        }
+    }
+
+    fn poll_background(&mut self) {
+        for view in self.clusters.values_mut() {
+            if let ConnState::Connecting(task) = &view.state
+                && let Some(result) = task.take()
+            {
+                view.state = match result {
+                    Ok(conn) => {
+                        let conn = Arc::new(conn);
+                        // Warm the stores the sidebar and namespace picker need right away.
+                        let _ = conn.store("Namespace");
+                        conn.ensure_metrics();
+                        ConnState::Ready(conn)
+                    }
+                    Err(err) => ConnState::Failed(format!("{err:#}")),
+                };
+            }
+        }
+
+        let mut finished = Vec::new();
+        self.ops.retain(|(label, task)| match task.take() {
+            Some(result) => {
+                finished.push(match result {
+                    Ok(msg) => (format!("{label}: {msg}"), false),
+                    Err(err) => (format!("{label} failed: {err:#}"), true),
+                });
+                false
+            }
+            None => true,
+        });
+        for (text, error) in finished {
+            self.toast(text, error);
+        }
+
+        let mut started = Vec::new();
+        self.pending_forwards.retain_mut(|(task, open)| match task.take() {
+            Some(result) => {
+                started.push((result, *open));
+                false
+            }
+            None => true,
+        });
+        for (result, open) in started {
+            match result {
+                Ok(forward) => {
+                    let url = forward.url();
+                    self.toast(
+                        format!(
+                            "Forwarding {url} -> {}/{}:{}",
+                            forward.namespace, forward.name, forward.remote_port
+                        ),
+                        false,
+                    );
+                    if open {
+                        let _ = open::that_detached(&url);
+                    }
+                    self.forwards.push(forward);
+                }
+                Err(err) => self.toast(format!("Port forward failed: {err:#}"), true),
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(dialog) = &mut self.dialog else { return };
+        let mut close = false;
+        let p = self.palette;
+        let modal = egui::Modal::new(egui::Id::new("dialog"))
+            .frame(ui::dialog_frame(&p))
+            .backdrop_color(egui::Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                match dialog {
+                    Dialog::Confirm { title, message, op } => {
+                        ui::dialog_title(ui, title, message, &p);
+                        // Several objects are listed one per line, so they can be checked before
+                        // confirming.
+                        if let Op::Delete(objs) = op
+                            && objs.len() > 1
+                        {
+                            egui::Frame::new()
+                                .fill(p.terminal_bg)
+                                .stroke(egui::Stroke::new(1.0, p.border))
+                                .corner_radius(ui::radius::M)
+                                .inner_margin(ui::margin_xy(ui::space::M, ui::space::S))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = ui::space::XS;
+                                        for obj in objs.iter() {
+                                            let text = if obj.namespace.is_empty() {
+                                                obj.name.clone()
+                                            } else {
+                                                format!("{}/{}", obj.namespace, obj.name)
+                                            };
+                                            ui.add(egui::Label::new(RichText::new(text).monospace()).truncate());
+                                        }
+                                    });
+                                });
+                        }
+                        let verb = if matches!(op, Op::Delete(_)) {
+                            "Delete"
+                        } else {
+                            "Confirm"
+                        };
+                        ui::dialog_footer(ui, |ui| {
+                            if ui::danger_button(ui, verb, &p).clicked() {
+                                actions.push(Action::Run(op.clone()));
+                                close = true;
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::Scale { obj, replicas } => {
+                        ui::dialog_title(ui, &format!("Scale {}", obj.name), &obj.label(), &p);
+                        ui.horizontal(|ui| {
+                            ui.label("Desired replicas");
+                            ui.add_space(8.0);
+                            if ui::tool_button(ui, "−", &p).clicked() {
+                                *replicas = (*replicas - 1).max(0);
+                            }
+                            ui::number_field(ui, replicas, 0..=1000, 0.1, 64.0, &p);
+                            if ui::tool_button(ui, "+", &p).clicked() {
+                                *replicas += 1;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.spacing_mut().slider_width = ui.available_width();
+                        ui.add(egui::Slider::new(replicas, 0..=50).show_value(false));
+                        ui::dialog_footer(ui, |ui| {
+                            if ui::primary_button(ui, "Scale", &p).clicked() {
+                                actions.push(Action::Run(Op::Scale(obj.clone(), *replicas)));
+                                close = true;
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::Forward {
+                        target,
+                        namespace,
+                        name,
+                        port,
+                        local,
+                        open,
+                    } => {
+                        let kind = if *target == Target::Pod { "pod" } else { "service" };
+                        ui::dialog_title(
+                            ui,
+                            "Port Forwarding",
+                            &format!("Forward {kind} {namespace}/{name} port {port} to a local port."),
+                            &p,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Local port");
+                            ui::text_field(ui, local, "random", 90.0);
+                        });
+                        ui.add_space(4.0);
+                        ui::checkbox(ui, open, "Open in browser", &p);
+                        ui::dialog_footer(ui, |ui| {
+                            if ui::primary_button(ui, "Start", &p).clicked() {
+                                match local
+                                    .trim()
+                                    .parse::<u16>()
+                                    .or_else(|e| if local.trim().is_empty() { Ok(0) } else { Err(e) })
+                                {
+                                    Ok(local_port) => {
+                                        if let Screen::Cluster(id) = &self.screen
+                                            && let Some(conn) = self.clusters.get(id).and_then(|v| v.conn().cloned())
+                                        {
+                                            let (t, ns, n, rp, c) =
+                                                (*target, namespace.clone(), name.clone(), *port, ctx.clone());
+                                            let task = Task::spawn(ctx, async move {
+                                                Forward::start(conn, t, ns, n, rp, local_port, c).await
+                                            });
+                                            self.pending_forwards.push((task, *open));
+                                        }
+                                        close = true;
+                                    }
+                                    Err(_) => actions.push(Action::Toast(
+                                        "Local port must be a number from 1 to 65535".into(),
+                                        true,
+                                    )),
+                                }
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::About => close |= ui::about::show(ui, &p, &mut self.update, actions),
+                    Dialog::AddKubeconfig { path, pasted, error } => {
+                        ui::dialog_title(
+                            ui,
+                            "Add Clusters",
+                            "Add a kubeconfig file or folder to sync, or paste kubeconfig content.",
+                            &p,
+                        );
+                        ui.label("Kubeconfig file or folder");
+                        ui::text_field(ui, path, "~/.kube/other-config", f32::INFINITY);
+                        ui.add_space(10.0);
+                        ui.label("…or paste kubeconfig YAML");
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(pasted)
+                                    .code_editor()
+                                    .desired_rows(10)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                        if let Some(err) = error {
+                            ui.colored_label(p.error, err.as_str());
+                        }
+                        ui::dialog_footer(ui, |ui| {
+                            if ui::primary_button(ui, "Add", &p).clicked() {
+                                let result = if !pasted.trim().is_empty() {
+                                    catalog::save_pasted(&Settings::dir(), pasted)
+                                } else {
+                                    let expanded = expand_home(path.trim());
+                                    if expanded.exists() {
+                                        Ok(expanded)
+                                    } else {
+                                        Err(anyhow::anyhow!("{} does not exist", expanded.display()))
+                                    }
+                                };
+                                match result {
+                                    Ok(file) => {
+                                        if !self.settings.kubeconfigs.contains(&file) {
+                                            self.settings.kubeconfigs.push(file);
+                                            self.settings.save();
+                                        }
+                                        actions.push(Action::ReloadCatalog);
+                                        close = true;
+                                    }
+                                    Err(err) => *error = Some(format!("{err:#}")),
+                                }
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+            });
+        if close || modal.should_close() {
+            self.dialog = None;
+        }
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        self.toasts
+            .retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 12 } else { 5 }));
+        if self.toasts.is_empty() {
+            return;
+        }
+        let p = self.palette;
+        egui::Area::new(egui::Id::new("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -36.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let mut dismiss = None;
+                for (i, t) in self.toasts.iter().enumerate() {
+                    if ui::toast::show(ui, &t.text, t.error, &p) {
+                        dismiss = Some(i);
+                    }
+                    ui.add_space(8.0);
+                }
+                if let Some(i) = dismiss {
+                    self.toasts.remove(i);
+                }
+            });
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let (palette, escape, back, fwd) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)
+                    | i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),
+                i.key_pressed(egui::Key::Escape),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight),
+            )
+        });
+        if palette {
+            actions.push(Action::CommandPalette);
+        }
+        if back {
+            actions.push(Action::Back);
+        }
+        if fwd {
+            actions.push(Action::Forward);
+        }
+        let focused_widget = ctx.memory(|m| m.focused().is_some());
+        if escape && self.dialog.is_none() && self.command_palette.is_none() && !focused_widget {
+            actions.push(Action::CloseDetails);
+        }
+    }
+}
+
+struct Startup {
+    context: String,
+    page: Option<Page>,
+    select: Option<String>,
+}
+
+/// `kaleido [CONTEXT] [--page PAGE] [--select [NAMESPACE/]NAME]`, where PAGE is a kind key such as
+/// `Pod` or `Deployment.apps`, or one of `overview`, `workloads`, `port-forwards`, `helm-charts`,
+/// `helm-releases`. `--select` opens that object's details on the page's kind.
+fn startup_args() -> Option<Startup> {
+    let mut args = std::env::args().skip(1);
+    let (mut context, mut page, mut select) = (None, None, None);
+    while let Some(arg) = args.next() {
+        if arg == "--select" {
+            select = args.next();
+            continue;
+        }
+        if arg == "--page" {
+            page = args.next().map(|p| match p.as_str() {
+                "overview" => Page::ClusterOverview,
+                "workloads" => Page::WorkloadsOverview,
+                "port-forwards" => Page::PortForwards,
+                "helm-charts" => Page::HelmCharts,
+                "helm-releases" => Page::HelmReleases,
+                _ => Page::Kind(p),
+            });
+        } else if !arg.starts_with('-') {
+            context = Some(arg);
+        }
+    }
+    context.map(|context| Startup { context, page, select })
+}
+
+pub fn expand_home(path: &str) -> std::path::PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+        None => std::path::PathBuf::from(path),
+    }
+}
+
+fn view_containers(conn: &Connection, namespace: &str, pod: &str) -> Vec<String> {
+    conn.store("Pod")
+        .and_then(|s| s.get(namespace, pod))
+        .map(|p| {
+            util::arr_at(&p, "/spec/containers")
+                .iter()
+                .chain(util::arr_at(&p, "/spec/initContainers"))
+                .map(|c| util::vstr(c, "/name").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(root);
+    }
+
+    // The window is transparent (see main.rs): outside the rounded corners nothing is painted.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+}
+
+impl App {
+    /// Draws one frame and applies what the user did. Separate from [`eframe::App::ui`] so tests
+    /// can drive it without an eframe window.
+    pub fn show(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        // Fill the whole window first, so any sliver between panels shows the page colour.
+        root.painter().rect_filled(root.max_rect(), 0.0, self.palette.bg);
+        if let Some(Startup { context, page, select }) = self.startup.take() {
+            match self
+                .catalog
+                .clusters
+                .iter()
+                .find(|c| c.context == context)
+                .map(|c| c.id.clone())
+            {
+                Some(id) => {
+                    self.connect(&ctx, &id);
+                    if let (Some(page), Some(view)) = (page, self.clusters.get_mut(&id)) {
+                        view.set_page(page.clone());
+                        if let (Page::Kind(key), Some(target)) = (&page, select) {
+                            let (ns, name) = target.split_once('/').unwrap_or(("", &target));
+                            view.details = Some(ObjRef::new(key, ns, name));
+                        }
+                    }
+                }
+                None => self.toast(format!("No kubeconfig context named {context}"), true),
+            }
+        }
+        self.poll_background();
+        self.window_events(&ctx);
+        self.load_icons(&ctx);
+        let mut actions = Vec::new();
+        actions.extend(self.take_icon_pick());
+        self.shortcuts(&ctx, &mut actions);
+
+        let history = match &self.screen {
+            Screen::Cluster(id) => self
+                .clusters
+                .get(id)
+                .map(|v| (!v.back.is_empty(), !v.forward.is_empty())),
+            _ => None,
+        };
+        let (can_back, can_forward) = history.unwrap_or((false, false));
+        ui::titlebar::show(root, can_back, can_forward, &self.palette, &mut actions);
+        ui::titlebar::resize_edges(&ctx);
+
+        ui::catalog::hotbar(root, self, &mut actions);
+
+        match &self.screen {
+            Screen::Catalog => ui::catalog::show(root, self, &mut actions),
+            Screen::Preferences => ui::prefs::show(root, self, &mut actions),
+            Screen::Cluster(id) => {
+                let id = id.clone();
+                let (settings, palette, forwards) = (&self.settings, self.palette, &self.forwards);
+                match self.clusters.get_mut(&id) {
+                    Some(view) => ui::cluster::show(root, view, settings, &palette, forwards, &mut actions),
+                    None => self.screen = Screen::Catalog,
+                }
+            }
+        }
+
+        ui::catalog::icon_editor(&ctx, self, &mut actions);
+
+        if self.command_palette.is_some() {
+            let items = ui::palette::items(self);
+            let palette = self.palette;
+            let state = self.command_palette.as_mut().expect("checked above");
+            let (done, chosen) = ui::palette::show(&ctx, state, &items, &palette);
+            let highlighted = match ui::palette::highlighted(state, &items) {
+                Some(Action::SetTheme(id)) => id.clone(),
+                _ => self.settings.theme.clone(),
+            };
+            let picked_theme = matches!(chosen, Some(Action::SetTheme(_)));
+            if let Some(action) = chosen {
+                actions.push(action);
+            }
+            if done {
+                self.command_palette = None;
+                if !picked_theme && self.previewing.take().is_some_and(|t| t != self.settings.theme) {
+                    let t = theme::theme(&self.settings.theme);
+                    theme::apply(&ctx, t);
+                    self.palette = t.palette;
+                }
+                self.previewing = None;
+            } else if self.previewing.as_deref() != Some(highlighted.as_str()) {
+                let t = theme::theme(&highlighted);
+                theme::apply(&ctx, t);
+                self.palette = t.palette;
+                self.previewing = Some(highlighted);
+            }
+        }
+
+        self.dialogs(&ctx, &mut actions);
+        for action in actions {
+            self.apply(&ctx, action);
+        }
+        self.toasts(&ctx);
+        ui::titlebar::finish(&ctx, &self.palette);
+
+        // Persist namespace choices, which Lens remembers per cluster.
+        let mut changed = false;
+        for (id, view) in &self.clusters {
+            let current: Vec<String> = view.namespaces.iter().cloned().collect();
+            if self.settings.namespaces.get(id) != Some(&current) {
+                self.settings.namespaces.insert(id.clone(), current);
+                changed = true;
+            }
+        }
+        if changed {
+            self.settings.save();
+        }
+        // Ages and live status tick even without watch events.
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+}
