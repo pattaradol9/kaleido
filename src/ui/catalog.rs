@@ -123,18 +123,26 @@ pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 // Clear of the separator, and of the open cluster's ring, which reaches 5 points out.
                 ui.add_space(space::M);
                 clusters(ui, app, &p, actions);
-                if super::hotbar_button(ui, "✚", false, "Add clusters from kubeconfig", &p).clicked() {
+                if super::hotbar_button(ui, super::Icon::Plus, false, "Add clusters from kubeconfig", &p).clicked() {
                     actions.push(Action::AddKubeconfig);
                 }
             });
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.y = space::XS;
                 let prefs = matches!(app.screen, Screen::Preferences);
-                if super::hotbar_button(ui, "⚙", prefs, "Preferences", &p).clicked() {
+                if super::hotbar_button(ui, super::Icon::Gear, prefs, "Preferences", &p).clicked() {
                     actions.push(Action::ShowPreferences);
                 }
                 let keys = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
-                if super::hotbar_button(ui, "⌘", false, &format!("Command palette ({keys})"), &p).clicked() {
+                if super::hotbar_button(
+                    ui,
+                    super::Icon::Command,
+                    false,
+                    &format!("Command palette ({keys})"),
+                    &p,
+                )
+                .clicked()
+                {
                     actions.push(Action::CommandPalette);
                 }
             });
@@ -225,10 +233,23 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::primary_button(ui, "✚  Add clusters", &p).clicked() {
+                    if ui
+                        .add(super::Button::new("Add clusters", &p).primary().icon(super::Icon::Plus))
+                        .clicked()
+                    {
                         actions.push(Action::AddKubeconfig);
                     }
-                    if super::tool_button(ui, "⟳  Reload", &p).clicked() {
+                    let reloading = app
+                        .catalog_reloading_until
+                        .is_some_and(|until| std::time::Instant::now() < until);
+                    if reloading {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                    let label = if reloading { "Reloading…" } else { "Reload" };
+                    if ui
+                        .add_enabled(!reloading, super::Button::new(label, &p).icon(super::Icon::Reload))
+                        .clicked()
+                    {
                         actions.push(Action::ReloadCatalog);
                     }
                     super::search_box(ui, &mut app.catalog_view.search, "Filter clusters", &p);
@@ -401,7 +422,10 @@ fn list(ui: &mut egui::Ui, app: &App, rows: &[ClusterEntry], p: &Palette, action
             0 => {
                 ui.horizontal(|ui| {
                     cluster_avatar(ui, app, &c.id, &name, 24.0);
-                    ui.add(egui::Label::new(RichText::new(&name).strong()).truncate());
+                    // The name connects, like the Connect button beside it.
+                    if super::link(ui, &name, p) {
+                        actions.push(Action::Connect(c.id.clone()));
+                    }
                 });
             }
             1 => {
@@ -434,9 +458,9 @@ fn list(ui: &mut egui::Ui, app: &App, rows: &[ClusterEntry], p: &Palette, action
                     }
                     let pinned = app.settings.hotbar.contains(&c.id);
                     let (icon, tip) = if pinned {
-                        ("★", "Unpin from hotbar")
+                        (super::Icon::StarFilled, "Unpin from hotbar")
                     } else {
-                        ("☆", "Pin to hotbar")
+                        (super::Icon::Star, "Pin to hotbar")
                     };
                     if super::icon_button(ui, icon, tip, p).clicked() {
                         actions.push(if pinned {
@@ -496,7 +520,7 @@ fn card_body(
             None => super::pill(ui, "disconnected", p.muted, p),
         };
         if let Some(ns) = &c.namespace {
-            ui.label(RichText::new(format!("▣ {ns}")).size(12.0).color(p.muted));
+            ui.label(RichText::new(ns.to_string()).size(12.0).color(p.muted));
         }
     });
     ui.add_space(4.0);
@@ -519,9 +543,9 @@ fn card_body(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (icon, tip) = if pinned {
-                ("★", "Unpin from hotbar")
+                (super::Icon::StarFilled, "Unpin from hotbar")
             } else {
-                ("☆", "Pin to hotbar")
+                (super::Icon::Star, "Pin to hotbar")
             };
             if super::icon_button(ui, icon, tip, p).clicked() {
                 actions.push(if pinned {

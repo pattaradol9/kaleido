@@ -90,7 +90,9 @@ impl Editor {
         if !focused {
             self.manual = false;
         }
-        let caret_rect = caret.filter(|_| focused).map(|c| output.galley.pos_from_cursor(CCursor::new(c)));
+        let caret_rect = caret
+            .filter(|_| focused)
+            .map(|c| output.galley.pos_from_cursor(CCursor::new(c)));
         paint_lines(ui, &output, caret_rect, p);
         self.refresh(text, caret.filter(|_| focused));
 
@@ -199,7 +201,9 @@ impl Editor {
         if self.dismissed == Some((caret, text.len())) {
             return;
         }
-        let Some(completion) = complete(text, caret) else { return };
+        let Some(completion) = complete(text, caret) else {
+            return;
+        };
         if completion.items.is_empty() || (completion.empty && !self.manual) {
             return;
         }
@@ -211,9 +215,22 @@ impl Editor {
         });
     }
 
-    fn accept(&mut self, ctx: &egui::Context, id: egui::Id, text: &mut String, item: &Item, start: usize, caret: usize) {
+    fn accept(
+        &mut self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        text: &mut String,
+        item: &Item,
+        start: usize,
+        caret: usize,
+    ) {
         replace(text, start, caret, &item.insert);
-        set_selection(ctx, id, start + item.insert.chars().count(), start + item.insert.chars().count());
+        set_selection(
+            ctx,
+            id,
+            start + item.insert.chars().count(),
+            start + item.insert.chars().count(),
+        );
         ctx.memory_mut(|m| m.request_focus(id));
         self.open = None;
         self.manual = false;
@@ -501,7 +518,11 @@ fn apply_block(ctx: &egui::Context, id: egui::Id, text: &mut String, start: usiz
 fn block(text: &str, start: usize, end: usize, kind: Block) -> (String, usize, usize) {
     let chars: Vec<char> = text.chars().collect();
     // A selection that ends at the start of a line leaves that line out.
-    let end = if end > start && chars[end - 1] == '\n' { end - 1 } else { end };
+    let end = if end > start && chars[end - 1] == '\n' {
+        end - 1
+    } else {
+        end
+    };
     let first = chars[..start].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
     let last = chars[end..]
         .iter()
@@ -534,7 +555,10 @@ fn block(text: &str, start: usize, end: usize, kind: Block) -> (String, usize, u
                     let indent = l.len() - l.trim_start().len();
                     if commented {
                         let rest = &l[indent..];
-                        let stripped = rest.strip_prefix("# ").or_else(|| rest.strip_prefix('#')).unwrap_or(rest);
+                        let stripped = rest
+                            .strip_prefix("# ")
+                            .or_else(|| rest.strip_prefix('#'))
+                            .unwrap_or(rest);
                         format!("{}{stripped}", &l[..indent])
                     } else {
                         format!("{}# {}", &l[..min], &l[min..])
@@ -714,7 +738,10 @@ mod tests {
     fn a_sibling_item_is_not_an_ancestor() {
         let text = "spec:\n  containers:\n    - name: a\n    - na";
         let spot = spot(text, end(text)).unwrap();
-        assert_eq!(spot.path, [Seg::Field("spec".into()), Seg::Field("containers".into()), Seg::Item]);
+        assert_eq!(
+            spot.path,
+            [Seg::Field("spec".into()), Seg::Field("containers".into()), Seg::Item]
+        );
         assert_eq!(spot.prefix, "na");
     }
 
@@ -734,7 +761,10 @@ mod tests {
 
     #[test]
     fn enter_indents_to_the_key_and_deeper_after_a_block() {
-        assert_eq!(newline_indent("spec:\n  replicas: 1", end("spec:\n  replicas: 1")), "\n  ");
+        assert_eq!(
+            newline_indent("spec:\n  replicas: 1", end("spec:\n  replicas: 1")),
+            "\n  "
+        );
         assert_eq!(newline_indent("spec:", 5), "\n  ");
         assert_eq!(newline_indent("  - name: a", end("  - name: a")), "\n    ");
     }
@@ -771,7 +801,14 @@ mod tests {
 
     #[test]
     fn highlighting_covers_every_char_of_a_line() {
-        for line in ["  - name: \"web\" # the name", "replicas: 3", "", "# note", "- true", "image: http://x"] {
+        for line in [
+            "  - name: \"web\" # the name",
+            "replicas: 3",
+            "",
+            "# note",
+            "- true",
+            "image: http://x",
+        ] {
             let joined: String = tokens(line).iter().map(|(_, piece)| *piece).collect();
             assert_eq!(joined, line);
         }

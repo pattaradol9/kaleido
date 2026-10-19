@@ -1,11 +1,17 @@
 //! The Configure tab of the details drawer: a form for what people change most on a workload
-//! (replicas, images, environment and resources), sent as one merge patch, so a routine change
-//! doesn't need a trip through the YAML editor.
+//! (replicas, images, environment and resources) and on config objects (config map and secret
+//! values, quotas, autoscaler limits and disruption budgets), sent as one merge patch, so a
+//! routine change doesn't need a trip through the YAML editor.
 
+use std::collections::BTreeSet;
+
+use base64::Engine;
 use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
 use kube::api::DynamicObject;
 use serde_json::{Map, Value, json};
 
+use super::config_form;
+use super::glyph::Icon;
 use super::{section, size, space};
 use crate::app::{Action, ObjRef, Op};
 use crate::k8s::conn::Connection;
@@ -17,8 +23,147 @@ const CONTAINERS: &str = "/spec/template/spec/containers";
 
 /// Kinds with a Configure tab, when the user may patch them.
 pub fn supports(conn: &Connection, key: &str) -> bool {
-    matches!(key, "Deployment.apps" | "StatefulSet.apps" | "DaemonSet.apps")
+    (matches!(
+        key,
+        "Deployment.apps" | "StatefulSet.apps" | "DaemonSet.apps" | "ConfigMap" | "Secret" | "ResourceQuota"
+    ) || config_form::schema(key).is_some())
         && conn.resource(key).is_some_and(|r| r.can("patch"))
+}
+
+/// What the Edit button promises for this kind.
+pub fn edit_hint(key: &str) -> &'static str {
+    match key {
+        "ConfigMap" => "Change the values in this config map",
+        "Secret" => "Change the values in this secret",
+        "ResourceQuota" => "Change the hard limits and scopes",
+        "HorizontalPodAutoscaler.autoscaling" => "Change replicas, metrics and scaling behaviour",
+        "PodDisruptionBudget.policy" => "Change how many pods must stay up",
+        "LimitRange" => "Change default and maximum sizes",
+        "VerticalPodAutoscaler.autoscaling.k8s.io" => "Change the update mode and container bounds",
+        "PriorityClass.scheduling.k8s.io" => "Change the default flag and description",
+        k if k.contains("WebhookConfiguration") => "Change failure policy and timeouts",
+        _ => "Change replicas, images, environment and resources",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DataKind {
+    ConfigMap,
+    Secret,
+    Quota,
+}
+
+impl DataKind {
+    fn of(key: &str) -> Option<Self> {
+        match key {
+            "ConfigMap" => Some(Self::ConfigMap),
+            "Secret" => Some(Self::Secret),
+            "ResourceQuota" => Some(Self::Quota),
+            _ => None,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::ConfigMap | Self::Secret => "Data",
+            Self::Quota => "Hard limits",
+        }
+    }
+}
+
+/// The key/value pairs of a config map, a secret or a quota.
+#[derive(Clone, PartialEq)]
+struct DataForm {
+    kind: DataKind,
+    entries: Vec<Entry>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Entry {
+    key: String,
+    /// The text as edited; for a binary secret value, the stored base64, which is not editable.
+    value: String,
+    binary: bool,
+    /// Added in this form, so its key is still being typed.
+    fresh: bool,
+}
+
+/// Characters a config map or secret key may hold.
+fn is_data_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 253
+        && key != "."
+        && key != ".."
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+impl DataForm {
+    fn load(kind: DataKind, obj: &DynamicObject) -> Self {
+        let path = if kind == DataKind::Quota { "/spec/hard" } else { "/data" };
+        let entries = util::get(obj, path)
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .map(|(key, v)| {
+                        let text = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                        let (value, binary) = if kind == DataKind::Secret {
+                            match base64::engine::general_purpose::STANDARD
+                                .decode(&text)
+                                .ok()
+                                .and_then(|b| String::from_utf8(b).ok())
+                            {
+                                Some(decoded) => (decoded, false),
+                                None => (text, true),
+                            }
+                        } else {
+                            (text, false)
+                        };
+                        Entry {
+                            key: key.clone(),
+                            value,
+                            binary,
+                            fresh: false,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { kind, entries }
+    }
+
+    /// The merge patch for what differs from `base`: changed values, and `null` for removed keys.
+    fn patch(&self, base: &DataForm) -> Value {
+        let mut map = Map::new();
+        for e in &self.entries {
+            if e.binary {
+                continue;
+            }
+            let key = e.key.trim();
+            if base
+                .entries
+                .iter()
+                .any(|b| b.key == key && b.value == e.value && !b.binary)
+            {
+                continue;
+            }
+            let value = match self.kind {
+                DataKind::Secret => json!(base64::engine::general_purpose::STANDARD.encode(&e.value)),
+                _ => json!(e.value),
+            };
+            map.insert(key.into(), value);
+        }
+        for b in &base.entries {
+            if !self.entries.iter().any(|e| e.key.trim() == b.key) {
+                map.insert(b.key.clone(), Value::Null);
+            }
+        }
+        match self.kind {
+            DataKind::Quota => json!({"spec": {"hard": map}}),
+            _ => json!({"data": map}),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -26,6 +171,9 @@ struct Form {
     /// `None` for kinds without replicas (DaemonSets).
     replicas: Option<i64>,
     containers: Vec<ContainerForm>,
+    data: Option<DataForm>,
+    /// The fields of a config kind with a standard schema; see [`super::config_form`].
+    doc: Option<Value>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -82,6 +230,8 @@ impl Form {
         Self {
             replicas: kinds::is_scalable(key).then(|| util::i64_at(obj, "/spec/replicas").unwrap_or(1)),
             containers,
+            data: DataKind::of(key).map(|kind| DataForm::load(kind, obj)),
+            doc: config_form::schema(key).map(|s| config_form::load(s, &obj.data)),
         }
     }
 }
@@ -142,6 +292,10 @@ pub struct Editor {
     key: String,
     base: Form,
     form: Form,
+    /// Secret entries (by position) whose value is shown in the clear.
+    shown: BTreeSet<usize>,
+    /// Immutable config maps and secrets can't be patched at all.
+    immutable: bool,
 }
 
 impl Editor {
@@ -151,6 +305,8 @@ impl Editor {
             key: key.to_string(),
             base: form.clone(),
             form,
+            shown: BTreeSet::new(),
+            immutable: util::get(obj, "/immutable").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 
@@ -181,6 +337,42 @@ impl Editor {
     /// What has to be fixed before the form can be applied.
     fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.immutable {
+            out.push("This object is immutable; delete and recreate it to change it".to_string());
+        }
+        if let Some(data) = &self.form.data {
+            let mut seen = BTreeSet::new();
+            for e in &data.entries {
+                let key = e.key.trim();
+                if data.kind != DataKind::Quota && !is_data_key(key) {
+                    out.push(if key.is_empty() {
+                        "A key has no name".to_string()
+                    } else {
+                        format!("\"{key}\" isn't a valid key; use letters, digits, - _ and .")
+                    });
+                } else if key.is_empty() {
+                    out.push("A limit has no name".to_string());
+                } else if !seen.insert(key) {
+                    out.push(format!("{key} is set twice"));
+                }
+                if data.kind == DataKind::Quota && !e.value.trim().is_empty() && !is_quota(e.value.trim()) {
+                    out.push(format!(
+                        "{key}: \"{}\" isn't a quantity like 10, 500m or 1Gi",
+                        e.value.trim()
+                    ));
+                }
+                if data.kind == DataKind::Quota && e.value.trim().is_empty() {
+                    out.push(format!("{key}: the limit can't be empty"));
+                }
+            }
+        }
+        if let (Some(schema), Some(doc)) = (config_form::schema(&self.key), &self.form.doc) {
+            out.extend(config_form::problems(
+                schema,
+                &self.key,
+                &config_form::effective(schema, doc),
+            ));
+        }
         for c in &self.form.containers {
             if c.image.trim().is_empty() {
                 out.push(format!("{}: the image can't be empty", c.name));
@@ -218,6 +410,19 @@ impl Editor {
     /// object, since a merge patch replaces lists.
     fn patch(&self, obj: &DynamicObject) -> Value {
         let mut spec = Map::new();
+        let mut patch = json!({});
+        if let (Some(schema), Some(doc), Some(base)) = (config_form::schema(&self.key), &self.form.doc, &self.base.doc)
+        {
+            patch = config_form::diff(base, &config_form::effective(schema, doc));
+        }
+        if let (Some(data), Some(base)) = (&self.form.data, &self.base.data)
+            && data != base
+        {
+            config_form::merge(&mut patch, data.patch(base));
+        }
+        if self.form.data.is_some() || self.form.doc.is_some() {
+            return patch;
+        }
         if self.form.replicas != self.base.replicas
             && let Some(replicas) = self.form.replicas
         {
@@ -250,11 +455,18 @@ fn is_quantity(text: &str, suffixes: &[&str]) -> bool {
     number && (suffix.is_empty() || suffixes.contains(&suffix))
 }
 
-fn is_cpu(text: &str) -> bool {
+pub(super) fn is_cpu(text: &str) -> bool {
     is_quantity(text, &["m"])
 }
 
-fn is_memory(text: &str) -> bool {
+pub(super) fn is_quota(text: &str) -> bool {
+    is_quantity(
+        text,
+        &["m", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "k", "M", "G", "T", "P", "E"],
+    )
+}
+
+pub(super) fn is_memory(text: &str) -> bool {
     is_quantity(
         text,
         &["Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "k", "M", "G", "T", "P", "E"],
@@ -335,12 +547,17 @@ fn footer(
                     )
                 } else if let Some(problem) = problems.first() {
                     (problem.clone(), p.error)
+                } else if dirty && editor.form.data.as_ref().is_some_and(|d| d.kind != DataKind::Quota) {
+                    (
+                        "Running pods read these at start; restart them to pick up changes".to_string(),
+                        p.muted,
+                    )
                 } else if dirty && editor.form.containers != editor.base.containers {
                     ("Container changes roll out new pods".to_string(), p.muted)
                 } else if dirty {
                     ("Unsaved changes".to_string(), p.muted)
                 } else {
-                    ("Edit a field to change this workload".to_string(), p.muted)
+                    ("Edit a field to change this object".to_string(), p.muted)
                 };
                 ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
             });
@@ -349,12 +566,15 @@ fn footer(
 }
 
 fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette) {
+    config_form::style(ui, p);
     let base = editor.base.clone();
     if let Some(replicas) = &mut editor.form.replicas {
         section(ui, "Replicas", p);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::XS;
-            let less = ui.add_enabled_ui(*replicas > 0, |ui| step_button(ui, "−", p)).inner;
+            let less = ui
+                .add_enabled_ui(*replicas > 0, |ui| step_button(ui, Icon::Minus, "Fewer replicas", p))
+                .inner;
             if less.clicked() {
                 *replicas -= 1;
             }
@@ -362,13 +582,21 @@ fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette
             if base.replicas != Some(*replicas) {
                 changed_mark(ui, value.rect, p);
             }
-            if step_button(ui, "+", p).clicked() {
+            if step_button(ui, Icon::Plus, "More replicas", p).clicked() {
                 *replicas += 1;
             }
             ui.add_space(space::M);
             let ready = util::i64_at(obj, "/status/readyReplicas").unwrap_or(0);
             ui.label(RichText::new(format!("{ready} ready now")).color(p.muted));
         });
+    }
+
+    if let (Some(schema), Some(doc), Some(was)) = (config_form::schema(&editor.key), &mut editor.form.doc, &base.doc) {
+        config_form::show(ui, schema, &editor.key, doc, was, p);
+    }
+
+    if let (Some(data), Some(was)) = (&mut editor.form.data, &base.data) {
+        data_section(ui, data, was, &mut editor.shown, p);
     }
 
     for (ci, c) in editor.form.containers.iter_mut().enumerate() {
@@ -477,7 +705,7 @@ fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette
                             changed_mark(ui, value.rect, p);
                         }
                     }
-                    if super::icon_button(ui, "🗙", "Remove this variable", p).clicked() {
+                    if super::icon_button(ui, Icon::Close, "Remove this variable", p).clicked() {
                         remove = Some(ei);
                     }
                 });
@@ -487,13 +715,160 @@ fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette
             c.env.remove(i);
         }
         ui.add_space(space::XS);
-        if super::tool_button(ui, "✚  Add variable", p).clicked() {
+        if ui.add(super::Button::new("Add variable", p).icon(Icon::Plus)).clicked() {
             c.env.push(EnvVar {
                 name: String::new(),
                 value: String::new(),
                 from: None,
             });
         }
+    }
+}
+
+/// The editable pairs of a config map, secret or quota.
+fn data_section(ui: &mut egui::Ui, data: &mut DataForm, was: &DataForm, shown: &mut BTreeSet<usize>, p: &Palette) {
+    let kind = data.kind;
+    section(ui, &format!("{}  ·  {}", kind.title(), data.entries.len()), p);
+    let width = ui.available_width();
+    let mut remove = None;
+    let mut rows = |ui: &mut egui::Ui| {
+        for (i, e) in data.entries.iter_mut().enumerate() {
+            let old = was.entries.iter().find(|w| w.key == e.key.trim());
+            let moved = old.is_none_or(|o| o.value != e.value);
+            if kind == DataKind::Quota {
+                let remove_width = 28.0;
+                let name_width = ((width - remove_width - 2.0 * space::S) * 0.5).max(100.0);
+                let value_width = (width - name_width - remove_width - 2.0 * space::S).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    let name = field(ui, &mut e.key, "requests.cpu", name_width, true, (i, "qkey"));
+                    if old.is_none() {
+                        changed_mark(ui, name.rect, p);
+                    }
+                    let value = field(ui, &mut e.value, "10", value_width, true, (i, "qvalue"));
+                    if moved && old.is_some() {
+                        changed_mark(ui, value.rect, p);
+                    }
+                    if super::icon_button(ui, Icon::Close, "Remove this limit", p).clicked() {
+                        remove = Some(i);
+                    }
+                });
+                ui.add_space(space::XS);
+                continue;
+            }
+            let secret = kind == DataKind::Secret;
+            let clear = shown.contains(&i);
+            if i > 0 {
+                let y = ui.cursor().top() + space::XS;
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+                ui.add_space(space::M + space::XS);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::XS;
+                let room = (ui.available_width() - 90.0).max(80.0);
+                if e.fresh {
+                    let key = field(ui, &mut e.key, "KEY", room, true, (i, "key"));
+                    changed_mark(ui, key.rect, p);
+                } else {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(room, size::CONTROL),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&e.key).monospace().strong().color(p.text)).truncate(),
+                            );
+                        },
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if super::icon_button(ui, Icon::Close, "Remove this key", p).clicked() {
+                        remove = Some(i);
+                    }
+                    if secret && !e.binary && super::small_button(ui, if clear { "Hide" } else { "Show" }, p).clicked()
+                    {
+                        if clear {
+                            shown.remove(&i);
+                        } else {
+                            shown.insert(i);
+                        }
+                    }
+                });
+            });
+            ui.add_space(space::XS);
+            if e.binary {
+                ui.label(RichText::new("Binary value; edit it in YAML").size(12.0).color(p.muted));
+            } else {
+                let font = egui::FontId::monospace(12.5);
+                let response = if secret && !clear {
+                    // Hidden values aren't editable: show how much there is, and Show reveals it.
+                    let chars = e.value.chars().count();
+                    egui::Frame::new()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(super::radius::M)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("••••••••").color(p.muted));
+                                let text = match chars {
+                                    0 => "empty".to_string(),
+                                    1 => "1 character".to_string(),
+                                    n => format!("{n} characters"),
+                                };
+                                ui.label(RichText::new(text).size(12.0).color(p.muted));
+                            });
+                        })
+                        .response
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .id_salt((i, "scroll"))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut e.value)
+                                    .id_salt((i, "value"))
+                                    .font(font)
+                                    .margin(super::margin_xy(space::S + 2.0, 7.0))
+                                    .desired_rows(1)
+                                    .desired_width(f32::INFINITY),
+                            )
+                        })
+                        .inner
+                };
+                if moved && old.is_some() {
+                    changed_mark(ui, response.rect, p);
+                }
+            }
+        }
+    };
+    if kind == DataKind::Quota {
+        rows(ui);
+    } else {
+        config_form::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            rows(ui);
+        });
+    }
+    if let Some(i) = remove {
+        data.entries.remove(i);
+        shown.clear();
+    }
+    ui.add_space(space::XS);
+    let add = if kind == DataKind::Quota {
+        "Add limit"
+    } else {
+        "Add key"
+    };
+    if ui.add(super::Button::new(add, p).icon(Icon::Plus)).clicked() {
+        data.entries.push(Entry {
+            key: String::new(),
+            value: String::new(),
+            binary: false,
+            fresh: true,
+        });
+        shown.insert(data.entries.len() - 1);
     }
 }
 
@@ -544,8 +919,8 @@ fn changed_mark(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
     );
 }
 
-fn step_button(ui: &mut egui::Ui, text: &str, p: &Palette) -> egui::Response {
-    ui.add(super::Button::new(text, p).min_width(size::CONTROL))
+fn step_button(ui: &mut egui::Ui, icon: Icon, name: &str, p: &Palette) -> egui::Response {
+    ui.add(super::Button::new("", p).icon(icon).name(name).min_width(size::CONTROL))
 }
 
 #[cfg(test)]
@@ -615,6 +990,65 @@ mod tests {
         assert_eq!(editor.problems().len(), 2);
         assert!(is_cpu("1.5") && is_cpu("250m") && !is_cpu("250Mi"));
         assert!(is_memory("512Mi") && is_memory("1G") && !is_memory("1.2.3Gi"));
+    }
+
+    fn object(v: Value) -> DynamicObject {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn config_map_patch_sets_changed_and_nulls_removed_keys() {
+        let obj = object(json!({
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"},
+            "data": {"A": "1", "B": "2", "C": "3"},
+        }));
+        let mut editor = Editor::new("ConfigMap", &obj);
+        assert_eq!(editor.patch(&obj), json!({}));
+        let data = editor.form.data.as_mut().unwrap();
+        data.entries[0].value = "one".into();
+        data.entries.remove(1);
+        data.entries.push(Entry {
+            key: "D".into(),
+            value: "4\n".into(),
+            binary: false,
+            fresh: true,
+        });
+        assert!(editor.problems().is_empty());
+        assert_eq!(editor.patch(&obj), json!({"data": {"A": "one", "B": null, "D": "4\n"}}));
+        editor.form.data.as_mut().unwrap().entries[0].key = "bad key".into();
+        assert_eq!(editor.problems().len(), 1);
+    }
+
+    #[test]
+    fn secret_values_are_decoded_and_sent_as_base64() {
+        let obj = object(json!({
+            "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s"},
+            "data": {"pw": "aHVudGVyMg==", "bin": "/w=="},
+        }));
+        let mut editor = Editor::new("Secret", &obj);
+        let data = editor.form.data.as_mut().unwrap();
+        assert_eq!(data.entries[1].value, "hunter2");
+        assert!(data.entries[0].binary);
+        data.entries[1].value = "hunter3".into();
+        assert_eq!(editor.patch(&obj), json!({"data": {"pw": "aHVudGVyMw=="}}));
+    }
+
+    #[test]
+    fn autoscaler_edits_patch_only_what_changed() {
+        let key = "HorizontalPodAutoscaler.autoscaling";
+        let hpa = object(json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "h"},
+            "spec": {"minReplicas": 2, "maxReplicas": 5, "scaleTargetRef": {"kind": "Deployment", "name": "web"}},
+            "status": {"currentReplicas": 3},
+        }));
+        let mut editor = Editor::new(key, &hpa);
+        assert!(!editor.dirty());
+        assert_eq!(editor.patch(&hpa), json!({}));
+        editor.form.doc.as_mut().unwrap()["spec"]["maxReplicas"] = json!(8);
+        assert!(editor.problems().is_empty());
+        assert_eq!(editor.patch(&hpa), json!({"spec": {"maxReplicas": 8}}));
+        editor.form.doc.as_mut().unwrap()["spec"]["minReplicas"] = json!(9);
+        assert_eq!(editor.problems().len(), 1);
     }
 
     #[test]

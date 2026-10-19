@@ -46,15 +46,18 @@ pub async fn fetch(client: Client, api_version: String) -> Result<Arc<Value>> {
 /// The object schema of `kind`, found by the group-version-kind each schema declares.
 pub fn kind_schema<'a>(doc: &'a Value, api_version: &str, kind: &str) -> Option<&'a Value> {
     let (group, version) = api_version.rsplit_once('/').unwrap_or(("", api_version));
-    doc.pointer("/components/schemas")?.as_object()?.values().find(|schema| {
-        schema
-            .get("x-kubernetes-group-version-kind")
-            .and_then(Value::as_array)
-            .is_some_and(|gvks| {
-                gvks.iter()
-                    .any(|gvk| gvk["group"] == group && gvk["version"] == version && gvk["kind"] == kind)
-            })
-    })
+    doc.pointer("/components/schemas")?
+        .as_object()?
+        .values()
+        .find(|schema| {
+            schema
+                .get("x-kubernetes-group-version-kind")
+                .and_then(Value::as_array)
+                .is_some_and(|gvks| {
+                    gvks.iter()
+                        .any(|gvk| gvk["group"] == group && gvk["version"] == version && gvk["kind"] == kind)
+                })
+        })
 }
 
 /// Follows `$ref`s and `allOf` wrappers to the schema they stand for.
@@ -103,7 +106,10 @@ pub fn fields(doc: &Value, schema: &Value) -> Vec<(String, String)> {
     sorted
         .into_iter()
         .map(|(name, field)| {
-            let ty = resolve(doc, field).get("type").and_then(Value::as_str).unwrap_or("object");
+            let ty = resolve(doc, field)
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("object");
             (name.clone(), ty.to_string())
         })
         .collect()
@@ -155,7 +161,11 @@ mod tests {
         let strategy = at(
             &doc,
             root,
-            &[Seg::Field("spec".into()), Seg::Field("strategy".into()), Seg::Field("type".into())],
+            &[
+                Seg::Field("spec".into()),
+                Seg::Field("strategy".into()),
+                Seg::Field("type".into()),
+            ],
         )
         .unwrap();
         assert_eq!(enum_values(&doc, strategy), ["Recreate", "RollingUpdate"]);

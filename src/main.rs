@@ -5,9 +5,12 @@
 
 use anyhow::Result;
 use eframe::egui;
-use kaleido::{app, tray};
+use kaleido::{app, shell_env, tray};
 
 fn main() -> Result<()> {
+    // Before the runtime starts any thread: Finder-launched apps lack the shell's PATH.
+    shell_env::import_login_path();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "kaleido=info,kube=warn".into()),
@@ -46,10 +49,18 @@ fn main() -> Result<()> {
                 kaleido::theme::install_fallback_fonts(&cc.egui_ctx);
                 return Ok(Box::new(app::App::demo(&cc.egui_ctx)?));
             }
+            tray::wake_on_events(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            kaleido::reopen::watch(&cc.egui_ctx);
             let mut app = app::App::new(cc);
             match tray::Tray::new() {
                 Ok(tray) => app.set_tray(tray),
                 Err(err) => tracing::warn!("no tray icon; closing the window will quit: {err}"),
+            }
+            #[cfg(target_os = "macos")]
+            match kaleido::app_menu::AppMenu::install() {
+                Ok(menu) => app.set_menu(menu),
+                Err(err) => tracing::warn!("no menu bar: {err}"),
             }
             Ok(Box::new(app))
         }),

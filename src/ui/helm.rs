@@ -94,6 +94,9 @@ struct ChartDetail {
     versions: Loadable<Vec<Chart>>,
     version: String,
     readme: Loadable<String>,
+    markdown: egui_commonmark::CommonMarkCache,
+    /// The README as the viewer is given it, prepared once when it arrives.
+    readme_text: String,
     install: Option<InstallForm>,
 }
 
@@ -120,7 +123,7 @@ pub struct HelmState {
 }
 
 fn error_or_spinner<T>(ui: &mut egui::Ui, l: &Loadable<T>, p: &Palette) -> bool {
-    if l.loading() {
+    if l.loading() && l.value.is_none() {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new());
             ui.label(RichText::new("Loading…").color(p.muted));
@@ -152,24 +155,29 @@ pub fn releases(
 
     if let Some(detail) = &mut state.release {
         let mut close = false;
-        egui::Panel::right("helm-release")
-            .resizable(true)
-            .default_size(620.0)
-            .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin::same(12)))
-            .show(ui, |ui| release_detail(ui, detail, &h, p, actions, &mut close));
+        let area = ctx
+            .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
+            .unwrap_or(ui.max_rect());
+        super::details::shell(&ctx, area, egui::Id::new("helm-release"), p, |ui| {
+            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                release_detail(ui, detail, &h, p, actions, &mut close);
+            });
+        });
         if close {
             state.release = None;
         }
     }
 
-    ui.horizontal(|ui| {
-        if super::tool_button(ui, "⟳  Refresh", p).clicked() && !state.releases.loading() {
-            state.releases.start(&ctx, h.clone().releases());
-        }
-        if state.releases.loading() {
-            ui.add(egui::Spinner::new());
-        }
-    });
+    // One busy indicator: the button says "Refreshing…" while a reload runs, and the "Loading…"
+    // line below only shows before the first list has arrived.
+    let busy = state.releases.loading();
+    let label = if busy { "Refreshing…" } else { "Refresh" };
+    if ui
+        .add_enabled(!busy, super::Button::new(label, p).icon(super::Icon::Reload))
+        .clicked()
+    {
+        state.releases.start(&ctx, h.clone().releases());
+    }
     if error_or_spinner(ui, &state.releases, p) {
         return;
     }
@@ -274,7 +282,7 @@ fn release_detail(
         ui.label(RichText::new(&d.name).strong().size(16.0));
         ui.label(RichText::new(&d.chart).color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if super::icon_button(ui, "🗙", "Close", p).clicked() {
+            if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;
             }
             if super::danger_button(ui, "Uninstall", p).clicked() {
@@ -368,7 +376,7 @@ fn release_detail(
                 return;
             }
             let Some(Ok(revisions)) = &d.history.value else { return };
-            egui::ScrollArea::both().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Grid::new("history")
                     .num_columns(5)
                     .striped(true)
@@ -466,55 +474,90 @@ pub fn charts(
 
     if let Some(detail) = &mut state.chart {
         let mut close = false;
-        egui::Panel::right("helm-chart")
-            .resizable(true)
-            .default_size(620.0)
-            .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin::same(12)))
-            .show(ui, |ui| {
-                chart_detail(ui, detail, &h, &default_ns, p, actions, &mut close)
+        let area = ctx
+            .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
+            .unwrap_or(ui.max_rect());
+        super::details::shell(&ctx, area, egui::Id::new("helm-chart"), p, |ui| {
+            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                chart_detail(ui, detail, &h, &default_ns, p, actions, &mut close);
             });
+        });
         if close {
             state.chart = None;
         }
     }
 
-    egui::CollapsingHeader::new("Repositories")
+    let repo_count = match &state.repos.value {
+        Some(Ok(repos)) => repos.len(),
+        _ => 0,
+    };
+    let title = if repo_count > 0 {
+        format!("Repositories ({repo_count})")
+    } else {
+        "Repositories".to_string()
+    };
+    egui::CollapsingHeader::new(title)
         .default_open(false)
-        .show(ui, |ui| {
+        .show_unindented(ui, |ui| {
+            ui.add_space(super::space::XS);
             error_or_spinner(ui, &state.repos, p);
-            if let Some(Ok(repos)) = &state.repos.value {
-                if repos.is_empty() {
-                    ui.label(RichText::new("No repositories configured.").color(p.muted));
+            super::card_rows(ui, p, |ui| {
+                if let Some(Ok(repos)) = &state.repos.value {
+                    if repos.is_empty() {
+                        ui.label(RichText::new("No repositories configured.").color(p.muted));
+                    }
+                    for r in repos {
+                        super::row_break(ui, p);
+                        ui.horizontal(|ui| {
+                            // The name gets a third of the row, the address the rest, and Remove stays
+                            // at the right edge: nothing here is wider than the window.
+                            let name_width = (ui.available_width() * 0.3).clamp(90.0, 220.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(name_width, super::size::CONTROL),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_width(name_width);
+                                    ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if super::small_button(ui, "Remove", p).clicked() && !state.repo_op.loading() {
+                                    state.repo_op.start(&ctx, h.clone().remove_repo(r.name.clone()));
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&r.url).color(p.muted)).truncate())
+                                        .on_hover_text(&r.url);
+                                });
+                            });
+                        });
+                    }
                 }
-                egui::Grid::new("repos")
-                    .num_columns(3)
-                    .spacing([14.0, 4.0])
-                    .show(ui, |ui| {
-                        for r in repos {
-                            ui.label(RichText::new(&r.name).strong());
-                            ui.label(&r.url);
-                            if super::small_button(ui, "Remove", p).clicked() && !state.repo_op.loading() {
-                                state.repo_op.start(&ctx, h.clone().remove_repo(r.name.clone()));
-                            }
-                            ui.end_row();
-                        }
-                    });
-            }
-            ui.horizontal(|ui| {
-                super::text_field(ui, &mut state.new_repo.0, "name", 120.0);
-                super::text_field(ui, &mut state.new_repo.1, "https://charts.example.com", 300.0);
-                let ok = !state.new_repo.0.trim().is_empty() && !state.new_repo.1.trim().is_empty();
-                if ui
-                    .add_enabled(ok && !state.repo_op.loading(), super::Button::new("Add repository", p))
-                    .clicked()
-                {
-                    let (name, url) = (state.new_repo.0.trim().to_string(), state.new_repo.1.trim().to_string());
-                    state.repo_op.start(&ctx, h.clone().add_repo(name, url));
-                    state.new_repo = Default::default();
-                }
-                if state.repo_op.loading() {
-                    ui.add(egui::Spinner::new());
-                }
+                super::row_break(ui, p);
+                ui.horizontal(|ui| {
+                    let button = 132.0;
+                    let gap = ui.spacing().item_spacing.x;
+                    let name_width = (ui.available_width() * 0.25).clamp(100.0, 200.0);
+                    super::text_field(ui, &mut state.new_repo.0, "name", name_width);
+                    let url_width = (ui.available_width() - button - gap).max(120.0);
+                    super::text_field(ui, &mut state.new_repo.1, "https://charts.example.com", url_width);
+                    let ok = !state.new_repo.0.trim().is_empty() && !state.new_repo.1.trim().is_empty();
+                    let label = if state.repo_op.loading() {
+                        "Adding…"
+                    } else {
+                        "Add repository"
+                    };
+                    if ui
+                        .add_enabled(
+                            ok && !state.repo_op.loading(),
+                            super::Button::new(label, p).min_width(button),
+                        )
+                        .clicked()
+                    {
+                        let (name, url) = (state.new_repo.0.trim().to_string(), state.new_repo.1.trim().to_string());
+                        state.repo_op.start(&ctx, h.clone().add_repo(name, url));
+                        state.new_repo = Default::default();
+                    }
+                });
             });
         });
     ui.add_space(6.0);
@@ -582,11 +625,15 @@ fn chart_detail(
 ) {
     let ctx = ui.ctx().clone();
     d.versions.poll();
-    d.readme.poll();
+    if d.readme.poll()
+        && let Some(Ok(text)) = &d.readme.value
+    {
+        d.readme_text = readable(text);
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new(&d.chart.name).strong().size(16.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if super::icon_button(ui, "🗙", "Close", p).clicked() {
+            if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;
             }
             if d.install.is_none() && super::primary_button(ui, "Install", p).clicked() {
@@ -699,56 +746,116 @@ fn chart_detail(
     if error_or_spinner(ui, &d.readme, p) {
         return;
     }
-    if let Some(Ok(readme)) = &d.readme.value {
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            markdown(ui, readme, p);
+    if let Some(Ok(_)) = &d.readme.value {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui_commonmark::CommonMarkViewer::new().show(ui, &mut d.markdown, &d.readme_text);
         });
     }
 }
 
-/// A light Markdown renderer for chart READMEs: headings, code blocks, bullets and paragraphs.
-fn markdown(ui: &mut egui::Ui, text: &str, p: &Palette) {
+/// READMEs open with `<!-- … -->` markers that the viewer would print as text.
+fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("-->") {
+            Some(end) => rest = &rest[start + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What the viewer is given: no comments, and tables turned into lists. A chart's parameter tables
+/// are several columns wide and the drawer is narrow, so each row becomes a short block instead:
+/// the first cell on its own line, then the others each under their column's name.
+fn readable(text: &str) -> String {
+    let text = strip_html_comments(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
     let mut in_code = false;
-    let mut code = String::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code {
-                egui::Frame::new()
-                    .fill(p.terminal_bg)
-                    .corner_radius(4)
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(code.trim_end()).monospace().size(12.0)).wrap());
-                    });
-                code.clear();
-            }
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
             in_code = !in_code;
+        }
+        let is_table = !in_code && line.contains('|') && lines.get(i + 1).is_some_and(|next| is_table_rule(next));
+        if !is_table {
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
             continue;
         }
-        if in_code {
-            code.push_str(line);
-            code.push('\n');
-            continue;
+        let header = table_cells(line);
+        i += 2;
+        while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+            let cells = table_cells(lines[i]);
+            let mut cells = cells.iter().enumerate().filter(|(_, c)| !c.is_empty());
+            if let Some((_, first)) = cells.next() {
+                out.push_str(&format!("**{}**  \n", first.replace('`', "")));
+            }
+            for (n, cell) in cells {
+                match header.get(n).filter(|h| !h.is_empty()) {
+                    Some(h) => out.push_str(&format!("*{h}:* {cell}  \n")),
+                    None => out.push_str(&format!("{cell}  \n")),
+                }
+            }
+            out.push('\n');
+            i += 1;
         }
-        let trimmed = line.trim();
-        if let Some(h) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(h).strong().size(14.0));
-        } else if let Some(h) = trimmed.strip_prefix("## ") {
-            ui.add_space(6.0);
-            ui.label(RichText::new(h).strong().size(16.0));
-        } else if let Some(h) = trimmed.strip_prefix("# ") {
-            ui.add_space(8.0);
-            ui.label(RichText::new(h).strong().size(19.0));
-        } else if let Some(item) = trimmed.strip_prefix("- ").or(trimmed.strip_prefix("* ")) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("•");
-                ui.add(egui::Label::new(item.replace('`', "")).wrap());
-            });
-        } else if trimmed.is_empty() {
-            ui.add_space(4.0);
-        } else {
-            ui.add(egui::Label::new(trimmed.replace('`', "")).wrap());
+    }
+    out
+}
+
+fn is_table_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('-') && t.contains('|') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_string()),
+            _ => cell.push(c),
         }
+    }
+    cells.push(cell.trim().to_string());
+    cells
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_become_blocks() {
+        let md = "Intro\n\n| Name | Description | Default |\n|------|-------------|---------|\n| `a.b` | Does a thing | `true` |\n| c | | 1 |\n\nAfter\n";
+        let out = readable(md);
+        assert!(out.contains("**a.b**  \n*Description:* Does a thing  \n*Default:* `true`  \n"));
+        assert!(out.contains("**c**  \n*Default:* 1  \n"));
+        assert!(out.contains("Intro") && out.contains("After"));
+        assert!(!out.contains("|---"));
+    }
+
+    #[test]
+    fn code_blocks_keep_their_pipes() {
+        let md = "```\n| a | b |\n|---|---|\n```\n";
+        assert_eq!(readable(md), md);
+    }
+
+    #[test]
+    fn comments_are_dropped() {
+        assert_eq!(strip_html_comments("a<!-- x -->b"), "ab");
     }
 }

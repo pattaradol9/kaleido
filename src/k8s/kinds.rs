@@ -1,5 +1,7 @@
 //! The cluster sidebar: which pages exist and which resource kinds they list.
 
+use crate::ui::glyph::Icon;
+
 /// A page in a cluster view.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -19,7 +21,7 @@ pub enum Entry {
 
 pub struct Section {
     pub title: &'static str,
-    pub icon: &'static str,
+    pub icon: Icon,
     pub entries: Vec<Entry>,
 }
 
@@ -31,17 +33,17 @@ pub fn sidebar() -> Vec<Section> {
     vec![
         Section {
             title: "Cluster",
-            icon: "⎈",
+            icon: Icon::Kubernetes,
             entries: vec![P("Cluster", Page::ClusterOverview)],
         },
         Section {
             title: "Nodes",
-            icon: "🖧",
+            icon: Icon::Server,
             entries: vec![Kind("Nodes", "Node")],
         },
         Section {
             title: "Workloads",
-            icon: "⛶",
+            icon: Icon::Grid,
             entries: vec![
                 P("Overview", Page::WorkloadsOverview),
                 Kind("Pods", "Pod"),
@@ -56,7 +58,7 @@ pub fn sidebar() -> Vec<Section> {
         },
         Section {
             title: "Config",
-            icon: "☰",
+            icon: Icon::Sliders,
             entries: vec![
                 Kind("Config Maps", "ConfigMap"),
                 Kind("Secrets", "Secret"),
@@ -80,7 +82,7 @@ pub fn sidebar() -> Vec<Section> {
         },
         Section {
             title: "Network",
-            icon: "⬌",
+            icon: Icon::Network,
             entries: vec![
                 Kind("Services", "Service"),
                 Kind("Endpoints", "Endpoints"),
@@ -93,7 +95,7 @@ pub fn sidebar() -> Vec<Section> {
         },
         Section {
             title: "Storage",
-            icon: "🗄",
+            icon: Icon::Database,
             entries: vec![
                 Kind("Persistent Volume Claims", "PersistentVolumeClaim"),
                 Kind("Persistent Volumes", "PersistentVolume"),
@@ -102,22 +104,53 @@ pub fn sidebar() -> Vec<Section> {
         },
         Section {
             title: "Namespaces",
-            icon: "▣",
+            icon: Icon::Layers,
             entries: vec![Kind("Namespaces", "Namespace")],
         },
         Section {
             title: "Events",
-            icon: "↻",
+            icon: Icon::Pulse,
             entries: vec![Kind("Events", "Event")],
         },
         Section {
             title: "Helm",
-            icon: "☸",
+            icon: Icon::Helm,
             entries: vec![P("Releases", Page::HelmReleases), P("Charts", Page::HelmCharts)],
         },
         Section {
+            title: "Istio",
+            icon: Icon::Istio,
+            entries: vec![
+                Kind("Virtual Services", "VirtualService.networking.istio.io"),
+                Kind("Destination Rules", "DestinationRule.networking.istio.io"),
+                Kind("Gateways", "Gateway.networking.istio.io"),
+                Kind("Service Entries", "ServiceEntry.networking.istio.io"),
+                Kind("Sidecars", "Sidecar.networking.istio.io"),
+                Kind("Workload Entries", "WorkloadEntry.networking.istio.io"),
+                Kind("Workload Groups", "WorkloadGroup.networking.istio.io"),
+                Kind("Envoy Filters", "EnvoyFilter.networking.istio.io"),
+                Kind("Authorization Policies", "AuthorizationPolicy.security.istio.io"),
+                Kind("Peer Authentications", "PeerAuthentication.security.istio.io"),
+                Kind("Request Authentications", "RequestAuthentication.security.istio.io"),
+                Kind("Telemetries", "Telemetry.telemetry.istio.io"),
+                Kind("Wasm Plugins", "WasmPlugin.extensions.istio.io"),
+            ],
+        },
+        Section {
+            title: "Cert Manager",
+            icon: Icon::CertManager,
+            entries: vec![
+                Kind("Certificates", "Certificate.cert-manager.io"),
+                Kind("Certificate Requests", "CertificateRequest.cert-manager.io"),
+                Kind("Issuers", "Issuer.cert-manager.io"),
+                Kind("Cluster Issuers", "ClusterIssuer.cert-manager.io"),
+                Kind("Orders", "Order.acme.cert-manager.io"),
+                Kind("Challenges", "Challenge.acme.cert-manager.io"),
+            ],
+        },
+        Section {
             title: "Access Control",
-            icon: "🛡",
+            icon: Icon::Shield,
             entries: vec![
                 Kind("Service Accounts", "ServiceAccount"),
                 Kind("Cluster Roles", "ClusterRole.rbac.authorization.k8s.io"),

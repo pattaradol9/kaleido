@@ -3,9 +3,11 @@
 pub mod about;
 pub mod catalog;
 pub mod cluster;
+pub mod config_form;
 pub mod configure;
 pub mod details;
 pub mod dock;
+pub mod glyph;
 pub mod helm;
 pub mod list;
 pub mod overview;
@@ -17,6 +19,8 @@ pub mod toast;
 pub mod yaml;
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke};
+
+pub use glyph::Icon;
 
 use crate::theme::Palette;
 
@@ -100,9 +104,13 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     } else {
         text.to_string()
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(short, egui::FontId::proportional(12.0), color);
+    // One line, cut with an ellipsis at the row's full width, so a long chip never widens its card.
+    let mut job = egui::text::LayoutJob::simple_singleline(short, egui::FontId::proportional(12.0), color);
+    job.wrap.max_width = (ui.max_rect().width() - 14.0).max(40.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let long = long || galley.elided;
     let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), egui::Sense::click());
     let fill = if response.hovered() {
         color.gamma_multiply(0.28)
@@ -132,7 +140,9 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
 /// A left-to-right row that wraps at the visible right edge. Plain `horizontal_wrapped` never wraps
 /// inside a Grid cell, because the cell's width comes from its own content.
 pub fn wrap_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let width = (ui.clip_rect().right() - ui.cursor().left() - 8.0).max(120.0);
+    let width = (ui.clip_rect().right() - ui.cursor().left() - 8.0)
+        .min(ui.available_width())
+        .max(120.0);
     ui.vertical(|ui| {
         ui.set_max_width(width);
         ui.horizontal_wrapped(|ui| {
@@ -177,8 +187,47 @@ pub fn rows(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+/// Rows inside a card: key/value rows split by hairlines, so a long run of them stays easy to scan.
+pub fn card_rows(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(p.tint(p.text, p.panel, 0.03))
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(radius::L)
+        .inner_margin(margin_xy(space::L, space::XS))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.data_mut(|d| d.insert_temp(ui.id().with("divided"), true));
+                add(ui);
+                ui.add_space(ROW_PAD);
+            });
+        });
+}
+
+/// The hairline between two rows of a [`card_rows`] card, with the padding on both sides of it.
+/// Nothing is drawn above the first row, or outside a card.
+pub fn row_break(ui: &mut egui::Ui, p: &Palette) {
+    let divided = ui
+        .data(|d| d.get_temp::<bool>(ui.id().with("divided")))
+        .unwrap_or(false);
+    if divided && ui.min_rect().height() > 0.0 {
+        ui.add_space(ROW_PAD);
+        let r = ui.available_rect_before_wrap();
+        ui.painter()
+            .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+        ui.add_space(ROW_PAD);
+    } else if divided {
+        ui.add_space(ROW_PAD);
+    }
+}
+
+/// Padding above and below each row of a card.
+const ROW_PAD: f32 = 8.0;
+
 /// One key/value row with the key top-aligned in a fixed column, so multi-line values read well.
 pub fn kv_row(ui: &mut egui::Ui, key: impl Into<String>, p: &Palette, value: impl FnOnce(&mut egui::Ui)) {
+    row_break(ui, p);
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
             egui::vec2(KEY_WIDTH, 18.0),
@@ -295,6 +344,16 @@ pub fn data_table(
     let hairline = Stroke::new(1.0, p.border.gamma_multiply(0.7));
     ui.scope(|ui| {
         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
+        // Shrink the fixed columns so the table fits beside a side panel instead of overflowing it.
+        let fixed: f32 = headers.iter().filter_map(|(_, w)| *w).sum();
+        let has_rest = headers.iter().any(|(_, w)| w.is_none());
+        let reserve = if has_rest { 120.0 } else { 0.0 };
+        let avail = ui.available_width() - gap.x * 2.0 * headers.len() as f32 - reserve;
+        let scale = if fixed > avail && fixed > 0.0 {
+            (avail / fixed).max(0.3)
+        } else {
+            1.0
+        };
         let mut table = TableBuilder::new(ui)
             .id_salt(id)
             .vscroll(false)
@@ -302,7 +361,7 @@ pub fn data_table(
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
         for (_, width) in headers {
             table = table.column(match width {
-                Some(w) => Column::initial(*w).at_least(40.0).clip(true),
+                Some(w) => Column::initial(*w * scale).at_least(40.0).clip(true),
                 None => Column::remainder().at_least(120.0).clip(true),
             });
         }
@@ -422,20 +481,22 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui:
 }
 
 /// A frameless icon button that lights up on hover.
-pub fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str, p: &Palette) -> egui::Response {
+pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, 6.0, p.hover());
     }
     let color = if response.hovered() { p.text } else { p.muted };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon,
-        egui::FontId::proportional(15.0),
-        color,
-    );
+    icon.paint(ui.painter(), rect.center(), glyph::SIZE, color);
     pointer(response).on_hover_text(tip)
+}
+
+/// A small frameless × for dismissing a chip, toast or search text. True when clicked.
+pub fn mini_close(ui: &mut egui::Ui, tip: &str, p: &Palette) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+    let color = if response.hovered() { p.text } else { p.muted };
+    Icon::Close.paint(ui.painter(), rect.center(), glyph::SIZE_S, color);
+    pointer(response).on_hover_text(tip).clicked()
 }
 
 /// A pointing hand over a clickable control, unless it is disabled.
@@ -467,26 +528,15 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
             ui.set_height(size::CONTROL - 2.0);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S - 2.0;
-                // egui's fonts have no magnifier glyph, so draw one.
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                let c = rect.center() - egui::vec2(1.5, 1.5);
-                let stroke = Stroke::new(1.5, p.muted);
-                ui.painter().circle_stroke(c, 4.5, stroke);
-                ui.painter()
-                    .line_segment([c + egui::vec2(3.3, 3.3), c + egui::vec2(6.5, 6.5)], stroke);
-                let clear = if text.is_empty() { 0.0 } else { 20.0 };
+                glyph::show(ui, Icon::Search, 14.0, p.muted);
+                let clear = if text.is_empty() { 0.0 } else { 24.0 };
                 let edit = ui.add(
                     egui::TextEdit::singleline(text)
                         .hint_text(hint)
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - clear).max(40.0)),
                 );
-                if !text.is_empty()
-                    && ui
-                        .add(egui::Button::new(RichText::new("×").color(p.muted)).frame(false))
-                        .on_hover_text("Clear")
-                        .clicked()
-                {
+                if !text.is_empty() && mini_close(ui, "Clear", p) {
                     text.clear();
                 }
                 edit
@@ -512,7 +562,7 @@ pub fn search_box(ui: &mut egui::Ui, text: &mut String, hint: &str, p: &Palette)
 }
 
 /// A square hotbar button with an icon, tinted when active.
-pub fn hotbar_button(ui: &mut egui::Ui, icon: &str, active: bool, tip: &str, p: &Palette) -> egui::Response {
+pub fn hotbar_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     let painter = ui.painter();
@@ -529,13 +579,7 @@ pub fn hotbar_button(ui: &mut egui::Ui, icon: &str, active: bool, tip: &str, p: 
     } else {
         p.muted
     };
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon,
-        egui::FontId::proportional(17.0),
-        color,
-    );
+    icon.paint(painter, rect.center(), 20.0, color);
     pointer(response).on_hover_text(tip)
 }
 
@@ -578,6 +622,8 @@ pub struct Button<'p> {
     small: bool,
     min_width: f32,
     chevron: bool,
+    icon: Option<Icon>,
+    name: Option<String>,
     p: &'p Palette,
 }
 
@@ -589,8 +635,22 @@ impl<'p> Button<'p> {
             small: false,
             min_width: 0.0,
             chevron: false,
+            icon: None,
+            name: None,
             p,
         }
+    }
+
+    /// A drawn icon before the label, or alone when the label is empty.
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// What screen readers and tests call an icon-only button, which has no label to go by.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     pub fn primary(mut self) -> Self {
@@ -635,11 +695,17 @@ impl egui::Widget for Button<'_> {
         };
         let galley = ui.painter().layout_no_wrap(self.label.clone(), font, text);
         let chevron = if self.chevron { CHEVRON.x + space::S } else { 0.0 };
-        let content = galley.size().x + chevron;
+        let icon_w = match self.icon {
+            Some(_) if self.label.is_empty() => glyph::SIZE,
+            Some(_) => glyph::SIZE + space::S - 2.0,
+            None => 0.0,
+        };
+        let content = galley.size().x + chevron + icon_w;
         let width = (content + 2.0 * pad).max(self.min_width).max(height);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let enabled = ui.is_enabled();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &self.label));
+        let name = self.name.as_deref().unwrap_or(&self.label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
         if ui.is_rect_visible(rect) {
             let open = self.chevron && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
             let hovered = enabled && (response.hovered() || open);
@@ -664,7 +730,21 @@ impl egui::Widget for Button<'_> {
                 Stroke::new(1.0, border),
                 egui::StrokeKind::Inside,
             );
-            let left = rect.center().x - content / 2.0;
+            let mut left = rect.center().x - content / 2.0;
+            if let Some(icon) = self.icon {
+                let color = if self.variant == Variant::Secondary {
+                    p.muted
+                } else {
+                    text
+                };
+                icon.paint(
+                    painter,
+                    egui::pos2(left + glyph::SIZE / 2.0, rect.center().y),
+                    glyph::SIZE,
+                    color,
+                );
+                left += icon_w;
+            }
             let text_size = galley.size();
             painter.galley(egui::pos2(left, rect.center().y - text_size.y / 2.0), galley, text);
             if self.chevron {
@@ -687,15 +767,7 @@ const CHEVRON: egui::Vec2 = egui::vec2(8.0, 4.5);
 /// A small downward chevron centred on `center`. Drawn, because the bundled fonts' triangle
 /// glyphs sit off the text baseline.
 fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    let (w, h) = (CHEVRON.x / 2.0, CHEVRON.y / 2.0);
-    painter.add(egui::Shape::line(
-        vec![
-            center + egui::vec2(-w, -h),
-            center + egui::vec2(0.0, h),
-            center + egui::vec2(w, -h),
-        ],
-        Stroke::new(1.5, color),
-    ));
+    Icon::ChevronDown.paint(painter, center, 14.0, color);
 }
 
 /// A secondary [`Button`].
@@ -830,8 +902,16 @@ pub fn number_field<N: egui::emath::Numeric>(
 
 /// A square checkbox that fills with the accent colour when checked. egui's own one takes the
 /// widget corner radius, which turns its small box into a circle.
+/// A label-less checkbox centred in the width it is given, for a table's selection column.
+pub fn checkbox_centered(ui: &mut egui::Ui, checked: &mut bool, p: &Palette) -> egui::Response {
+    ui.add_space(((ui.available_width() - CHECKBOX_BOX) / 2.0).max(0.0));
+    checkbox(ui, checked, "", p)
+}
+
+const CHECKBOX_BOX: f32 = 15.0;
+
 pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, p: &Palette) -> egui::Response {
-    const BOX: f32 = 15.0;
+    const BOX: f32 = CHECKBOX_BOX;
     let galley = (!label.is_empty()).then(|| {
         ui.painter()
             .layout_no_wrap(label.to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text)

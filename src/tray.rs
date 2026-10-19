@@ -1,8 +1,11 @@
 //! The tray icon: the way back to the window once it is hidden, and the only menu item that quits.
 
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// What the user asked for from the tray.
 pub enum Command {
@@ -15,6 +18,38 @@ pub enum Command {
 /// quit. On Wayland the close button quits instead.
 pub fn can_hide_window() -> bool {
     !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none()
+}
+
+#[derive(Default)]
+struct Queue {
+    menu: VecDeque<MenuId>,
+    tray: VecDeque<TrayIconEvent>,
+}
+
+fn queue() -> &'static Mutex<Queue> {
+    static QUEUE: OnceLock<Mutex<Queue>> = OnceLock::new();
+    QUEUE.get_or_init(Default::default)
+}
+
+/// Routes menu and tray events into a queue and wakes the UI for each one. A menu click or a
+/// hidden window gets no frame of its own, so without the wake-up the click would sit unread
+/// until the next mouse move. Call once, before creating the tray or the menu bar.
+pub fn wake_on_events(ctx: &eframe::egui::Context) {
+    let wake = ctx.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        queue().lock().unwrap().menu.push_back(event.id);
+        wake.request_repaint();
+    }));
+    let wake = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        queue().lock().unwrap().tray.push_back(event);
+        wake.request_repaint();
+    }));
+}
+
+/// The menu items picked since the last call, from the tray menu and the menu bar alike.
+pub fn menu_events() -> Vec<MenuId> {
+    queue().lock().unwrap().menu.drain(..).collect()
 }
 
 pub struct Tray {
@@ -41,7 +76,7 @@ impl Tray {
             .with_tooltip("Kaleido")
             .with_icon(icon)
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
+            .with_menu_on_left_click(true)
             .build()?;
         Ok(Self {
             _icon: tray,
@@ -50,32 +85,26 @@ impl Tray {
         })
     }
 
-    /// Returns the commands picked since the last call. Call once per frame; on Linux this also
-    /// lets GTK deliver the menu's events.
-    pub fn poll(&self) -> Vec<Command> {
+    /// On Linux, lets GTK deliver the menu's events. Call once per frame, before `menu_events`.
+    pub fn pump(&self) {
         #[cfg(target_os = "linux")]
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
+    }
 
+    /// Returns the commands picked since the last call, given the menu events of this frame.
+    pub fn poll(&self, events: &[MenuId]) -> Vec<Command> {
         let mut commands = Vec::new();
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show {
+        for id in events {
+            if *id == self.show {
                 commands.push(Command::Show);
-            } else if event.id == self.quit {
+            } else if *id == self.quit {
                 commands.push(Command::Quit);
             }
         }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                commands.push(Command::Show);
-            }
-        }
+        // A left click opens the menu (with "Show Kaleido" in it); other tray events are ignored.
+        queue().lock().unwrap().tray.clear();
         commands
     }
 }

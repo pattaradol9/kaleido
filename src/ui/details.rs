@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke};
 use kube::api::DynamicObject;
 use serde_json::Value;
 
-use super::{chips, kv, section, space};
+use super::{chips, kv, space};
 use crate::app::{Action, ClusterView, ObjRef};
 use crate::k8s::columns;
 use crate::k8s::conn::Connection;
@@ -36,11 +36,27 @@ pub struct DetailsView {
 }
 
 /// The drawer is never narrower than this.
-const MIN_WIDTH: f32 = 400.0;
+const MIN_WIDTH: f32 = 440.0;
 /// How much of the page stays visible beside the widest drawer.
 const PAGE_PEEK: f32 = 160.0;
 /// Annotations shown before "Show all".
 const ANNOTATIONS_SHOWN: usize = 3;
+
+/// Left and right padding shared by the header, the tabs and the body, so their edges line up.
+const PAD: f32 = 20.0;
+
+/// A block's title: a small uppercase caption above the card that follows it.
+fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
+    ui.add_space(space::XL);
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(11.0)
+            .strong()
+            .extra_letter_spacing(0.6)
+            .color(p.muted),
+    );
+    ui.add_space(space::S);
+}
 
 /// The drawer's area id. Its layer is rounded at the window corners with the rest of the page.
 pub fn area_id() -> egui::Id {
@@ -65,7 +81,26 @@ pub fn drawer(
         .store(&target.key)
         .and_then(|s| s.get(&target.namespace, &target.name));
 
-    let id = area_id();
+    let before = actions.len();
+    shell(ctx, area, area_id(), p, |ui| {
+        contents(ui, view, conn, &target, obj, p, forwards, actions);
+    });
+    // The logs or YAML open in the dock, so the drawer gives way to it.
+    let opens_dock = actions[before..]
+        .iter()
+        .any(|a| matches!(a, Action::OpenLogs { .. } | Action::Edit(_)));
+    if opens_dock {
+        actions.push(Action::CloseDetails);
+    }
+}
+
+/// Where a page leaves room for a drawer; set by the cluster page each frame.
+pub fn page_area_id() -> egui::Id {
+    egui::Id::new("page-area")
+}
+
+/// The floating, resizable drawer frame shared by resource details and the Helm panels.
+pub fn shell(ctx: &egui::Context, area: egui::Rect, id: egui::Id, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     let width_id = id.with("width");
     let max = (area.width() - PAGE_PEEK).max(MIN_WIDTH);
     let width = ctx
@@ -109,18 +144,10 @@ pub fn drawer(
                 },
             );
 
-            let before = actions.len();
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect);
-                contents(ui, view, conn, &target, obj, p, forwards, actions);
+                add(ui);
             });
-            // The logs or YAML open in the dock, so the drawer gives way to it.
-            let opens_dock = actions[before..]
-                .iter()
-                .any(|a| matches!(a, Action::OpenLogs { .. } | Action::Edit(_)));
-            if opens_dock {
-                actions.push(Action::CloseDetails);
-            }
         });
 }
 
@@ -147,6 +174,7 @@ fn contents(
         configurable,
         &mut view.details_view.tab,
         p,
+        forwards,
         actions,
     );
     let Some(obj) = obj else {
@@ -161,7 +189,7 @@ fn contents(
     };
 
     ui.horizontal(|ui| {
-        ui.add_space(12.0);
+        ui.add_space(PAD - 10.0);
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut tabs = vec![(Tab::Overview, "Overview")];
         if configurable {
@@ -187,16 +215,28 @@ fn contents(
         return;
     }
 
-    // Wrap text at the drawer's width; only unbreakable content scrolls sideways.
+    // Content follows the drawer's width; only the YAML editor may scroll sideways.
     let width = ui.available_width();
-    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+    let area = if view.details_view.tab == Tab::Yaml {
+        egui::ScrollArea::both()
+    } else {
+        egui::ScrollArea::vertical()
+    };
+    area.auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(width);
+        // Clip sideways only: the content's own height is the scrolled length, not the viewport's.
+        let clip = ui.clip_rect();
+        let max = ui.max_rect();
+        ui.set_clip_rect(egui::Rect::from_min_max(
+            egui::pos2(clip.left().max(max.left()), clip.top()),
+            egui::pos2(clip.right().min(max.right()), clip.bottom()),
+        ));
         egui::Frame::new()
             .inner_margin(Margin {
-                left: space::L as i8,
-                right: space::L as i8,
+                left: PAD as i8,
+                right: PAD as i8,
                 top: space::S as i8,
-                bottom: space::L as i8,
+                bottom: PAD as i8,
             })
             .show(ui, |ui| match view.details_view.tab {
                 Tab::Overview => {
@@ -247,32 +287,45 @@ fn header(
     configurable: bool,
     tab: &mut Tab,
     p: &Palette,
+    forwards: &[Forward],
     actions: &mut Vec<Action>,
 ) {
     egui::Frame::new()
         .inner_margin(Margin {
-            left: 18,
-            right: 14,
-            top: 14,
-            bottom: 10,
+            left: PAD as i8,
+            right: (PAD - 4.0) as i8,
+            top: 16,
+            bottom: 12,
         })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let kind = target.key.split('.').next().unwrap_or("");
                 super::pill(ui, kind, p.accent, p);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::icon_button(ui, "🗙", "Close (Esc)", p).clicked() {
+                    if super::icon_button(ui, super::Icon::Close, "Close (Esc)", p).clicked() {
                         actions.push(Action::CloseDetails);
                     }
                 });
             });
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(&target.name).size(19.0).strong()).truncate());
-            let Some(obj) = obj else { return };
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let room = (ui.available_width() - 34.0).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(RichText::new(&target.name).size(19.0).strong()).truncate())
+                        .on_hover_text(&target.name);
+                });
+                if super::icon_button(ui, super::Icon::Copy, "Copy name", p).clicked() {
+                    ui.ctx().copy_text(target.name.clone());
+                    actions.push(Action::Toast(format!("Copied {}", target.name), false));
+                }
+            });
+            let Some(obj) = obj else { return };
+            ui.horizontal_wrapped(|ui| {
                 let mut meta = Vec::new();
                 if !target.namespace.is_empty() {
-                    meta.push(format!("▣ {}", target.namespace));
+                    meta.push(target.namespace.clone());
                 }
                 meta.push(format!("created {} ago", util::age(obj)));
                 ui.label(RichText::new(meta.join("   ·   ")).color(p.muted).size(12.5));
@@ -287,16 +340,19 @@ fn header(
                 }
             });
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if target.key == "Pod" {
-                    if super::tool_button(ui, ">_  Shell", p).clicked() {
+                    if ui
+                        .add(super::Button::new("Shell", p).icon(super::Icon::Terminal))
+                        .clicked()
+                    {
                         actions.push(Action::OpenShell {
                             namespace: target.namespace.clone(),
                             pod: target.name.clone(),
                             container: None,
                         });
                     }
-                    if super::tool_button(ui, "☰  Logs", p).clicked() {
+                    if ui.add(super::Button::new("Logs", p).icon(super::Icon::Lines)).clicked() {
                         actions.push(Action::OpenLogs {
                             namespace: target.namespace.clone(),
                             pod: target.name.clone(),
@@ -304,15 +360,19 @@ fn header(
                         });
                     }
                 }
-                // Workloads edit in the Configure form; YAML stays one click away under More.
+                if target.key == "Service" {
+                    service_forward(ui, conn, target, obj, forwards, p, actions);
+                }
+                // Workloads and config objects edit in the Configure form; YAML stays one click away under More.
                 if configurable {
-                    if super::tool_button(ui, "🖊  Edit", p)
-                        .on_hover_text("Change replicas, images, environment and resources")
+                    if ui
+                        .add(super::Button::new("Edit", p).icon(super::Icon::Edit))
+                        .on_hover_text(super::configure::edit_hint(&target.key))
                         .clicked()
                     {
                         *tab = Tab::Configure;
                     }
-                } else if super::tool_button(ui, "🖊  Edit", p).clicked() {
+                } else if ui.add(super::Button::new("Edit", p).icon(super::Icon::Edit)).clicked() {
                     actions.push(Action::Edit(target.clone()));
                 }
                 super::menu_button(ui, "More", p, |ui| {
@@ -320,6 +380,96 @@ fn header(
                 });
             });
         });
+}
+
+/// The Service's forwarding in the header's buttons: one button for one port, a menu for several,
+/// and the local address with a Stop button while a forward runs.
+fn service_forward(
+    ui: &mut egui::Ui,
+    conn: &Connection,
+    target: &ObjRef,
+    obj: &DynamicObject,
+    forwards: &[Forward],
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let ports: Vec<(u16, String)> = arr_at(obj, "/spec/ports")
+        .iter()
+        .filter_map(|port| {
+            let n = vi64(port, "/port")? as u16;
+            let name = vstr(port, "/name");
+            Some((
+                n,
+                if name.is_empty() {
+                    n.to_string()
+                } else {
+                    format!("{n}  ·  {name}")
+                },
+            ))
+        })
+        .collect();
+    let running: Vec<(usize, &Forward)> = forwards
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.cluster_id == conn.entry.id
+                && f.target == Target::Service
+                && f.namespace == target.namespace
+                && f.name == target.name
+        })
+        .collect();
+    for (i, f) in &running {
+        let url = f.url();
+        if ui
+            .add(
+                super::Button::new(format!("Open :{}", f.local_port), p)
+                    .icon(super::Icon::Network)
+                    .primary(),
+            )
+            .on_hover_text(format!("{url}  →  port {}", f.remote_port))
+            .clicked()
+        {
+            actions.push(Action::OpenUrl(url));
+        }
+        if super::tool_button(ui, "Stop", p)
+            .on_hover_text("Stop forwarding")
+            .clicked()
+        {
+            actions.push(Action::StopForward(*i));
+        }
+    }
+    let free: Vec<&(u16, String)> = ports
+        .iter()
+        .filter(|(n, _)| !running.iter().any(|(_, f)| f.remote_port == *n))
+        .collect();
+    let dialog = |n: u16| Action::ForwardDialog {
+        target: Target::Service,
+        namespace: target.namespace.clone(),
+        name: target.name.clone(),
+        port: n,
+    };
+    match free.as_slice() {
+        [] => {}
+        [(n, _)] => {
+            if ui
+                .add(super::Button::new("Forward", p).icon(super::Icon::Network))
+                .on_hover_text(format!("Forward port {n} to this computer"))
+                .clicked()
+            {
+                actions.push(dialog(*n));
+            }
+        }
+        many => {
+            super::menu_button(ui, "Forward", p, |ui| {
+                for (n, label) in many {
+                    if ui.button(label).clicked() {
+                        actions.push(dialog(*n));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// Maps an owner reference kind to its kind key, for clickable "Controlled By" links.
@@ -439,7 +589,7 @@ fn metadata(
 ) {
     let meta = &obj.metadata;
     section(ui, "Metadata", p);
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         if let Some(created) = &meta.creation_timestamp {
             kv(ui, "Created", format!("{} ago ({})", util::age(obj), created.0), p);
         }
@@ -542,9 +692,9 @@ fn conditions(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
         return;
     }
     section(ui, "Conditions", p);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
+    super::card_rows(ui, p, |ui| {
         for c in conds {
+            super::row_break(ui, p);
             let ty = vstr(c, "/type");
             let ok = vstr(c, "/status") == "True";
             let negative = matches!(
@@ -607,6 +757,7 @@ fn specifics(
         "ConfigMap" => config_map(ui, obj, p),
         "Secret" => secret(ui, view, obj, p),
         "Ingress.networking.k8s.io" => ingress(ui, obj, p, actions),
+        "VirtualService.networking.istio.io" => virtual_service(ui, obj, p),
         "Event" => event(ui, obj, p),
         "PersistentVolumeClaim" | "PersistentVolume" => volume(ui, obj, p),
         _ if is_workload(key) => workload(ui, conn, key, obj, p, actions),
@@ -732,7 +883,7 @@ fn pod(
         .collect();
     let selector = util::selector_text(util::get(obj, "/spec/nodeSelector"));
     section(ui, "Scheduling", p);
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         let pc = str_at(obj, "/spec/priorityClassName");
         if !pc.is_empty() {
             kv(ui, "Priority Class", pc, p);
@@ -757,7 +908,7 @@ fn pod(
     let volumes = arr_at(obj, "/spec/volumes");
     if !volumes.is_empty() {
         section(ui, &format!("Volumes ({})", volumes.len()), p);
-        super::rows(ui, |ui| {
+        super::card_rows(ui, p, |ui| {
             for v in volumes {
                 let kind = v
                     .as_object()
@@ -844,8 +995,6 @@ fn container(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
-                ui.label(RichText::new(name).size(14.0).strong());
-                super::pill(ui, &state, p.health(health), p);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if super::small_button(ui, "Logs", p).clicked() {
                         actions.push(Action::OpenLogs {
@@ -861,6 +1010,15 @@ fn container(
                             container: Some(name.into()),
                         });
                     }
+                    // What is left of the row goes to the name, which shortens rather than widen the card.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let room = (ui.available_width() - 140.0).max(60.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(room);
+                            ui.add(egui::Label::new(RichText::new(name).size(14.0).strong()).truncate());
+                        });
+                        super::pill(ui, &state, p.health(health), p);
+                    });
                 });
             });
             ui.add_space(space::S);
@@ -874,7 +1032,7 @@ fn container(
                     ui.set_width(ui.available_width());
                     let r = ui
                         .add(
-                            egui::Label::new(RichText::new(image).monospace().size(12.0).color(p.text))
+                            egui::Label::new(mono_job(image, p.text))
                                 .wrap()
                                 .sense(egui::Sense::click()),
                         )
@@ -905,7 +1063,7 @@ fn container(
                         ui.vertical(|ui| {
                             for port in ports {
                                 let n = vi64(port, "/containerPort").unwrap_or(0) as u16;
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let pname = vstr(port, "/name");
                                     let proto = vstr(port, "/protocol");
                                     let proto = if proto.is_empty() { "TCP" } else { proto };
@@ -1057,6 +1215,14 @@ fn fold(
         });
 }
 
+/// Monospace text that may break anywhere, so a long digest wraps instead of widening the drawer.
+fn mono_job(text: &str, color: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::monospace(12.0), color, f32::INFINITY);
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
 /// Name/value lines in monospace: names in a column sized to the longest (within reason), values
 /// wrapping beside them.
 fn pairs(ui: &mut egui::Ui, p: &Palette, items: impl Iterator<Item = (String, EnvValue)>) {
@@ -1078,8 +1244,8 @@ fn pairs(ui: &mut egui::Ui, p: &Palette, items: impl Iterator<Item = (String, En
                         .on_hover_text(key);
                 });
                 let text = match value {
-                    EnvValue::Plain(v) => RichText::new(v).font(font.clone()).color(p.text),
-                    EnvValue::Reference(r) => RichText::new(r).font(font.clone()).color(p.accent),
+                    EnvValue::Plain(v) => mono_job(v, p.text),
+                    EnvValue::Reference(r) => mono_job(r, p.accent),
                 };
                 ui.add(egui::Label::new(text).wrap());
             });
@@ -1212,30 +1378,38 @@ fn pod_table(ui: &mut egui::Ui, pods: &[Arc<DynamicObject>], p: &Palette, action
         ("Age", Some(60.0)),
         ("Status", Some(150.0)),
     ];
-    super::data_table(ui, "pods", &headers, pods.len(), p, |ui, row, column| {
-        let pod = &pods[row];
-        match column {
-            0 => {
-                if super::link(ui, util::name(pod), p) {
-                    actions.push(Action::Select(ObjRef::new(
-                        "Pod",
-                        util::namespace(pod),
-                        util::name(pod),
-                    )));
+    egui::Frame::new()
+        .fill(p.tint(p.text, p.panel, 0.03))
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::L)
+        .inner_margin(super::margin_xy(space::L, space::XS))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            super::data_table(ui, "pods", &headers, pods.len(), p, |ui, row, column| {
+                let pod = &pods[row];
+                match column {
+                    0 => {
+                        if super::link(ui, util::name(pod), p) {
+                            actions.push(Action::Select(ObjRef::new(
+                                "Pod",
+                                util::namespace(pod),
+                                util::name(pod),
+                            )));
+                        }
+                    }
+                    1 => {
+                        ui.label(RichText::new(str_at(pod, "/spec/nodeName")).color(p.muted));
+                    }
+                    2 => {
+                        ui.label(RichText::new(util::age(pod)).color(p.muted));
+                    }
+                    _ => {
+                        let s = util::pod_status(pod);
+                        super::pill(ui, &s, p.health(util::status_health(&s)), p);
+                    }
                 }
-            }
-            1 => {
-                ui.label(RichText::new(str_at(pod, "/spec/nodeName")).color(p.muted));
-            }
-            2 => {
-                ui.label(RichText::new(util::age(pod)).color(p.muted));
-            }
-            _ => {
-                let s = util::pod_status(pod);
-                super::pill(ui, &s, p.health(util::status_health(&s)), p);
-            }
-        }
-    });
+            });
+        });
 }
 
 fn workload(
@@ -1287,7 +1461,7 @@ fn workload(
     stats(ui, figures, p, actions);
 
     section(ui, "Spec", p);
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         let selector = util::get(obj, "/spec/selector/matchLabels").or(util::get(obj, "/spec/selector"));
         let sel = util::selector_text(selector);
         if !sel.is_empty() {
@@ -1316,7 +1490,7 @@ fn workload(
         if !containers.is_empty() {
             super::kv_row(ui, "Images", p, |ui| {
                 for c in containers {
-                    ui.add(egui::Label::new(RichText::new(vstr(c, "/image")).monospace().size(12.0)).wrap());
+                    ui.add(egui::Label::new(mono_job(vstr(c, "/image"), ui.visuals().text_color())).wrap());
                 }
             });
         }
@@ -1337,7 +1511,7 @@ fn workload(
 }
 
 fn cronjob(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         kv(ui, "Schedule", str_at(obj, "/spec/schedule"), p);
         let tz = str_at(obj, "/spec/timeZone");
         if !tz.is_empty() {
@@ -1409,7 +1583,7 @@ fn service(
 ) {
     let ns = util::namespace(obj).to_string();
     let name = util::name(obj).to_string();
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         let sel = util::selector_text(util::get(obj, "/spec/selector"));
         if !sel.is_empty() {
             super::kv_row(ui, "Selector", p, |ui| {
@@ -1434,7 +1608,7 @@ fn service(
             ui.vertical(|ui| {
                 for port in arr_at(obj, "/spec/ports") {
                     let n = vi64(port, "/port").unwrap_or(0) as u16;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let target = port
                             .get("targetPort")
                             .map(|t| t.to_string().trim_matches('"').to_string())
@@ -1465,7 +1639,7 @@ fn service(
                 }
                 ui.label(RichText::new(label).color(p.muted));
                 for a in addrs {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(vstr(a, "/ip")).monospace());
                         let target = vstr(a, "/targetRef/name");
                         if !target.is_empty() && link(ui, target, p) {
@@ -1480,7 +1654,7 @@ fn service(
 
 fn node(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
     let name = util::name(obj);
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         let status = columns::node_status(obj);
         super::kv_row(ui, "Status", p, |ui| {
             ui.label(RichText::new(&status).color(p.health(util::status_health(&status))));
@@ -1557,110 +1731,340 @@ fn node(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, 
     pod_table(ui, &pods, p, actions);
 }
 
+/// Key/value pairs as one card: each key over its value, set apart by a hairline.
+fn data_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    items: impl Iterator<Item = (String, Option<String>)>,
+    mut action: impl FnMut(&mut egui::Ui, &str),
+) {
+    super::config_form::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for (n, (key, value)) in items.enumerate() {
+            if n > 0 {
+                let y = ui.cursor().top() + space::XS;
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+                ui.add_space(space::M + space::XS);
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(&key).monospace().strong()).truncate());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| action(ui, &key));
+            });
+            ui.add_space(space::XS);
+            egui::Frame::new()
+                .fill(p.bg)
+                .corner_radius(super::radius::M)
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match value {
+                        Some(text) if text.is_empty() => {
+                            ui.label(RichText::new("empty").italics().color(p.muted));
+                        }
+                        Some(text) => {
+                            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5)).selectable(true));
+                        }
+                        None => {
+                            ui.label(RichText::new("••••••••").color(p.muted));
+                        }
+                    }
+                });
+        }
+    });
+}
+
 fn config_map(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
     let Some(data) = util::get(obj, "/data").and_then(Value::as_object) else {
         return;
     };
-    section(ui, "Data", p);
-    for (k, v) in data {
-        ui.label(RichText::new(k).strong());
-        let mut text = v.as_str().unwrap_or_default().to_string();
-        ui.add(
-            egui::TextEdit::multiline(&mut text)
-                .code_editor()
-                .desired_rows(1)
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(6.0);
-    }
-    ui.label(RichText::new("Use Edit to change values.").color(p.muted).size(12.0));
+    section(ui, &format!("Data  ·  {}", data.len()), p);
+    data_card(
+        ui,
+        p,
+        data.iter()
+            .map(|(k, v)| (k.clone(), Some(v.as_str().unwrap_or_default().to_string()))),
+        |_, _| {},
+    );
+    ui.add_space(space::S);
+    ui.label(
+        RichText::new("Use Edit to change these values.")
+            .color(p.muted)
+            .size(12.0),
+    );
 }
 
 fn secret(ui: &mut egui::Ui, view: &mut ClusterView, obj: &DynamicObject, p: &Palette) {
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         kv(ui, "Type", str_at(obj, "/type"), p);
     });
     let Some(data) = util::get(obj, "/data").and_then(Value::as_object) else {
         return;
     };
-    section(ui, "Data", p);
-    for (k, v) in data {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(k).strong());
-            let shown = view.details_view.revealed.contains(k);
-            if super::small_button(ui, if shown { "Hide" } else { "Show" }, p).clicked() {
-                if shown {
-                    view.details_view.revealed.remove(k);
-                } else {
-                    view.details_view.revealed.insert(k.clone());
-                }
+    section(ui, &format!("Data  ·  {}", data.len()), p);
+    let revealed = &mut view.details_view.revealed;
+    let items: Vec<(String, Option<String>)> = data
+        .iter()
+        .map(|(k, v)| {
+            let shown = revealed.contains(k).then(|| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(v.as_str().unwrap_or_default())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_else(|_| "(not valid base64)".into())
+            });
+            (k.clone(), shown)
+        })
+        .collect();
+    data_card(ui, p, items.into_iter(), |ui, key| {
+        let shown = revealed.contains(key);
+        if super::small_button(ui, if shown { "Hide" } else { "Show" }, p).clicked() {
+            if shown {
+                revealed.remove(key);
+            } else {
+                revealed.insert(key.to_string());
             }
-        });
-        if view.details_view.revealed.contains(k) {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(v.as_str().unwrap_or_default())
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_else(|_| "(not valid base64)".into());
-            let mut text = decoded;
-            ui.add(
-                egui::TextEdit::multiline(&mut text)
-                    .code_editor()
-                    .desired_rows(1)
-                    .desired_width(f32::INFINITY),
-            );
-        } else {
-            ui.label(RichText::new("••••••••").color(p.muted));
         }
-        ui.add_space(4.0);
+    });
+}
+
+/// An Ingress's backend as `service:port`, or the resource it points at.
+fn ingress_backend(backend: &Value) -> String {
+    if let Some(service) = backend.get("service") {
+        let port = service
+            .pointer("/port/number")
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| vstr(service, "/port/name").to_string());
+        format!("{}:{port}", vstr(service, "/name"))
+    } else if backend.get("resource").is_some() {
+        format!(
+            "{} {}",
+            vstr(backend, "/resource/kind"),
+            vstr(backend, "/resource/name")
+        )
+    } else {
+        String::new()
     }
 }
 
 fn ingress(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
-    super::rows(ui, |ui| {
-        kv(ui, "Class", str_at(obj, "/spec/ingressClassName"), p);
-    });
-    let tls_hosts: BTreeSet<&str> = arr_at(obj, "/spec/tls")
+    let class = match str_at(obj, "/spec/ingressClassName") {
+        "" => obj
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("kubernetes.io/ingress.class").map(String::as_str))
+            .unwrap_or(""),
+        class => class,
+    };
+    let addresses: Vec<&str> = arr_at(obj, "/status/loadBalancer/ingress")
+        .iter()
+        .map(|a| {
+            if vstr(a, "/ip").is_empty() {
+                vstr(a, "/hostname")
+            } else {
+                vstr(a, "/ip")
+            }
+        })
+        .filter(|a| !a.is_empty())
+        .collect();
+    let default_backend = obj
+        .data
+        .pointer("/spec/defaultBackend")
+        .map(ingress_backend)
+        .unwrap_or_default();
+    let tls = arr_at(obj, "/spec/tls");
+    let tls_hosts: BTreeSet<&str> = tls
         .iter()
         .flat_map(|t| varr(t, "/hosts").iter().filter_map(Value::as_str))
         .collect();
-    section(ui, "Rules", p);
-    egui::Grid::new("rules")
-        .num_columns(3)
-        .striped(true)
-        .spacing([16.0, 4.0])
-        .show(ui, |ui| {
-            for h in ["URL", "Backend", ""] {
-                ui.label(RichText::new(h).color(p.muted).strong());
-            }
-            ui.end_row();
-            for rule in arr_at(obj, "/spec/rules") {
-                let host = vstr(rule, "/host");
-                for path in varr(rule, "/http/paths") {
-                    let scheme = if tls_hosts.contains(host) { "https" } else { "http" };
-                    let url = format!(
-                        "{scheme}://{}{}",
-                        if host.is_empty() { "*" } else { host },
-                        vstr(path, "/path")
-                    );
-                    if !host.is_empty() && link(ui, &url, p) {
-                        actions.push(Action::OpenUrl(url.clone()));
-                    } else if host.is_empty() {
-                        ui.label(&url);
-                    }
-                    let port = path
-                        .pointer("/backend/service/port/number")
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| vstr(path, "/backend/service/port/name").to_string());
-                    ui.label(format!("{}:{port}", vstr(path, "/backend/service/name")));
-                    ui.label("");
-                    ui.end_row();
+    super::card_rows(ui, p, |ui| {
+        kv(ui, "Class", if class.is_empty() { "–" } else { class }, p);
+        if !addresses.is_empty() {
+            super::kv_row(ui, "Load Balancer", p, |ui| {
+                for address in &addresses {
+                    ui.add(egui::Label::new(*address).wrap().selectable(true));
                 }
+            });
+        }
+        if !default_backend.is_empty() {
+            kv(ui, "Default Backend", default_backend, p);
+        }
+        for t in tls {
+            let hosts: Vec<&str> = varr(t, "/hosts").iter().filter_map(Value::as_str).collect();
+            let secret = vstr(t, "/secretName");
+            super::kv_row(ui, "TLS", p, |ui| {
+                if !hosts.is_empty() {
+                    chips(ui, hosts.iter().copied(), p.ok);
+                }
+                if !secret.is_empty() {
+                    ui.label(RichText::new(format!("secret {secret}")).size(12.0).color(p.muted));
+                }
+            });
+        }
+    });
+
+    let rules = arr_at(obj, "/spec/rules");
+    let paths: usize = rules.iter().map(|r| varr(r, "/http/paths").len().max(1)).sum();
+    if paths == 0 {
+        return;
+    }
+    section(ui, &format!("Rules ({paths})"), p);
+    super::card_rows(ui, p, |ui| {
+        for rule in rules {
+            let host = vstr(rule, "/host");
+            let rule_paths = varr(rule, "/http/paths");
+            let scheme = if tls_hosts.contains(host) { "https" } else { "http" };
+            let shown_host = if host.is_empty() { "*" } else { host };
+            if rule_paths.is_empty() {
+                super::row_break(ui, p);
+                ui.label(shown_host);
+            }
+            for path in rule_paths {
+                super::row_break(ui, p);
+                let route = vstr(path, "/path");
+                let url = format!("{scheme}://{shown_host}{}", if route.is_empty() { "/" } else { route });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if host.is_empty() {
+                        ui.add(egui::Label::new(&url).truncate());
+                    } else if link(ui, &url, p) {
+                        actions.push(Action::OpenUrl(url.clone()));
+                    }
+                    let kind = vstr(path, "/pathType");
+                    let backend = path.get("backend").map(ingress_backend).unwrap_or_default();
+                    let detail = match (backend.is_empty(), kind.is_empty()) {
+                        (false, false) => format!("› {backend}  ·  {kind}"),
+                        (false, true) => format!("› {backend}"),
+                        (true, false) => kind.to_string(),
+                        (true, true) => String::new(),
+                    };
+                    if !detail.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.muted)).truncate());
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// An Istio VirtualService: who it answers for, then each route as what it matches and where the
+/// traffic goes.
+fn virtual_service(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
+    let strings = |ptr: &str| -> Vec<&str> { arr_at(obj, ptr).iter().filter_map(Value::as_str).collect() };
+    let (hosts, gateways) = (strings("/spec/hosts"), strings("/spec/gateways"));
+    if !hosts.is_empty() || !gateways.is_empty() {
+        super::card_rows(ui, p, |ui| {
+            if !hosts.is_empty() {
+                super::kv_row(ui, "Hosts", p, |ui| chips(ui, hosts.iter().copied(), p.accent));
+            }
+            if !gateways.is_empty() {
+                super::kv_row(ui, "Gateways", p, |ui| chips(ui, gateways.iter().copied(), p.muted));
             }
         });
+    }
+    for (title, ptr) in [
+        ("HTTP routes", "/spec/http"),
+        ("TLS routes", "/spec/tls"),
+        ("TCP routes", "/spec/tcp"),
+    ] {
+        let routes = arr_at(obj, ptr);
+        if routes.is_empty() {
+            continue;
+        }
+        section(ui, &format!("{title} ({})", routes.len()), p);
+        for (i, route) in routes.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(space::S);
+            }
+            super::card_rows(ui, p, |ui| {
+                let name = vstr(route, "/name");
+                if !name.is_empty() {
+                    kv(ui, "Name", name, p);
+                }
+                let matches: Vec<String> = varr(route, "/match").iter().map(match_text).collect();
+                let matches = if matches.is_empty() {
+                    "any request".to_string()
+                } else {
+                    matches.join("\n")
+                };
+                super::kv_row(ui, "Match", p, |ui| {
+                    ui.add(egui::Label::new(mono_job(&matches, p.text)).wrap());
+                });
+                if let Some(redirect) = route.get("redirect") {
+                    let to = format!("{}{}", vstr(redirect, "/authority"), vstr(redirect, "/uri"));
+                    kv(ui, "Redirect", to, p);
+                }
+                let destinations = varr(route, "/route");
+                if !destinations.is_empty() {
+                    super::kv_row(ui, "Route to", p, |ui| {
+                        for d in destinations {
+                            ui.add(egui::Label::new(mono_job(&destination_text(d), p.accent)).wrap());
+                        }
+                    });
+                }
+            });
+        }
+    }
+    if let Some(Value::Object(_)) = obj.data.get("status") {
+        conditions(ui, obj, p);
+    }
+}
+
+/// One `match` entry of a route, e.g. `prefix /api · GET · header x-env=dev`.
+fn match_text(m: &Value) -> String {
+    let mut parts = Vec::new();
+    for kind in ["exact", "prefix", "regex"] {
+        let v = vstr(m, &format!("/uri/{kind}"));
+        if !v.is_empty() {
+            parts.push(format!("{kind} {v}"));
+        }
+    }
+    for field in ["method", "authority", "scheme"] {
+        for kind in ["exact", "prefix", "regex"] {
+            let v = vstr(m, &format!("/{field}/{kind}"));
+            if !v.is_empty() {
+                parts.push(format!("{field} {kind} {v}"));
+            }
+        }
+    }
+    if let Some(Value::Object(headers)) = m.get("headers") {
+        for (name, rule) in headers {
+            let value = ["exact", "prefix", "regex"]
+                .iter()
+                .find_map(|k| rule.get(k).and_then(Value::as_str))
+                .unwrap_or("");
+            parts.push(format!("header {name}={value}"));
+        }
+    }
+    let port = vi64(m, "/port");
+    if let Some(port) = port {
+        parts.push(format!("port {port}"));
+    }
+    if parts.is_empty() {
+        "any request".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// One `route` destination: `host:port subset (weight%)`.
+fn destination_text(d: &Value) -> String {
+    let mut text = vstr(d, "/destination/host").to_string();
+    if let Some(port) = vi64(d, "/destination/port/number") {
+        text.push_str(&format!(":{port}"));
+    }
+    let subset = vstr(d, "/destination/subset");
+    if !subset.is_empty() {
+        text.push_str(&format!(" {subset}"));
+    }
+    if let Some(weight) = vi64(d, "/weight") {
+        text.push_str(&format!(" ({weight}%)"));
+    }
+    text
 }
 
 fn event(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         kv(ui, "Message", str_at(obj, "/message"), p);
         kv(ui, "Reason", str_at(obj, "/reason"), p);
         kv(ui, "Type", str_at(obj, "/type"), p);
@@ -1688,7 +2092,7 @@ fn event(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
 }
 
 fn volume(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
-    super::rows(ui, |ui| {
+    super::card_rows(ui, p, |ui| {
         let status = str_at(obj, "/status/phase");
         super::kv_row(ui, "Status", p, |ui| {
             ui.label(RichText::new(status).color(p.health(util::status_health(status))));
@@ -1748,6 +2152,7 @@ fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette
     for e in evs.iter().take(30) {
         let warning = str_at(e, "/type") == "Warning";
         egui::Frame::new()
+            .fill(p.tint(p.text, p.panel, 0.03))
             .stroke(Stroke::new(
                 1.0,
                 if warning {
@@ -1756,11 +2161,11 @@ fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette
                     p.border
                 },
             ))
-            .corner_radius(4)
-            .inner_margin(Margin::symmetric(10, 6))
+            .corner_radius(super::radius::L)
+            .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(str_at(e, "/reason")).strong().color(if warning {
                         p.warning
                     } else {

@@ -403,7 +403,9 @@ pub fn to_yaml(obj: &DynamicObject, resource: Option<&ApiResource>) -> String {
 /// Puts a manifest in canonical form: two-space indents, and `apiVersion`, `kind` and `metadata`
 /// first. Comments are not kept, so this refuses a document that has any.
 pub fn format_yaml(text: &str) -> Result<String> {
-    let has_comments = text.lines().any(|line| line.trim_start().starts_with('#') || line.contains(" #"));
+    let has_comments = text
+        .lines()
+        .any(|line| line.trim_start().starts_with('#') || line.contains(" #"));
     anyhow::ensure!(!has_comments, "formatting would drop the comments in this document");
     let mut value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).context("invalid YAML")?;
     anyhow::ensure!(!value.is_null(), "the document is empty");

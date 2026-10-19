@@ -197,6 +197,7 @@ pub fn show(
     }
 
     // Toolbar: counts and watch state, or the bulk actions while rows are checked; columns on the right.
+    let mut reset_widths = false;
     ui.horizontal(|ui| {
         ui.set_min_height(size::CONTROL);
         ui.spacing_mut().item_spacing.x = space::S;
@@ -250,11 +251,11 @@ pub fn show(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = if squeezed > 0 {
-                format!("☰  Columns  +{squeezed}")
+                format!("Columns  +{squeezed}")
             } else {
-                "☰  Columns".to_string()
+                "Columns".to_string()
             };
-            let mut columns = super::tool_button(ui, &label, p);
+            let mut columns = ui.add(super::Button::new(label, p).icon(super::Icon::Lines));
             if squeezed > 0 {
                 columns = columns.on_hover_text(format!(
                     "{squeezed} column{} hidden to fit the window",
@@ -273,6 +274,10 @@ pub fn show(
                                 hidden.insert(title.clone());
                             }
                         }
+                    }
+                    ui.separator();
+                    if ui.button("Reset column widths").clicked() {
+                        reset_widths = true;
                     }
                 });
         });
@@ -344,6 +349,26 @@ pub fn show(
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // Every data column keeps the width it is given or dragged to, so a drag follows the
+                    // pointer. Slack goes to a spacer after the last column, not to Name, which would
+                    // shrink as its neighbour grew and make the borders chase the mouse. Name starts
+                    // out as wide as the slack the other columns leave.
+                    let others: f32 = visible
+                        .iter()
+                        .skip(1)
+                        .filter(|&&i| flex_width(cache.widths[i]).is_none())
+                        .map(|&i| cache.widths[i].max(40.0) + space::S)
+                        .sum();
+                    // Name and the long free-text columns (event messages) split what is left.
+                    let sharing = 1 + visible
+                        .iter()
+                        .skip(1)
+                        .filter(|&&i| flex_width(cache.widths[i]).is_some())
+                        .count();
+                    let share = (ui.available_width() - CHECK_WIDTH - MORE_WIDTH - others - 2.0 * space::S)
+                        / sharing as f32
+                        - space::S;
+                    let name_width = share.max(NAME_MIN);
                     let mut table = TableBuilder::new(ui)
                         .id_salt((key, visible.len()))
                         .striped(false)
@@ -351,26 +376,26 @@ pub fn show(
                         .auto_shrink([false, false])
                         .sense(egui::Sense::click())
                         .cell_layout(Layout::left_to_right(Align::Center))
-                        .column(Column::exact(CHECK_WIDTH));
+                        .column(Column::exact(CHECK_WIDTH).resizable(false));
                     for &i in &visible {
-                        let w = cache.widths[i];
-                        // Name is not resizable: egui keeps a resizable column at its first width, and
-                        // Name should take whatever width the other columns leave.
                         table = table.column(if i == 0 {
-                            Column::remainder().at_least(NAME_MIN).clip(true).resizable(false)
-                        } else if let Some(min) = flex_width(w) {
-                            Column::remainder().at_least(min).clip(true).resizable(false)
+                            Column::initial(name_width).at_least(NAME_MIN).clip(true)
+                        } else if let Some(min) = flex_width(cache.widths[i]) {
+                            Column::initial(share.max(min)).at_least(min).clip(true)
                         } else {
-                            Column::initial(w).at_least(40.0).clip(true)
+                            Column::initial(cache.widths[i]).at_least(40.0).clip(true)
                         });
                     }
-                    table = table.column(Column::exact(MORE_WIDTH));
+                    table = table.column(Column::remainder().at_least(MORE_WIDTH).resizable(false));
+                    if reset_widths {
+                        table.reset();
+                    }
 
                     table
                         .header(size::TABLE_HEADER, |mut header| {
                             header.col(|ui| {
                                 let mut on = all_checked;
-                                if super::checkbox(ui, &mut on, "", p).changed() {
+                                if super::checkbox_centered(ui, &mut on, p).changed() {
                                     check_all = Some(on);
                                 }
                             });
@@ -380,8 +405,7 @@ pub fn show(
                                     let sorted = sort.0 == i;
                                     let arrow = match (sorted, sort.1) {
                                         (false, _) => "",
-                                        (true, true) => "  ⏶",
-                                        (true, false) => "  ⏷",
+                                        (true, _) => "      ",
                                     };
                                     let text = RichText::new(format!("{}{arrow}", title.to_uppercase()))
                                         .strong()
@@ -399,6 +423,15 @@ pub fn show(
                                     } else {
                                         label(ui)
                                     };
+                                    if sorted {
+                                        let icon = if sort.1 {
+                                            super::Icon::ChevronUp
+                                        } else {
+                                            super::Icon::ChevronDown
+                                        };
+                                        let at = response.rect.right_center() - egui::vec2(super::glyph::SIZE_S, 0.0);
+                                        icon.paint(ui.painter(), at, super::glyph::SIZE_S, p.text);
+                                    }
                                     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                         new_sort = Some(if sorted { (i, !sort.1) } else { (i, true) });
                                     }
@@ -424,7 +457,7 @@ pub fn show(
                                 row.col(|ui| {
                                     separator(ui);
                                     let mut on = list.checked.contains(&id);
-                                    if super::checkbox(ui, &mut on, "", p).changed() {
+                                    if super::checkbox_centered(ui, &mut on, p).changed() {
                                         toggled.push((id.clone(), on));
                                     }
                                 });
@@ -438,8 +471,10 @@ pub fn show(
                                 }
                                 row.col(|ui| {
                                     separator(ui);
-                                    let more = super::more_button(ui, p);
-                                    egui::Popup::menu(&more).show(|ui| object_menu(ui, conn, key, &r.obj, actions));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let more = super::more_button(ui, p);
+                                        egui::Popup::menu(&more).show(|ui| object_menu(ui, conn, key, &r.obj, actions));
+                                    });
                                 });
                                 let response = row.response();
                                 // The row's band, from hairline to hairline.

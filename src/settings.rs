@@ -25,6 +25,7 @@ pub struct Settings {
     pub log_tail_lines: i64,
     pub log_timestamps: bool,
     pub terminal_font_size: f32,
+    pub log_font_size: f32,
     /// Shell for local terminals; empty means `$SHELL`, or PowerShell on Windows.
     pub shell: String,
     /// Path to the helm binary; empty means `helm` from `PATH`.
@@ -67,6 +68,7 @@ impl Default for Settings {
             log_tail_lines: 500,
             log_timestamps: false,
             terminal_font_size: 13.0,
+            log_font_size: 12.5,
             shell: String::new(),
             helm_path: String::new(),
             read_only: false,

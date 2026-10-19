@@ -125,12 +125,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn kubeconfig_env(entry: &ClusterEntry) -> Result<String> {
     let dir = crate::settings::Settings::dir().join("contexts");
     std::fs::create_dir_all(&dir)?;
-    let name: String = entry
-        .context
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-        .collect();
-    let path = dir.join(format!("{name}.yaml"));
+    let path = dir.join(context_file(&entry.context));
     let body = format!(
         "apiVersion: v1\nkind: Config\ncurrent-context: {}\n",
         serde_json::to_string(&entry.context)?
@@ -138,4 +133,30 @@ pub fn kubeconfig_env(entry: &ClusterEntry) -> Result<String> {
     write_private(&path, body.as_bytes())?;
     let paths = [path, entry.kubeconfig.clone()];
     Ok(std::env::join_paths(paths)?.to_string_lossy().into_owned())
+}
+
+/// The override file for `context`: its name made safe for a path, plus a hash of the real name,
+/// so contexts that differ only in punctuation (`prod.eu`, `prod_eu`) don't share a file and
+/// retarget each other's open terminals.
+fn context_file(context: &str) -> String {
+    let safe: String = context
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let hash = context.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{safe}-{:08x}.yaml", hash as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_files_stay_apart() {
+        assert_ne!(context_file("prod.eu"), context_file("prod_eu"));
+        assert_eq!(context_file("prod.eu"), context_file("prod.eu"));
+        assert!(context_file("arn:aws:eks:eu-west-1:1:cluster/a").starts_with("arn_aws_eks_eu-west-1_1_cluster_a-"));
+    }
 }

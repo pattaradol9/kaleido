@@ -39,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libfuse2
+            libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev libfuse2 libgtk-3-dev
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}

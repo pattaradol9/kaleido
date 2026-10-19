@@ -1,6 +1,6 @@
 [package]
 name = "kaleido"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
 
@@ -9,7 +9,8 @@ anyhow = "1.0.104"
 base64 = "0.23.1"
 dirs = "7.0.0"
 eframe = "0.36"
-egui_extras = "0.36"
+egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
+egui_extras = { version = "0.36", features = ["svg"] }
 futures = "0.3.34"
 jiff = "0.2.38"
 k8s-openapi = { version = "0.28", features = ["latest"] }
@@ -33,6 +34,13 @@ http = "1.5.0"
 # The tray icon on Linux is driven by GTK, which winit does not run.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+
+# Dock-icon clicks come back to the app as NSApplication activation; winit does not report them.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSOperation", "NSString", "block2"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }

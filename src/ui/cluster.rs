@@ -74,6 +74,8 @@ pub fn show(
     // the dock so it runs down to the status bar and stays above the dock, even when the dock is maximized.
     let content = root.available_rect_before_wrap();
     super::dock::show(root, view, settings, p, actions);
+    root.ctx()
+        .data_mut(|d| d.insert_temp(super::details::page_area_id(), content));
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
@@ -140,12 +142,10 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.label(item(format!("v{}", env!("CARGO_PKG_VERSION"))));
                     let mine = forwards.iter().filter(|f| f.cluster_id == view.entry.id).count();
                     if mine > 0 {
-                        ui.label(item(format!(
-                            "⬌  {mine} port forward{}",
-                            if mine == 1 { "" } else { "s" }
-                        )));
+                        ui.label(item(format!("{mine} port forward{}", if mine == 1 { "" } else { "s" })));
                     }
                     if !view.namespaces.is_empty() {
                         let ns: Vec<&str> = view.namespaces.iter().map(String::as_str).collect();
@@ -154,23 +154,6 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                 });
             });
         });
-}
-
-/// How many objects a kind's page lists, within the namespace filter. Only for kinds whose watch
-/// already runs, so the sidebar never starts watches of its own.
-fn page_count(conn: &Connection, page: &Page, view: &ClusterView) -> Option<usize> {
-    let Page::Kind(key) = page else { return None };
-    let store = conn.running_store(key)?;
-    let snap = store.read();
-    if snap.state == crate::k8s::store::StoreState::Loading && snap.items.is_empty() {
-        return None;
-    }
-    let namespaced = conn.resource(key).is_some_and(|r| r.namespaced);
-    Some(if namespaced && !view.namespaces.is_empty() {
-        snap.items.keys().filter(|(ns, _)| view.namespaces.contains(ns)).count()
-    } else {
-        snap.items.len()
-    })
 }
 
 /// Custom resource kinds the cluster serves, by API group, as (plural, page).
@@ -196,7 +179,7 @@ fn custom_groups(conn: &Connection) -> BTreeMap<String, Vec<(String, Page)>> {
 /// One sidebar section with the pages this cluster serves.
 struct NavSection {
     title: &'static str,
-    icon: &'static str,
+    icon: super::Icon,
     /// (label, page); a section whose only entry carries its own title is a single row.
     entries: Vec<(String, Page)>,
 }
@@ -276,17 +259,13 @@ fn sidebar(
                     if let [(label, page)] = section.entries.as_slice()
                         && label == section.title
                     {
-                        let count = page_count(conn, page, view);
-                        let row = NavRow::new(label)
-                            .icon(section.icon)
-                            .selected(*page == view.page)
-                            .count(count);
+                        let row = NavRow::new(label).icon(section.icon).selected(*page == view.page);
                         if row.show(ui, p).clicked() {
                             actions.push(Action::Navigate(page.clone()));
                         }
                         continue;
                     }
-                    group(ui, view, conn, section, p, actions);
+                    group(ui, view, section, p, actions);
                 }
                 custom_resources(ui, view, conn, p, actions);
             });
@@ -376,14 +355,7 @@ fn toggle(view: &mut ClusterView, key: &str, open: bool) {
     }
 }
 
-fn group(
-    ui: &mut egui::Ui,
-    view: &mut ClusterView,
-    conn: &Connection,
-    section: &NavSection,
-    p: &Palette,
-    actions: &mut Vec<Action>,
-) {
+fn group(ui: &mut egui::Ui, view: &mut ClusterView, section: &NavSection, p: &Palette, actions: &mut Vec<Action>) {
     let contains_page = section.entries.iter().any(|(_, page)| *page == view.page);
     let open = group_open(view, section.title, contains_page);
     let header = NavRow::new(section.title).icon(section.icon).chevron(open);
@@ -392,8 +364,7 @@ fn group(
     }
     if open {
         for (label, page) in &section.entries {
-            let count = page_count(conn, page, view);
-            let row = NavRow::new(label).depth(1).selected(*page == view.page).count(count);
+            let row = NavRow::new(label).depth(1).selected(*page == view.page);
             if row.show(ui, p).clicked() {
                 actions.push(Action::Navigate(page.clone()));
             }
@@ -416,17 +387,20 @@ fn custom_resources(
     let defs = Page::Kind(CRD_KEY.into());
     let in_section = view.page == defs || groups.values().flatten().any(|(_, pg)| *pg == view.page);
     let open = group_open(view, CUSTOM, in_section);
-    if NavRow::new(CUSTOM).icon("⬣").chevron(open).show(ui, p).clicked() {
+    if NavRow::new(CUSTOM)
+        .icon(super::Icon::Diamond)
+        .chevron(open)
+        .show(ui, p)
+        .clicked()
+    {
         toggle(view, CUSTOM, open);
     }
     if !open {
         return;
     }
-    let count = page_count(conn, &defs, view);
     if NavRow::new("Definitions")
         .depth(1)
         .selected(view.page == defs)
-        .count(count)
         .show(ui, p)
         .clicked()
     {
@@ -441,11 +415,9 @@ fn custom_resources(
         }
         if gopen {
             for (label, page) in items {
-                let count = page_count(conn, &page, view);
                 if NavRow::new(&label)
                     .depth(2)
                     .selected(page == view.page)
-                    .count(count)
                     .show(ui, p)
                     .clicked()
                 {
@@ -456,14 +428,13 @@ fn custom_resources(
     }
 }
 
-/// One sidebar row: optional icon, label, and on the right a chevron (groups), a count or a note.
+/// One sidebar row: optional icon, label, and on the right a chevron (groups) or a note.
 struct NavRow<'a> {
     label: &'a str,
-    icon: &'a str,
+    icon: Option<super::Icon>,
     depth: usize,
     selected: bool,
     chevron: Option<bool>,
-    count: Option<usize>,
     note: &'a str,
 }
 
@@ -471,17 +442,16 @@ impl<'a> NavRow<'a> {
     fn new(label: &'a str) -> Self {
         Self {
             label,
-            icon: "",
+            icon: None,
             depth: 0,
             selected: false,
             chevron: None,
-            count: None,
             note: "",
         }
     }
 
-    fn icon(mut self, icon: &'a str) -> Self {
-        self.icon = icon;
+    fn icon(mut self, icon: super::Icon) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -497,11 +467,6 @@ impl<'a> NavRow<'a> {
 
     fn chevron(mut self, open: bool) -> Self {
         self.chevron = Some(open);
-        self
-    }
-
-    fn count(mut self, count: Option<usize>) -> Self {
-        self.count = count;
         self
     }
 
@@ -526,12 +491,11 @@ impl<'a> NavRow<'a> {
         } else if hovered {
             painter.rect_filled(rect, super::radius::M, p.tint(p.text, p.sidebar, 0.05));
         }
-        if !self.icon.is_empty() {
-            painter.text(
+        if let Some(icon) = self.icon {
+            icon.paint(
+                painter,
                 rect.left_center() + egui::vec2(space::L + 2.0, 0.0),
-                egui::Align2::CENTER_CENTER,
-                self.icon,
-                egui::FontId::proportional(14.0),
+                super::glyph::SIZE,
                 if self.selected { p.accent } else { p.muted },
             );
         }
@@ -559,20 +523,16 @@ impl<'a> NavRow<'a> {
         );
         let right = rect.right_center() - egui::vec2(space::S + 2.0, 0.0);
         if let Some(open) = self.chevron {
-            painter.text(
-                right,
-                egui::Align2::RIGHT_CENTER,
-                if open { "⏷" } else { "⏵" },
-                egui::FontId::proportional(10.0),
+            let icon = if open {
+                super::Icon::ChevronDown
+            } else {
+                super::Icon::ChevronRight
+            };
+            icon.paint(
+                painter,
+                right - egui::vec2(super::glyph::SIZE_S / 2.0, 0.0),
+                super::glyph::SIZE_S,
                 p.muted,
-            );
-        } else if let Some(count) = self.count {
-            painter.text(
-                right,
-                egui::Align2::RIGHT_CENTER,
-                count.to_string(),
-                egui::FontId::proportional(11.5),
-                if self.selected { p.accent } else { p.muted },
             );
         } else if !self.note.is_empty() {
             painter.text(
@@ -610,12 +570,12 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
                 ui.add_enabled_ui(!view.back.is_empty(), |ui| {
-                    if super::icon_button(ui, "⏴", "Back (Alt+Left)", p).clicked() {
+                    if super::icon_button(ui, super::Icon::ChevronLeft, "Back (Alt+Left)", p).clicked() {
                         actions.push(Action::Back);
                     }
                 });
                 ui.add_enabled_ui(!view.forward.is_empty(), |ui| {
-                    if super::icon_button(ui, "⏵", "Forward (Alt+Right)", p).clicked() {
+                    if super::icon_button(ui, super::Icon::ChevronRight, "Forward (Alt+Right)", p).clicked() {
                         actions.push(Action::Forward);
                     }
                 });
@@ -624,20 +584,31 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                 let (section, title) = page_location(&view.page);
                 if section != title && !narrow {
                     ui.label(RichText::new(section).size(13.0).color(p.muted));
-                    ui.label(RichText::new("›").size(14.0).color(p.muted.gamma_multiply(0.6)));
+                    super::glyph::show(
+                        ui,
+                        super::Icon::ChevronRight,
+                        super::glyph::SIZE_S,
+                        p.muted.gamma_multiply(0.6),
+                    );
                 }
                 ui.label(RichText::new(title).size(17.0).strong().color(p.text));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
-                    let create = if narrow { "✚" } else { "✚  Create" };
-                    if super::primary_button(ui, create, p)
+                    let create = if narrow { "" } else { "Create" };
+                    if ui
+                        .add(super::Button::new(create, p).primary().icon(super::Icon::Plus))
                         .on_hover_text("Create resources from YAML")
                         .clicked()
                     {
                         actions.push(Action::Create);
                     }
-                    if super::icon_button(ui, ">_", "Open a terminal with this cluster's kubeconfig", p).clicked() {
+                    let term = if narrow { "" } else { "Terminal" };
+                    if ui
+                        .add(super::Button::new(term, p).icon(super::Icon::Terminal))
+                        .on_hover_text("Open a terminal with this cluster's kubeconfig")
+                        .clicked()
+                    {
                         actions.push(Action::OpenTerminal);
                     }
                     let searchable = matches!(view.page, Page::Kind(_) | Page::HelmReleases | Page::HelmCharts);

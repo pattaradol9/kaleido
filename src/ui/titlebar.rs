@@ -1,8 +1,9 @@
 //! The window's own titlebar. The native frame is off, so this bar carries the menus, the history
 //! buttons, the drag area and the window controls, in the spirit of Lens' title bar.
 
-use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, Sense, Stroke, ViewportCommand};
+use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Stroke, ViewportCommand};
 
+use super::glyph::{self, Icon};
 use super::{margin_xy, size, space};
 use crate::app::Action;
 use crate::theme::Palette;
@@ -14,6 +15,11 @@ const BUTTON_SIZE: egui::Vec2 = egui::vec2(36.0, 28.0);
 const BUTTON_RADIUS: u8 = 6;
 /// Corner radius of the window. Zero when maximized, since a maximized window fills the screen.
 pub const WINDOW_RADIUS: u8 = 10;
+
+/// macOS puts the window controls on the left, as round "traffic light" buttons.
+const MAC_CONTROLS: bool = cfg!(target_os = "macos");
+const LIGHT_DIAMETER: f32 = 12.0;
+const LIGHT_GAP: f32 = 8.0;
 
 pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette, actions: &mut Vec<Action>) {
     let ctx = root.ctx().clone();
@@ -48,64 +54,37 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
-                let menu = title_button(ui, Glyph::Menu, "Menu", true, p);
-                egui::Popup::menu(&menu).show(|ui| {
-                    ui.menu_button("File", |ui| {
-                        if ui.button("Add kubeconfig…").clicked() {
-                            actions.push(Action::AddKubeconfig);
-                            ui.close();
-                        }
-                        if ui.button("Preferences…").clicked() {
-                            actions.push(Action::ShowPreferences);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Hide to tray").clicked() {
-                            actions.push(Action::HideWindow);
-                            ui.close();
-                        }
-                        if ui.button("Quit Kaleido").clicked() {
-                            actions.push(Action::Quit);
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("View", |ui| {
-                        if ui.button("Catalog").clicked() {
-                            actions.push(Action::ShowCatalog);
-                            ui.close();
-                        }
-                        if ui.button("Command palette").clicked() {
-                            actions.push(Action::CommandPalette);
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("Help", |ui| {
-                        if ui.button("About Kaleido").clicked() {
-                            actions.push(Action::ShowAbout);
-                            ui.close();
-                        }
-                    });
-                });
-                if title_button(ui, Glyph::Back, "Back (Alt+Left)", can_back, p).clicked() {
+                if MAC_CONTROLS {
+                    // Clear of the rounded window corner.
+                    ui.add_space(space::M);
+                    traffic_lights(ui, maximized, actions);
+                    ui.add_space(space::XS);
+                } else {
+                    app_menu(ui, p, actions);
+                }
+                if title_button(ui, Icon::ChevronLeft, "Back (Alt+Left)", can_back, p).clicked() {
                     actions.push(Action::Back);
                 }
-                if title_button(ui, Glyph::Forward, "Forward (Alt+Right)", can_forward, p).clicked() {
+                if title_button(ui, Icon::ChevronRight, "Forward (Alt+Right)", can_forward, p).clicked() {
                     actions.push(Action::Forward);
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if title_button(ui, Glyph::Close, "Close (keeps running in the tray)", true, p).clicked() {
+                    if MAC_CONTROLS {
+                        return;
+                    }
+                    if title_button(ui, Icon::Close, "Close (keeps running in the tray)", true, p).clicked() {
                         actions.push(Action::CloseWindow);
                     }
                     let (glyph, tip) = if maximized {
-                        (Glyph::Restore, "Restore")
+                        (Icon::Restore, "Restore")
                     } else {
-                        (Glyph::Maximize, "Maximize")
+                        (Icon::Maximize, "Maximize")
                     };
                     if title_button(ui, glyph, tip, true, p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
-                    if title_button(ui, Glyph::Minimize, "Minimize", true, p).clicked() {
+                    if title_button(ui, Icon::Minus, "Minimize", true, p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
                 });
@@ -113,24 +92,115 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
         });
 }
 
-#[derive(Clone, Copy)]
-enum Glyph {
-    Menu,
-    Back,
-    Forward,
-    Minimize,
-    Maximize,
-    Restore,
-    Close,
+/// The in-window menu, for platforms without a menu bar of their own to put it in.
+fn app_menu(ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
+    let menu = title_button(ui, Icon::Menu, "Menu", true, p);
+    egui::Popup::menu(&menu).show(|ui| {
+        ui.menu_button("File", |ui| {
+            if ui.button("Add kubeconfig…").clicked() {
+                actions.push(Action::AddKubeconfig);
+                ui.close();
+            }
+            if ui.button("Preferences…").clicked() {
+                actions.push(Action::ShowPreferences);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Hide to tray").clicked() {
+                actions.push(Action::HideWindow);
+                ui.close();
+            }
+            if ui.button("Quit Kaleido").clicked() {
+                actions.push(Action::Quit);
+                ui.close();
+            }
+        });
+        ui.menu_button("View", |ui| {
+            if ui.button("Catalog").clicked() {
+                actions.push(Action::ShowCatalog);
+                ui.close();
+            }
+            if ui.button("Command palette").clicked() {
+                actions.push(Action::CommandPalette);
+                ui.close();
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if ui.button("About Kaleido").clicked() {
+                actions.push(Action::ShowAbout);
+                ui.close();
+            }
+        });
+    });
+}
+
+/// Close, minimize and zoom, in that order. Their symbols appear while the pointer is over the group.
+fn traffic_lights(ui: &mut egui::Ui, maximized: bool, actions: &mut Vec<Action>) {
+    let ctx = ui.ctx().clone();
+    let lights = [
+        (Color32::from_rgb(0xFF, 0x5F, 0x57), "Close (keeps running in the tray)"),
+        (Color32::from_rgb(0xFE, 0xBC, 0x2E), "Minimize"),
+        (
+            Color32::from_rgb(0x28, 0xC8, 0x40),
+            if maximized { "Restore" } else { "Zoom" },
+        ),
+    ];
+    let size = egui::Vec2::splat(LIGHT_DIAMETER);
+    let responses: Vec<egui::Response> = lights
+        .iter()
+        .map(|(_, tip)| {
+            let (_, response) = ui.allocate_exact_size(size, Sense::click());
+            ui.add_space(LIGHT_GAP - ui.spacing().item_spacing.x);
+            response.on_hover_text(*tip)
+        })
+        .collect();
+    let group_hovered = responses.iter().any(|r| r.hovered());
+    let painter = ui.painter();
+    for (index, ((color, _), response)) in lights.iter().zip(&responses).enumerate() {
+        let c = response.rect.center();
+        let fill = if response.is_pointer_button_down_on() {
+            color.gamma_multiply(0.7)
+        } else {
+            *color
+        };
+        painter.circle_filled(c, LIGHT_DIAMETER / 2.0, fill);
+        painter.circle_stroke(c, LIGHT_DIAMETER / 2.0, Stroke::new(0.5, Color32::from_black_alpha(60)));
+        if group_hovered {
+            let stroke = Stroke::new(1.2, Color32::from_black_alpha(160));
+            let k = 2.6;
+            match index {
+                0 => {
+                    painter.line_segment([c + egui::vec2(-k, -k), c + egui::vec2(k, k)], stroke);
+                    painter.line_segment([c + egui::vec2(-k, k), c + egui::vec2(k, -k)], stroke);
+                }
+                1 => {
+                    painter.hline(c.x - k - 0.5..=c.x + k + 0.5, c.y, stroke);
+                }
+                _ => {
+                    painter.hline(c.x - k - 0.5..=c.x + k + 0.5, c.y, stroke);
+                    painter.vline(c.x, c.y - k - 0.5..=c.y + k + 0.5, stroke);
+                }
+            }
+        }
+    }
+    if responses[0].clicked() {
+        actions.push(Action::CloseWindow);
+    }
+    if responses[1].clicked() {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+    }
+    if responses[2].clicked() {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    }
 }
 
 /// Every titlebar button: the same size, hover fill and drawn glyph. The glyphs are shapes rather
 /// than text because the bundled fonts lack several of the usual symbols.
-fn title_button(ui: &mut egui::Ui, glyph: Glyph, tip: &str, enabled: bool, p: &Palette) -> egui::Response {
+fn title_button(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(BUTTON_SIZE, Sense::click());
     let response = response.on_hover_text(tip);
     let enabled = enabled && ui.is_enabled();
-    let closing = matches!(glyph, Glyph::Close);
+    let closing = icon == Icon::Close;
     let hovered = enabled && response.hovered();
     if hovered {
         let fill = if closing { p.error } else { p.hover() };
@@ -142,54 +212,7 @@ fn title_button(ui: &mut egui::Ui, glyph: Glyph, tip: &str, enabled: bool, p: &P
         (true, false) if hovered => p.text,
         (true, false) => p.muted,
     };
-    let stroke = Stroke::new(1.3, ink);
-    let painter = ui.painter();
-    let c = rect.center();
-    let s = 5.0;
-    let square = |center: Pos2| Rect::from_center_size(center, egui::vec2(2.0 * s, 2.0 * s));
-    match glyph {
-        Glyph::Menu => {
-            for dy in [-5.0, 0.0, 5.0] {
-                painter.hline(c.x - s..=c.x + s, c.y + dy, stroke);
-            }
-        }
-        Glyph::Back => {
-            painter.line(
-                vec![
-                    c + egui::vec2(2.0, -s),
-                    c + egui::vec2(-3.0, 0.0),
-                    c + egui::vec2(2.0, s),
-                ],
-                stroke,
-            );
-        }
-        Glyph::Forward => {
-            painter.line(
-                vec![
-                    c + egui::vec2(-2.0, -s),
-                    c + egui::vec2(3.0, 0.0),
-                    c + egui::vec2(-2.0, s),
-                ],
-                stroke,
-            );
-        }
-        Glyph::Minimize => {
-            painter.hline(c.x - s..=c.x + s, c.y, stroke);
-        }
-        Glyph::Maximize => {
-            painter.rect_stroke(square(c), 0.0, stroke, egui::StrokeKind::Inside);
-        }
-        Glyph::Restore => {
-            // The back window shows at the top right, the front one at the bottom left.
-            painter.rect_stroke(square(c + egui::vec2(2.0, -2.0)), 0.0, stroke, egui::StrokeKind::Inside);
-            painter.rect_filled(square(c + egui::vec2(-1.0, 1.0)), 0.0, p.hotbar);
-            painter.rect_stroke(square(c + egui::vec2(-1.0, 1.0)), 0.0, stroke, egui::StrokeKind::Inside);
-        }
-        Glyph::Close => {
-            painter.line_segment([c + egui::vec2(-s, -s), c + egui::vec2(s, s)], stroke);
-            painter.line_segment([c + egui::vec2(-s, s), c + egui::vec2(s, -s)], stroke);
-        }
-    }
+    icon.paint(ui.painter(), rect.center(), glyph::SIZE, ink);
     response
 }
 

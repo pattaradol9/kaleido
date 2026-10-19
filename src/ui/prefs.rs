@@ -93,7 +93,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(32, 24)))
         .show(root, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.set_max_width(720.0);
+                ui.set_max_width(ui.available_width().min(1280.0));
                 ui.heading(RichText::new(section.title()).strong());
                 ui.label(RichText::new(section.about()).color(p.muted));
                 ui.add_space(16.0);
@@ -137,8 +137,7 @@ fn terminal(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 super::text_field(ui, &mut app.settings.shell, &shell_hint, 300.0).changed()
             });
             changed |= setting(ui, p, "Font size", "In points", |ui| {
-                ui.add(egui::Slider::new(&mut app.settings.terminal_font_size, 9.0..=24.0))
-                    .changed()
+                font_size(ui, &mut app.settings.terminal_font_size, "prefs-terminal-size", p)
             });
         });
     changed
@@ -153,6 +152,9 @@ fn logs(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         .show(ui, |ui| {
             changed |= setting(ui, p, "Lines to load first", "The rest loads as you scroll up", |ui| {
                 super::number_field(ui, &mut app.settings.log_tail_lines, 10..=100_000, 50.0, 96.0, p).changed()
+            });
+            changed |= setting(ui, p, "Font size", "In points", |ui| {
+                font_size(ui, &mut app.settings.log_font_size, "prefs-log-size", p)
             });
             changed |= setting(ui, p, "Show timestamps", "Prefix each line with its time", |ui| {
                 super::checkbox(ui, &mut app.settings.log_timestamps, "", p).changed()
@@ -240,6 +242,23 @@ fn clusters(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 });
             }
         });
+    changed
+}
+
+/// A drop-down of whole font sizes; a stored size between two steps is shown as it is.
+fn font_size(ui: &mut egui::Ui, value: &mut f32, id: &str, p: &Palette) -> bool {
+    let mut changed = false;
+    ui.push_id(id, |ui| {
+        super::select(ui, &format!("{value} pt"), 120.0, p, |ui| {
+            for size in (9..=24).map(|s| s as f32) {
+                if ui.selectable_label(*value == size, format!("{size} pt")).clicked() {
+                    *value = size;
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+    });
     changed
 }
 

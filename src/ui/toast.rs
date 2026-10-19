@@ -33,7 +33,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, error: bool, p: &Palette) -> bool {
                     ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
                 });
                 ui.add_space(space::S);
-                if close_button(ui, p) {
+                if super::mini_close(ui, "Dismiss", p) {
                     dismiss = true;
                 }
             });
@@ -54,20 +54,12 @@ fn icon(ui: &mut egui::Ui, error: bool, tone: Color32, p: &Palette) {
         painter.circle_filled(c + egui::vec2(0.0, 4.0), 1.2, tone);
     } else {
         painter.line(
-            vec![c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.2, 2.8), c + egui::vec2(4.0, -3.0)],
+            vec![
+                c + egui::vec2(-4.0, 0.0),
+                c + egui::vec2(-1.2, 2.8),
+                c + egui::vec2(4.0, -3.0),
+            ],
             stroke,
         );
     }
-}
-
-/// A small × that brightens on hover. True when clicked.
-fn close_button(ui: &mut egui::Ui, p: &Palette) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let ink = if response.hovered() { p.text } else { p.muted };
-    let stroke = Stroke::new(1.3, ink);
-    let (c, s) = (rect.center(), 4.0);
-    ui.painter().line_segment([c + egui::vec2(-s, -s), c + egui::vec2(s, s)], stroke);
-    ui.painter().line_segment([c + egui::vec2(-s, s), c + egui::vec2(s, -s)], stroke);
-    response.clicked()
 }

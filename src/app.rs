@@ -288,8 +288,14 @@ pub struct App {
     startup: Option<Startup>,
     /// The tray icon, when the platform has one. Without it, closing the window quits the app.
     tray: Option<crate::tray::Tray>,
+    /// The native menu bar, on platforms that have one.
+    menu: Option<crate::app_menu::AppMenu>,
     /// Set when the user asked to quit, so the close request is not turned into a hide.
     quitting: bool,
+    /// Menu-bar actions read in [`App::window_events`], waiting for the next drawn frame.
+    menu_pending: Vec<Action>,
+    /// While set and in the future, the catalog's Reload button shows its busy state.
+    pub catalog_reloading_until: Option<std::time::Instant>,
     /// True while the window is hidden in the tray.
     hidden: bool,
     /// Decoded cluster pictures, loaded on first use and dropped when the picture changes.
@@ -321,7 +327,10 @@ impl App {
             previewing: None,
             startup: startup_args(),
             tray: None,
+            menu: None,
             quitting: false,
+            menu_pending: Vec::new(),
+            catalog_reloading_until: None,
             hidden: false,
             icon_textures: HashMap::new(),
             icon_pick: None,
@@ -331,6 +340,11 @@ impl App {
     /// Gives the app its tray icon, which keeps the window reachable after it is closed.
     pub fn set_tray(&mut self, tray: crate::tray::Tray) {
         self.tray = Some(tray);
+    }
+
+    /// Gives the app its native menu bar.
+    pub fn set_menu(&mut self, menu: crate::app_menu::AppMenu) {
+        self.menu = Some(menu);
     }
 
     /// The app on the made-up demo cluster, already connected. Settings are read-only, so a demo
@@ -365,7 +379,10 @@ impl App {
             previewing: None,
             startup: None,
             tray: None,
+            menu: None,
             quitting: false,
+            menu_pending: Vec::new(),
+            catalog_reloading_until: None,
             hidden: false,
             icon_textures: HashMap::new(),
             icon_pick: None,
@@ -375,14 +392,24 @@ impl App {
     /// Tray commands, and the window's close button: with a tray icon, closing hides the window
     /// instead of ending the process.
     fn window_events(&mut self, ctx: &egui::Context) {
-        let commands = self.tray.as_ref().map(|tray| tray.poll()).unwrap_or_default();
+        if let Some(tray) = &self.tray {
+            tray.pump();
+        }
+        let events = crate::tray::menu_events();
+        let menu_actions = self.menu.as_ref().map(|menu| menu.actions(&events)).unwrap_or_default();
+        let commands = self.tray.as_ref().map(|tray| tray.poll(&events)).unwrap_or_default();
         for command in commands {
             match command {
                 crate::tray::Command::Show => self.show_window(ctx),
                 crate::tray::Command::Quit => self.quit(ctx),
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() {
+        // A Dock click while the window is hidden activates the app: bring the window back.
+        #[cfg(target_os = "macos")]
+        if crate::reopen::take_activation() && self.hidden {
+            self.show_window(ctx);
+        }
+        if !self.hidden && ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_window(ctx);
         }
@@ -390,13 +417,17 @@ impl App {
         if self.hidden {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        self.menu_pending.extend(menu_actions);
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        if !cfg!(target_os = "macos") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     /// The close button: hides to the tray where that works, and quits where it does not.
@@ -414,10 +445,13 @@ impl App {
             return ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         self.hidden = true;
-        // Wayland cannot hide a window (winit ignores `Visible` there), so minimizing is what
-        // works on every session. X11 also unmaps the window.
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        // Wayland cannot hide a window (winit ignores `Visible` there), so minimizing is what
+        // works there. On macOS a hidden window that is also miniaturized does not come back
+        // cleanly, so hiding alone is enough.
+        if !cfg!(target_os = "macos") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
     }
 
     /// Changes one cluster's icon settings, dropping the entry once it is back to the defaults.
@@ -787,6 +821,8 @@ impl App {
                 });
             }
             Action::ReloadCatalog => {
+                // Reading the kubeconfigs is instant; hold the busy state a moment so it can be seen.
+                self.catalog_reloading_until = Some(std::time::Instant::now() + Duration::from_millis(700));
                 self.catalog = catalog::load(&self.settings.kubeconfigs);
                 let n = self.catalog.clusters.len();
                 self.toast(format!("Found {n} clusters"), false);
@@ -969,11 +1005,27 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label("Desired replicas");
                             ui.add_space(8.0);
-                            if ui::tool_button(ui, "−", &p).clicked() {
+                            if ui
+                                .add(
+                                    ui::Button::new("", &p)
+                                        .icon(ui::Icon::Minus)
+                                        .name("Fewer replicas")
+                                        .min_width(ui::size::CONTROL),
+                                )
+                                .clicked()
+                            {
                                 *replicas = (*replicas - 1).max(0);
                             }
                             ui::number_field(ui, replicas, 0..=1000, 0.1, 64.0, &p);
-                            if ui::tool_button(ui, "+", &p).clicked() {
+                            if ui
+                                .add(
+                                    ui::Button::new("", &p)
+                                        .icon(ui::Icon::Plus)
+                                        .name("More replicas")
+                                        .min_width(ui::size::CONTROL),
+                                )
+                                .clicked()
+                            {
                                 *replicas += 1;
                             }
                         });
@@ -1210,6 +1262,12 @@ impl eframe::App for App {
         self.show(root);
     }
 
+    // Runs even while the window is hidden, when `ui` does not: the only place that can read the
+    // tray and show the window again.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_events(ctx);
+    }
+
     // The window is transparent (see main.rs): outside the rounded corners nothing is painted.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -1245,9 +1303,8 @@ impl App {
             }
         }
         self.poll_background();
-        self.window_events(&ctx);
+        let mut actions = std::mem::take(&mut self.menu_pending);
         self.load_icons(&ctx);
-        let mut actions = Vec::new();
         actions.extend(self.take_icon_pick());
         self.shortcuts(&ctx, &mut actions);
 

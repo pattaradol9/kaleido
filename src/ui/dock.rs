@@ -282,10 +282,10 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                     for (i, tab) in dock.tabs.iter().enumerate() {
                         let selected = dock.open && i == dock.active;
                         let icon = match tab.kind {
-                            DockKind::Terminal(_) => ">_",
-                            DockKind::Logs(_) => "☰",
-                            DockKind::Edit(_) => "🖊",
-                            DockKind::Create(_) => "✚",
+                            DockKind::Terminal(_) => super::Icon::Terminal,
+                            DockKind::Logs(_) => super::Icon::Lines,
+                            DockKind::Edit(_) => super::Icon::Edit,
+                            DockKind::Create(_) => super::Icon::Plus,
                         };
                         let (clicked, closed) = dock_tab(ui, icon, &tab.title, selected, p);
                         if clicked {
@@ -301,27 +301,27 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                         }
                     }
                     ui.add_space(6.0);
-                    if super::icon_button(ui, ">_", "New terminal", p).clicked() {
+                    if super::icon_button(ui, super::Icon::Terminal, "New terminal", p).clicked() {
                         actions.push(Action::OpenTerminal);
                     }
-                    if super::icon_button(ui, "✚", "Create resource", p).clicked() {
+                    if super::icon_button(ui, super::Icon::Plus, "Create resource", p).clicked() {
                         actions.push(Action::Create);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !dock.tabs.is_empty() {
                             let (arrow, tip) = if dock.open {
-                                ("⏷", "Hide panel")
+                                (super::Icon::ChevronDown, "Hide panel")
                             } else {
-                                ("⏶", "Show panel")
+                                (super::Icon::ChevronUp, "Show panel")
                             };
                             if super::icon_button(ui, arrow, tip, p).clicked() {
                                 dock.open = !dock.open;
                             }
                             if dock.open {
                                 let (icon, tip) = if dock.maximized {
-                                    ("🗗", "Restore")
+                                    (super::Icon::Restore, "Restore")
                                 } else {
-                                    ("🗖", "Maximize")
+                                    (super::Icon::Maximize, "Maximize")
                                 };
                                 if super::icon_button(ui, icon, tip, p).clicked() {
                                     dock.maximized = !dock.maximized;
@@ -351,7 +351,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                 let tab = &mut dock.tabs[active];
                 match &mut tab.kind {
                     DockKind::Terminal(t) => terminal_tab(ui, t, settings, p),
-                    DockKind::Logs(l) => logs_tab(ui, l, &conn, p),
+                    DockKind::Logs(l) => logs_tab(ui, l, &conn, settings.log_font_size, p),
                     DockKind::Edit(e) => edit_tab(ui, e, &conn, p),
                     DockKind::Create(c) => create_tab(ui, c, &conn, p),
                 }
@@ -361,7 +361,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
 
 /// A VS Code style editor tab: the active one is lifted onto the panel colour with an accent top
 /// edge; the close button shows on the active or hovered tab. Returns (clicked, close clicked).
-fn dock_tab(ui: &mut egui::Ui, icon: &str, title: &str, selected: bool, p: &Palette) -> (bool, bool) {
+fn dock_tab(ui: &mut egui::Ui, icon: super::Icon, title: &str, selected: bool, p: &Palette) -> (bool, bool) {
     let font = egui::FontId::proportional(13.0);
     let text_color = if selected { p.text } else { p.muted };
     let galley = ui.painter().layout_no_wrap(title.to_string(), font, text_color);
@@ -379,11 +379,10 @@ fn dock_tab(ui: &mut egui::Ui, icon: &str, title: &str, selected: bool, p: &Pale
         painter.rect_filled(rect, 0.0, p.tint(p.text, p.sidebar, 0.05));
     }
     painter.vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.border));
-    painter.text(
+    icon.paint(
+        painter,
         rect.left_center() + egui::vec2(16.0, 0.0),
-        egui::Align2::CENTER_CENTER,
-        icon,
-        egui::FontId::proportional(12.0),
+        super::glyph::SIZE_S + 2.0,
         if selected { p.accent } else { p.muted },
     );
     painter.galley(
@@ -397,13 +396,7 @@ fn dock_tab(ui: &mut egui::Ui, icon: &str, title: &str, selected: bool, p: &Pale
         if close.hovered() {
             ui.painter().rect_filled(close_rect, 4.0, p.tint(p.text, p.panel, 0.12));
         }
-        ui.painter().text(
-            close_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "×",
-            egui::FontId::proportional(14.0),
-            p.muted,
-        );
+        super::Icon::Close.paint(ui.painter(), close_rect.center(), super::glyph::SIZE_S, p.muted);
     }
     let closed = close.clicked() || response.middle_clicked();
     (response.clicked() && !closed, closed)
@@ -472,12 +465,12 @@ fn terminal_tab(ui: &mut egui::Ui, t: &mut TerminalTab, settings: &Settings, p: 
     terminal::show(ui, session, &mut t.view, p, settings.terminal_font_size);
 }
 
-fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, p: &Palette) {
+fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f32, p: &Palette) {
+    // Two rows, the second wrapping, so narrow windows reflow the controls instead of overlapping them.
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{}/{}", l.query.namespace, l.query.pod)).strong());
         if l.containers.len() > 1 {
             let current = l.query.container.clone();
-            super::select(ui, &current, 180.0, p, |ui| {
+            super::select(ui, &current, 160.0, p, |ui| {
                 for c in &l.containers {
                     ui.selectable_value(&mut l.query.container, c.clone(), c);
                 }
@@ -485,30 +478,30 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, p: &Palette) 
         } else {
             ui.label(RichText::new(&l.query.container).color(p.muted));
         }
-        ui.separator();
+        ui.add(egui::Label::new(RichText::new(format!("{}/{}", l.query.namespace, l.query.pod)).strong()).truncate());
+    });
+    ui.horizontal_wrapped(|ui| {
         super::checkbox(ui, &mut l.query.follow, "Follow", p);
         super::checkbox(ui, &mut l.query.timestamps, "Timestamps", p);
         super::checkbox(ui, &mut l.query.previous, "Previous container", p);
         super::checkbox(ui, &mut l.wrap, "Wrap", p);
         ui.label("Tail");
         super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if super::tool_button(ui, "Save…", p)
-                .on_hover_text("Save the loaded lines to ~/Downloads")
-                .clicked()
-            {
-                let lines: Vec<String> = l.stream.buffer.lock().unwrap().lines.iter().cloned().collect();
-                let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-                let path = dir.join(format!("{}-{}.log", l.query.pod, l.query.container));
-                match std::fs::write(&path, lines.join("\n")) {
-                    Ok(()) => {
-                        let _ = open::that_detached(&dir);
-                    }
-                    Err(e) => tracing::warn!("saving logs to {}: {e}", path.display()),
+        super::search_field(ui, &mut l.search, "Search logs", 200.0, p);
+        if super::tool_button(ui, "Save…", p)
+            .on_hover_text("Save the loaded lines to ~/Downloads")
+            .clicked()
+        {
+            let lines: Vec<String> = l.stream.buffer.lock().unwrap().lines.iter().cloned().collect();
+            let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+            let path = dir.join(format!("{}-{}.log", l.query.pod, l.query.container));
+            match std::fs::write(&path, lines.join("\n")) {
+                Ok(()) => {
+                    let _ = open::that_detached(&dir);
                 }
+                Err(e) => tracing::warn!("saving logs to {}: {e}", path.display()),
             }
-            super::search_field(ui, &mut l.search, "Search logs", 220.0, p);
-        });
+        }
     });
     if l.query != l.started {
         l.stream = LogStream::start(conn, l.query.clone(), ui.ctx().clone());
@@ -542,8 +535,8 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, p: &Palette) 
         .corner_radius(6)
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            let row_h = 16.0;
-            let font = egui::FontId::monospace(12.5);
+            let font = egui::FontId::monospace(font_size);
+            let row_h = ui.fonts_mut(|f| f.row_height(&font));
             let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
             if l.query.follow && needle.is_empty() {
                 area = area.stick_to_bottom(true);
@@ -581,7 +574,7 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
         ui.label(RichText::new(e.obj.label()).strong());
         let dirty = e.text != e.original;
         if dirty {
-            ui.label(RichText::new("⏺ modified").color(p.pending));
+            ui.label(RichText::new("• modified").color(p.pending));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let busy = e.saving.is_some();

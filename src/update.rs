@@ -66,7 +66,9 @@ impl State {
         let dir = downloads_dir();
         State::Downloading(
             release,
-            Task::spawn(ctx, async move { tokio::task::spawn_blocking(move || fetch(&asset, &dir)).await? }),
+            Task::spawn(ctx, async move {
+                tokio::task::spawn_blocking(move || fetch(&asset, &dir)).await?
+            }),
         )
     }
 
@@ -100,8 +102,8 @@ fn fetch_latest() -> Result<Release> {
         other => other.context("couldn't reach GitHub")?,
     }
     .body_mut()
-        .read_to_string()
-        .context("couldn't read the release list from GitHub")?;
+    .read_to_string()
+    .context("couldn't read the release list from GitHub")?;
     parse(&text)
 }
 

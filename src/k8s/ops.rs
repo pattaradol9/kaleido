@@ -28,8 +28,15 @@ async fn merge_patch(conn: &Connection, key: &str, namespace: &str, name: &str, 
     Ok(())
 }
 
+/// Applies a merge patch, after the API server has validated it with a dry run, so a rejected
+/// change is reported without touching the object.
 pub async fn patch(conn: Arc<Connection>, key: String, namespace: String, name: String, patch: Value) -> Result<()> {
-    merge_patch(&conn, &key, &namespace, &name, patch).await
+    let api = api(&conn, &key, &namespace)?;
+    api.patch(&name, &PatchParams::default().dry_run(), &Patch::Merge(patch.clone()))
+        .await
+        .map_err(|e| anyhow::anyhow!("The cluster rejected this change: {e}"))?;
+    api.patch(&name, &PatchParams::default(), &Patch::Merge(patch)).await?;
+    Ok(())
 }
 
 pub async fn scale(conn: Arc<Connection>, key: String, namespace: String, name: String, replicas: i64) -> Result<()> {

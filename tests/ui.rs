@@ -172,7 +172,7 @@ fn configure_scales_a_deployment() {
     open_details(&mut h, "Deployment.apps", "api-gateway");
     h.get_by_label("Configure").click();
     settle(&mut h);
-    h.get_by_label("+").click();
+    h.get_by_label("More replicas").click();
     settle(&mut h);
     h.snapshot("configure_edited");
     let _runtime = runtime().enter();
@@ -355,7 +355,8 @@ fn logs_from_drawer_closes_it() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Pod".into()));
     open_details(&mut h, "Pod", "api-gateway");
-    h.get_by_label("☰  Logs").click();
+    // The header button; each container card has its own Logs button below it.
+    h.get_all_by_label("Logs").next().expect("drawer Logs button").click();
     settle(&mut h);
     let view = h.state().clusters.get(kaleido::demo::CLUSTER_ID).expect("demo view");
     assert!(view.details.is_none(), "Logs must close the drawer");
@@ -430,7 +431,8 @@ fn about_update_available() {
     let release = Release {
         version: semver::Version::new(0, 2, 0),
         page: "https://github.com/pattaradol9/kaleido/releases/tag/v0.2.0".into(),
-        notes: "Faster log streaming.\n\n- Logs keep their place when you scroll.\n- Port forwards show their status.".into(),
+        notes: "Faster log streaming.\n\n- Logs keep their place when you scroll.\n- Port forwards show their status."
+            .into(),
         archive: Some(Asset {
             name: "kaleido-v0.2.0-x86_64-unknown-linux-gnu.tar.gz".into(),
             url: "https://example.test/kaleido.tar.gz".into(),
@@ -444,7 +446,10 @@ fn about_update_available() {
 fn toasts() {
     let mut h = harness(1024.0, 640.0);
     h.state_mut().toast("Found 3 clusters", false);
-    h.state_mut().toast("Port forward failed: connection refused by the pod at 10.42.0.17:8080", true);
+    h.state_mut().toast(
+        "Port forward failed: connection refused by the pod at 10.42.0.17:8080",
+        true,
+    );
     settle(&mut h);
     h.snapshot("toasts");
 }
@@ -479,7 +484,11 @@ fn deployment_schema() -> std::sync::Arc<serde_json::Value> {
 fn edit_tab_shows_the_type_of_the_object() {
     kaleido::k8s::schema::remember("apps/v1", Some(deployment_schema()));
     let mut h = harness(1440.0, 900.0);
-    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
     let conn = view.conn().expect("demo connection").clone();
     let kind = kaleido::ui::dock::DockKind::edit(&conn, ObjRef::new("Deployment.apps", "web", "api-gateway"));
     view.dock.open_tab(kind);
@@ -521,12 +530,17 @@ fn create_tab_completes_field_names() {
     let _runtime = runtime().enter();
     kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
-    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
     view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
     settle(&mut h);
     h.get_by(|node| node.role() == Role::MultilineTextInput).click();
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
-    h.get_by(|node| node.role() == Role::MultilineTextInput).type_text("  cont");
+    h.get_by(|node| node.role() == Role::MultilineTextInput)
+        .type_text("  cont");
     settle(&mut h);
     h.snapshot("create_tab_completion");
 }
@@ -536,22 +550,33 @@ fn enter_takes_the_completion_and_then_indents() {
     let _runtime = runtime().enter();
     kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
-    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
     view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
     settle(&mut h);
     h.get_by(|node| node.role() == Role::MultilineTextInput).click();
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
-    h.get_by(|node| node.role() == Role::MultilineTextInput).type_text("  cont");
+    h.get_by(|node| node.role() == Role::MultilineTextInput)
+        .type_text("  cont");
     settle(&mut h);
     // Enter takes the highlighted suggestion instead of starting a new line.
     h.key_press(egui::Key::Enter);
     settle(&mut h);
-    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    let text = h
+        .get_by(|node| node.role() == Role::MultilineTextInput)
+        .value()
+        .unwrap_or_default();
     assert!(text.ends_with("  containers:"), "after accepting: {text:?}");
     // The next Enter is a plain newline, indented one level under the list's key.
     h.key_press(egui::Key::Enter);
     settle(&mut h);
-    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    let text = h
+        .get_by(|node| node.role() == Role::MultilineTextInput)
+        .value()
+        .unwrap_or_default();
     assert!(text.ends_with("  containers:\n    "), "after Enter: {text:?}");
 }
 
@@ -560,14 +585,21 @@ fn tab_indents_in_the_editor() {
     let _runtime = runtime().enter();
     kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
-    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
     view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
     settle(&mut h);
     h.get_by(|node| node.role() == Role::MultilineTextInput).click();
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
     h.key_press(egui::Key::Tab);
     settle(&mut h);
-    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    let text = h
+        .get_by(|node| node.role() == Role::MultilineTextInput)
+        .value()
+        .unwrap_or_default();
     assert!(text.ends_with("\n  "), "after Tab: {text:?}");
 }
 
@@ -576,7 +608,11 @@ fn shift_tab_outdents_the_line() {
     let _runtime = runtime().enter();
     kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
-    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
     view.dock.open_tab(kaleido::ui::dock::DockKind::create("web".into()));
     settle(&mut h);
     h.get_by(|node| node.role() == Role::MultilineTextInput).click();
@@ -584,6 +620,9 @@ fn shift_tab_outdents_the_line() {
     h.key_press(egui::Key::Tab);
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
     settle(&mut h);
-    let text = h.get_by(|node| node.role() == Role::MultilineTextInput).value().unwrap_or_default();
+    let text = h
+        .get_by(|node| node.role() == Role::MultilineTextInput)
+        .value()
+        .unwrap_or_default();
     assert!(text.ends_with("\n"), "after Shift+Tab: {text:?}");
 }

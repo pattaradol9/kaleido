@@ -61,7 +61,11 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
             }
         }
         State::Available(release) => {
-            ui.label(RichText::new(format!("Version {} is available", release.version)).strong().color(p.accent));
+            ui.label(
+                RichText::new(format!("Version {} is available", release.version))
+                    .strong()
+                    .color(p.accent),
+            );
             notes(ui, release, p);
             ui.add_space(space::S);
             ui.horizontal(|ui| {

@@ -546,6 +546,8 @@ fn scalar(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),
+        // Lists (gateways, hosts, …) read as names separated by commas, not as JSON.
+        Some(Value::Array(items)) => items.iter().map(|i| scalar(Some(i))).collect::<Vec<_>>().join(", "),
         Some(other) => other.to_string(),
     }
 }
@@ -732,6 +734,16 @@ pub fn default_sort(key: &str, columns: &[ColumnDef]) -> (usize, bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lists_read_as_comma_separated_names() {
+        let v = json!({"spec": {"hosts": ["a.example.com", "b.example.com"], "gateways": ["gw"]}});
+        assert_eq!(
+            scalar(json_path(&v, ".spec.hosts").as_ref()),
+            "a.example.com, b.example.com"
+        );
+        assert_eq!(scalar(json_path(&v, ".spec.gateways").as_ref()), "gw");
+    }
 
     #[test]
     fn json_path_subset() {
