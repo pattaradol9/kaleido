@@ -81,6 +81,12 @@ impl Helm {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Runs helm with these arguments as they are.
+    pub async fn exec(self, args: Vec<String>) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run(&args).await
+    }
+
     pub async fn releases(self) -> Result<Vec<Release>> {
         // Helm 3 needs `--all` to include failed and pending releases; Helm 4 lists every status
         // by default and rejects the flag.
@@ -147,23 +153,21 @@ impl Helm {
         version: String,
         values: String,
     ) -> Result<String> {
-        let file = write_values(&values)?;
-        let path = file.to_string_lossy().into_owned();
-        let mut args = vec![
-            "upgrade",
-            name.as_str(),
-            chart.as_str(),
-            "-n",
-            namespace.as_str(),
-            "-f",
-            path.as_str(),
-        ];
-        if !version.is_empty() {
-            args.extend(["--version", version.as_str()]);
-        }
-        let result = self.run(&args).await;
-        let _ = std::fs::remove_file(&file);
-        result
+        self.upgrade(namespace, name, chart, version, values, Vec::new()).await
+    }
+
+    /// `helm upgrade` with a values file and `--set key=value` overrides on top of it.
+    pub async fn upgrade(
+        self,
+        namespace: String,
+        name: String,
+        chart: String,
+        version: String,
+        values: String,
+        set: Vec<String>,
+    ) -> Result<String> {
+        self.release_op("upgrade", namespace, name, chart, version, values, set)
+            .await
     }
 
     pub async fn install(
@@ -174,24 +178,71 @@ impl Helm {
         namespace: String,
         values: String,
     ) -> Result<String> {
+        self.install_with(chart, version, name, namespace, values, Vec::new())
+            .await
+    }
+
+    /// `helm install` with a values file and `--set key=value` overrides on top of it.
+    pub async fn install_with(
+        self,
+        chart: String,
+        version: String,
+        name: String,
+        namespace: String,
+        values: String,
+        set: Vec<String>,
+    ) -> Result<String> {
+        self.release_op("install", namespace, name, chart, version, values, set)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn release_op(
+        &self,
+        verb: &str,
+        namespace: String,
+        name: String,
+        chart: String,
+        version: String,
+        values: String,
+        set: Vec<String>,
+    ) -> Result<String> {
         let file = write_values(&values)?;
         let path = file.to_string_lossy().into_owned();
-        let mut args = vec![
-            "install",
-            name.as_str(),
-            chart.as_str(),
-            "-n",
-            namespace.as_str(),
-            "--create-namespace",
-            "-f",
-            path.as_str(),
-        ];
-        if !version.is_empty() {
-            args.extend(["--version", version.as_str()]);
-        }
+        let args = release_args(verb, &name, &chart, &namespace, &version, &path, &set);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let result = self.run(&args).await;
         let _ = std::fs::remove_file(&file);
         result
+    }
+
+    /// The manifest one template of a chart renders, such as an Istio revision tag's webhook.
+    pub async fn template(
+        self,
+        namespace: String,
+        name: String,
+        chart: String,
+        version: String,
+        show_only: String,
+        set: Vec<String>,
+    ) -> Result<String> {
+        let mut args = vec![
+            "template".to_string(),
+            name,
+            chart,
+            "-n".into(),
+            namespace,
+            "-s".into(),
+            show_only,
+        ];
+        if !version.is_empty() {
+            args.extend(["--version".into(), version]);
+        }
+        for s in set {
+            args.extend(["--set".into(), s]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run(&args).await
     }
 
     pub async fn repos(self) -> Result<Vec<Repo>> {
@@ -247,6 +298,32 @@ impl Helm {
     }
 }
 
+/// The arguments of `helm install` or `helm upgrade`. Only installs create the namespace.
+fn release_args(
+    verb: &str,
+    name: &str,
+    chart: &str,
+    namespace: &str,
+    version: &str,
+    values_file: &str,
+    set: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = [verb, name, chart, "-n", namespace, "-f", values_file]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    if verb == "install" {
+        args.push("--create-namespace".into());
+    }
+    if !version.is_empty() {
+        args.extend(["--version".into(), version.into()]);
+    }
+    for s in set {
+        args.extend(["--set".into(), s.clone()]);
+    }
+    args
+}
+
 fn write_values(values: &str) -> Result<std::path::PathBuf> {
     let dir = std::env::temp_dir();
     let stamp = jiff::Timestamp::now().as_nanosecond();
@@ -271,7 +348,41 @@ pub fn split_chart(chart: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_chart;
+    use super::{release_args, split_chart};
+
+    #[test]
+    fn release_arguments_follow_the_verb() {
+        let set = vec!["revision=canary".to_string()];
+        assert_eq!(
+            release_args(
+                "install",
+                "istiod-canary",
+                "istio/istiod",
+                "istio-system",
+                "1.31.3",
+                "/v.yaml",
+                &set
+            ),
+            [
+                "install",
+                "istiod-canary",
+                "istio/istiod",
+                "-n",
+                "istio-system",
+                "-f",
+                "/v.yaml",
+                "--create-namespace",
+                "--version",
+                "1.31.3",
+                "--set",
+                "revision=canary"
+            ]
+        );
+        assert_eq!(
+            release_args("upgrade", "r", "c", "ns", "", "/v.yaml", &[]),
+            ["upgrade", "r", "c", "-n", "ns", "-f", "/v.yaml"]
+        );
+    }
 
     #[test]
     fn splits_chart_and_version() {

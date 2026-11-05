@@ -1026,3 +1026,103 @@ fn traffic_waits_for_a_capture_to_start() {
     assert!(h.query_all_by_label_contains("Uninstall").next().is_some());
     h.snapshot("traffic_idle");
 }
+
+fn istio_mesh() -> kaleido::k8s::istio::Mesh {
+    use kaleido::k8s::istio::{Binding, ControlPlane, Mesh, NamespaceInfo, Proxy};
+    let plane = |revision: &str, version: &str| ControlPlane {
+        revision: revision.into(),
+        namespace: "istio-system".into(),
+        version: version.into(),
+        ready: 2,
+        replicas: 2,
+        release: None,
+    };
+    let proxy = |pod: &str, version: &str, revision: &str| Proxy {
+        namespace: "shop".into(),
+        pod: pod.into(),
+        version: version.into(),
+        revision: revision.into(),
+    };
+    Mesh {
+        planes: vec![plane("1-30-1", "1.30.1"), plane("default", "1.30.1")],
+        tags: [("prod".to_string(), "1-30-1".to_string())].into(),
+        namespaces: vec![NamespaceInfo {
+            name: "shop".into(),
+            binding: Binding::Revision("prod".into()),
+            revision: Some("1-30-1".into()),
+        }],
+        proxies: vec![proxy("web-1", "1.30.1", "1-30-1"), proxy("web-2", "1.29.4", "1-30-1")],
+        ..Mesh::default()
+    }
+}
+
+#[test]
+fn istio_upgrade_page_says_so_when_the_cluster_has_no_istio() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 800.0);
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .istio = IstioState::pinned(Default::default());
+    go(&mut h, Page::IstioUpgrade);
+    assert_eq!(page(&h), Page::IstioUpgrade);
+    assert!(h.query_by_label("No Istio control plane").is_some());
+}
+
+#[test]
+fn istio_upgrade_page_lists_control_planes_and_stale_proxies() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 800.0);
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .istio = IstioState::pinned(istio_mesh());
+    go(&mut h, Page::IstioUpgrade);
+    assert!(h.query_by_label("Control planes").is_some() || h.query_by_label("CONTROL PLANES").is_some());
+    assert!(h.query_all_by_label("1-30-1").count() >= 1);
+    assert!(
+        h.query_all_by_label("prod").count() >= 1,
+        "the tag shows against its revision"
+    );
+    assert!(
+        h.query_by_label("1× 1.29.4, 1× 1.30.1").is_some(),
+        "the namespace's proxies are counted by version"
+    );
+}
+
+#[test]
+fn istio_upgrade_wizard_offers_each_way_to_upgrade() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 800.0);
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.istio = IstioState::pinned(istio_mesh());
+    view.istio.open_wizard();
+    go(&mut h, Page::IstioUpgrade);
+    for mode in ["In-place upgrade", "Canary upgrade", "Promote a tag", "Abort a canary"] {
+        assert!(h.query_by_label(mode).is_some(), "{mode} should be a choice");
+    }
+    // Each choice has its own settings on the next page.
+    for (mode, field) in [
+        ("Promote a tag", "Point it at"),
+        ("Abort a canary", "Canary to remove"),
+        ("In-place upgrade", "Upgrade to version"),
+    ] {
+        h.get_by_label(mode).click();
+        settle(&mut h);
+        h.get_by_label("Continue").click();
+        settle(&mut h);
+        assert!(h.query_by_label(field).is_some(), "{mode} asks for {field}");
+        assert!(
+            h.query_all_by_label_contains("Enter the version").count() > 0 || mode != "In-place upgrade",
+            "without a version the steps can't be shown, and the wizard says why"
+        );
+        h.get_by_label("Back").click();
+        settle(&mut h);
+    }
+}

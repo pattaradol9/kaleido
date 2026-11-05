@@ -37,17 +37,17 @@ impl<T> Default for Loadable<T> {
 }
 
 impl<T> Loadable<T> {
-    fn loading(&self) -> bool {
+    pub(super) fn loading(&self) -> bool {
         self.task.is_some()
     }
 
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         self.task.is_none() && self.value.is_none()
     }
 }
 
 impl<T: Send + 'static> Loadable<T> {
-    fn start(
+    pub(super) fn start(
         &mut self,
         ctx: &egui::Context,
         fut: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
@@ -55,7 +55,7 @@ impl<T: Send + 'static> Loadable<T> {
         self.task = Some(Task::spawn(ctx, fut));
     }
 
-    fn poll(&mut self) -> bool {
+    pub(super) fn poll(&mut self) -> bool {
         match task::poll(&mut self.task) {
             Some(r) => {
                 self.value = Some(r.map_err(|e| format!("{e:#}")));
@@ -123,7 +123,7 @@ pub struct HelmState {
     chart: Option<ChartDetail>,
 }
 
-fn error_or_spinner<T>(ui: &mut egui::Ui, l: &Loadable<T>, p: &Palette) -> bool {
+pub(super) fn error_or_spinner<T>(ui: &mut egui::Ui, l: &Loadable<T>, p: &Palette) -> bool {
     if l.loading() && l.value.is_none() {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new());

@@ -177,6 +177,11 @@ impl Connection {
         })
     }
 
+    /// Whether this is the demo or test connection, which must not reach the network.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
     pub fn resource(&self, key: &str) -> Option<&ResourceInfo> {
         self.resources.get(key)
     }

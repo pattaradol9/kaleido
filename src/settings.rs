@@ -32,6 +32,9 @@ pub struct Settings {
     pub shell: String,
     /// Path to the helm binary; empty means `helm` from `PATH`.
     pub helm_path: String,
+    /// Path to the istioctl binary; empty means `istioctl` from `PATH`. Upgrades need the istioctl
+    /// of the version being installed, so this is the one to change before an upgrade.
+    pub istioctl_path: String,
     /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
     pub observe_image: String,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
@@ -76,6 +79,7 @@ impl Default for Settings {
             log_font_size: 12.5,
             shell: String::new(),
             helm_path: String::new(),
+            istioctl_path: String::new(),
             observe_image: String::new(),
             read_only: false,
         }
@@ -147,6 +151,14 @@ impl Settings {
             "helm"
         } else {
             &self.helm_path
+        }
+    }
+
+    pub fn istioctl(&self) -> &str {
+        if self.istioctl_path.is_empty() {
+            "istioctl"
+        } else {
+            &self.istioctl_path
         }
     }
 

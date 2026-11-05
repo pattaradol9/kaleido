@@ -13,6 +13,8 @@ pub enum Page {
     Traffic,
     HelmCharts,
     HelmReleases,
+    /// Guided in-place and canary upgrades of Istio.
+    IstioUpgrade,
 }
 
 pub enum Entry {
@@ -123,6 +125,7 @@ pub fn sidebar() -> Vec<Section> {
             title: "Istio",
             icon: Icon::Istio,
             entries: vec![
+                P("Upgrade", Page::IstioUpgrade),
                 Kind("Virtual Services", "VirtualService.networking.istio.io"),
                 Kind("Destination Rules", "DestinationRule.networking.istio.io"),
                 Kind("Gateways", "Gateway.networking.istio.io"),

@@ -52,6 +52,30 @@ pub async fn restart(conn: Arc<Connection>, key: String, namespace: String, name
     merge_patch(&conn, &key, &namespace, &name, patch).await
 }
 
+/// Points a namespace at an Istio revision or tag and drops `istio-injection`, which would
+/// otherwise override the revision. The API server validates it first, as for any patch.
+pub async fn relabel_namespace(conn: Arc<Connection>, name: String, revision: String) -> Result<()> {
+    let labels = json!({"metadata": {"labels": {"istio-injection": null, "istio.io/rev": revision}}});
+    patch(conn, "Namespace".into(), String::new(), name, labels).await
+}
+
+/// `kubectl rollout restart` for every Deployment, StatefulSet and DaemonSet in a namespace;
+/// returns how many were restarted.
+pub async fn restart_namespace(conn: Arc<Connection>, namespace: String) -> Result<usize> {
+    let mut restarted = 0;
+    for key in ["Deployment.apps", "StatefulSet.apps", "DaemonSet.apps"] {
+        let Some(api) = conn.api(key, Some(&namespace)) else {
+            continue;
+        };
+        for obj in api.list(&ListParams::default()).await?.items {
+            let name = obj.metadata.name.unwrap_or_default();
+            restart(conn.clone(), key.into(), namespace.clone(), name).await?;
+            restarted += 1;
+        }
+    }
+    Ok(restarted)
+}
+
 pub async fn set_unschedulable(conn: Arc<Connection>, node: String, unschedulable: bool) -> Result<()> {
     merge_patch(
         &conn,
@@ -206,4 +230,30 @@ pub async fn replace_yaml(conn: Arc<Connection>, text: String) -> Result<Dynamic
     Ok(api(&conn, &key, &namespace)?
         .replace(&name, &PostParams::default(), &obj)
         .await?)
+}
+
+/// Applies every object in a YAML stream with server-side apply, so running it again with
+/// changes updates the objects instead of failing; returns `Kind/name` for each one.
+pub async fn apply_yaml(conn: Arc<Connection>, text: String, default_namespace: String) -> Result<Vec<String>> {
+    let mut applied = Vec::new();
+    for mut obj in parse_yaml(&text)? {
+        let key = key_of(&obj)?;
+        let info = conn
+            .resource(&key)
+            .with_context(|| format!("the cluster does not serve {key}"))?;
+        let name = obj.metadata.name.clone().context("metadata.name is required")?;
+        let namespace = if info.namespaced {
+            let ns = obj.metadata.namespace.clone().unwrap_or(default_namespace.clone());
+            obj.metadata.namespace = Some(ns.clone());
+            ns
+        } else {
+            String::new()
+        };
+        api(&conn, &key, &namespace)?
+            .patch(&name, &PatchParams::apply("kaleido").force(), &Patch::Apply(&obj))
+            .await
+            .with_context(|| format!("applying {key} {name}"))?;
+        applied.push(format!("{}/{name}", info.resource.kind));
+    }
+    Ok(applied)
 }

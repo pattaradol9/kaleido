@@ -10,6 +10,7 @@ pub mod details;
 pub mod dock;
 pub mod glyph;
 pub mod helm;
+pub mod istio;
 pub mod list;
 pub mod network;
 pub mod overview;

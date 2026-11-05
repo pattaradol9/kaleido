@@ -93,6 +93,7 @@ pub fn show(
             Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
+            Page::IstioUpgrade => super::istio::show(ui, view, &conn, settings, p, actions),
         });
     if view.details.is_some() {
         super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
@@ -559,6 +560,7 @@ fn page_location(page: &Page) -> (String, String) {
         Page::Traffic => fixed("Network", "Traffic"),
         Page::HelmCharts => fixed("Helm", "Charts"),
         Page::HelmReleases => fixed("Helm", "Releases"),
+        Page::IstioUpgrade => fixed("Istio", "Upgrade"),
         Page::Kind(key) => (kinds::section_of(page).to_string(), kinds::title_for(key)),
     }
 }

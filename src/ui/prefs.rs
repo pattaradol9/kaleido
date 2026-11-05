@@ -56,7 +56,9 @@ impl Section {
             }
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
-            Section::Helm => "The helm program Kaleido runs for chart and release actions.",
+            Section::Helm => {
+                "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions."
+            }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
             Section::Clusters => "Names shown in place of the context name. Clear a name to go back to the context.",
@@ -350,6 +352,21 @@ fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         changed |= setting(ui, p, "Helm binary", "A name on PATH, or a full path", |ui| {
             super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", CONTROL_WIDTH).changed()
         });
+        changed |= setting(
+            ui,
+            p,
+            "Istioctl binary",
+            "A name on PATH, or a full path. An Istio upgrade needs the istioctl of the version you are moving to.",
+            |ui| {
+                super::text_field(
+                    ui,
+                    &mut app.settings.istioctl_path,
+                    "istioctl (from PATH)",
+                    CONTROL_WIDTH,
+                )
+                .changed()
+            },
+        );
     });
     changed
 }

@@ -1,6 +1,7 @@
 pub mod columns;
 pub mod conn;
 pub mod helm;
+pub mod istio;
 pub mod kinds;
 pub mod logs;
 pub mod observe;

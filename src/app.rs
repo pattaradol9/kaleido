@@ -182,6 +182,7 @@ pub struct ClusterView {
     /// Text in the sidebar's "Find a resource" field.
     pub nav_filter: String,
     pub helm: ui::helm::HelmState,
+    pub istio: ui::istio::IstioState,
     pub network: ui::network::NetworkState,
     /// The cluster overview's figures, rebuilt only when the cluster's data changes.
     pub overview: Option<ui::overview::Summary>,
@@ -206,6 +207,7 @@ impl ClusterView {
             collapsed: BTreeSet::new(),
             nav_filter: String::new(),
             helm: Default::default(),
+            istio: Default::default(),
             network: Default::default(),
             overview: None,
         }
@@ -1261,7 +1263,7 @@ struct Startup {
 
 /// `kaleido [CONTEXT] [--page PAGE] [--select [NAMESPACE/]NAME]`, where PAGE is a kind key such as
 /// `Pod` or `Deployment.apps`, or one of `overview`, `workloads`, `port-forwards`, `traffic`, `helm-charts`,
-/// `helm-releases`. `--select` opens that object's details on the page's kind.
+/// `helm-releases`, `istio-upgrade`. `--select` opens that object's details on the page's kind.
 fn startup_args() -> Option<Startup> {
     let mut args = std::env::args().skip(1);
     let (mut context, mut page, mut select) = (None, None, None);
@@ -1278,6 +1280,7 @@ fn startup_args() -> Option<Startup> {
                 "traffic" => Page::Traffic,
                 "helm-charts" => Page::HelmCharts,
                 "helm-releases" => Page::HelmReleases,
+                "istio-upgrade" => Page::IstioUpgrade,
                 _ => Page::Kind(p),
             });
         } else if !arg.starts_with('-') {
