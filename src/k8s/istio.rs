@@ -13,11 +13,13 @@ use semver::Version;
 use tokio::process::Command;
 
 use super::conn::Connection;
-use super::helm::{Release, split_chart};
+use super::helm::{Helm, Release, split_chart};
+use super::ops;
 use crate::catalog::ClusterEntry;
 
 /// The Helm repository the Istio docs install the charts from.
-pub const REPO_NAME: &str = "istio";
+/// Not `istio`, which people often already have pointing at the older chart bucket that stopped at 1.30.
+pub const REPO_NAME: &str = "istio-release";
 pub const REPO_URL: &str = "https://blob.istio.io/istio-release/charts";
 pub const SYSTEM_NAMESPACE: &str = "istio-system";
 
@@ -1068,16 +1070,22 @@ impl Config {
         };
     }
 
-    /// The selected namespaces that name a revision themselves, rather than following a tag that
-    /// moves: only these need their label changed.
+    /// The selected namespaces whose label has to change for them to get the new revision: those
+    /// that name a revision themselves, and (when upgrading) those on `istio-injection=enabled`,
+    /// which follows the default revision, unless the new revision becomes the default.
+    /// Namespaces that follow a tag that moves need nothing.
     fn relabel(&self, mesh: &Mesh) -> Vec<String> {
+        let default_moves = self.make_default || self.move_tags.iter().any(|t| t == DEFAULT_REVISION);
         self.namespaces
             .iter()
             .filter(|ns| {
                 mesh.namespaces.iter().any(|n| {
                     n.name == **ns
-                        && matches!(&n.binding, Binding::Revision(x)
-                            if !(mesh.tags.contains_key(x) && self.move_tags.contains(x)))
+                        && match &n.binding {
+                            Binding::Revision(x) => !(mesh.tags.contains_key(x) && self.move_tags.contains(x)),
+                            Binding::Default => self.mode == Mode::Canary && !default_moves,
+                            Binding::None => false,
+                        }
                 })
             })
             .cloned()
@@ -1669,6 +1677,122 @@ pub fn client_mismatch(client: &str, target: &str) -> Option<String> {
     })
 }
 
+/// The Istio chart repository, added (or pointed at the right URL) when the machine doesn't have it.
+pub async fn ensure_repo(helm: &Helm, refresh: bool) -> Result<()> {
+    let repos = helm.clone().repos().await?;
+    let current = repos
+        .iter()
+        .any(|r| r.name == REPO_NAME && r.url.trim_end_matches('/') == REPO_URL);
+    if !current {
+        let add = ["repo", "add", REPO_NAME, REPO_URL, "--force-update"]
+            .map(String::from)
+            .to_vec();
+        helm.clone().exec(add).await?;
+    }
+    if !current || refresh {
+        helm.clone()
+            .exec(vec!["repo".into(), "update".into(), REPO_NAME.into()])
+            .await?;
+    }
+    Ok(())
+}
+
+/// A release's own values, which `helm get values` prints as `null` when there are none.
+async fn current_values(helm: &Helm, namespace: &str, name: &str) -> Result<String> {
+    let values = helm.clone().values(namespace.into(), name.into(), false).await?;
+    Ok(if values.trim() == "null" { String::new() } else { values })
+}
+
+/// Runs one step and returns what it printed.
+pub async fn run_step(
+    action: Action,
+    target_version: String,
+    helm: Helm,
+    istioctl: Istioctl,
+    conn: Arc<Connection>,
+) -> Result<String> {
+    match action {
+        Action::Cli(Tool::Helm, args) => helm.exec(args).await,
+        Action::Cli(Tool::Istioctl, args) => istioctl.run_for(&target_version, &args).await,
+        Action::IstioctlApply { verb, args, overlay } => {
+            let mut all = vec![verb];
+            let file = if overlay.trim().is_empty() {
+                None
+            } else {
+                let path =
+                    std::env::temp_dir().join(format!("kaleido-istio-{}.yaml", jiff::Timestamp::now().as_nanosecond()));
+                crate::catalog::write_private(&path, overlay.as_bytes())?;
+                all.extend(["-f".into(), path.to_string_lossy().into_owned()]);
+                Some(path)
+            };
+            all.extend(args);
+            all.push("-y".into());
+            let result = istioctl.run_for(&target_version, &all).await;
+            if let Some(path) = file {
+                let _ = std::fs::remove_file(path);
+            }
+            result
+        }
+        Action::HelmUpgrade {
+            release,
+            chart,
+            version,
+            set,
+        } => {
+            ensure_repo(&helm, false).await?;
+            let values = current_values(&helm, &release.namespace, &release.name).await?;
+            helm.upgrade(release.namespace, release.name, chart, version, values, set)
+                .await
+        }
+        Action::HelmInstall {
+            release,
+            chart,
+            version,
+            set,
+            values_from,
+        } => {
+            ensure_repo(&helm, false).await?;
+            let values = match values_from {
+                Some(from) => current_values(&helm, &from.namespace, &from.name).await?,
+                None => String::new(),
+            };
+            helm.install_with(chart, version, release.name, release.namespace, values, set)
+                .await
+        }
+        Action::HelmTag { tag, revision, version } => {
+            ensure_repo(&helm, false).await?;
+            let yaml = helm
+                .template(
+                    SYSTEM_NAMESPACE.into(),
+                    "istiod".into(),
+                    format!("{REPO_NAME}/istiod"),
+                    version,
+                    "templates/revision-tags-mwc.yaml".into(),
+                    vec![format!("revisionTags={{{tag}}}"), format!("revision={revision}")],
+                )
+                .await?;
+            Ok(ops::apply_yaml(conn, yaml, SYSTEM_NAMESPACE.into()).await?.join("\n"))
+        }
+        Action::Relabel { namespaces, target } => {
+            let mut lines = Vec::new();
+            for ns in namespaces {
+                ops::relabel_namespace(conn.clone(), ns.clone(), target.clone()).await?;
+                lines.push(format!("namespace/{ns} labeled {}={target}", REVISION_LABEL));
+            }
+            Ok(lines.join("\n"))
+        }
+        Action::Restart { namespaces } => {
+            let mut lines = Vec::new();
+            for ns in namespaces {
+                let n = ops::restart_namespace(conn.clone(), ns.clone()).await?;
+                lines.push(format!("{ns}: restarted {n} workload{}", if n == 1 { "" } else { "s" }));
+            }
+            Ok(lines.join("\n"))
+        }
+        Action::Verify { .. } => Ok(String::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1824,9 +1948,9 @@ mod tests {
             commands(&steps),
             vec![
                 "istioctl x precheck",
-                "helm upgrade istio-base istio/base -n istio-system --version 1.31.3 -f '<current values>'",
-                "helm upgrade istiod istio/istiod -n istio-system --version 1.31.3 -f '<current values>'",
-                "helm upgrade istio-ingress istio/gateway -n istio-ingress --version 1.31.3 -f '<current values>'",
+                "helm upgrade istio-base istio-release/base -n istio-system --version 1.31.3 -f '<current values>'",
+                "helm upgrade istiod istio-release/istiod -n istio-system --version 1.31.3 -f '<current values>'",
+                "helm upgrade istio-ingress istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>'",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
             ]
@@ -1868,10 +1992,10 @@ mod tests {
             commands(&steps),
             vec![
                 "istioctl x precheck",
-                "helm upgrade istio-base istio/base -n istio-system --version 1.31.3 -f '<current values>'",
-                "helm install istiod-1-31-3 istio/istiod -n istio-system --version 1.31.3 --set revision=1-31-3",
-                "helm install istio-ingress-1-31-3 istio/gateway -n istio-ingress --version 1.31.3 --set revision=1-31-3",
-                "helm template istiod istio/istiod --version 1.31.3 -s templates/revision-tags-mwc.yaml --set revisionTags={prod-canary} --set revision=1-31-3 -n istio-system | kubectl apply -f -",
+                "helm upgrade istio-base istio-release/base -n istio-system --version 1.31.3 -f '<current values>'",
+                "helm install istiod-1-31-3 istio-release/istiod -n istio-system --version 1.31.3 --set revision=1-31-3",
+                "helm install istio-ingress-1-31-3 istio-release/gateway -n istio-ingress --version 1.31.3 --set revision=1-31-3",
+                "helm template istiod istio-release/istiod --version 1.31.3 -s templates/revision-tags-mwc.yaml --set revisionTags={prod-canary} --set revision=1-31-3 -n istio-system | kubectl apply -f -",
                 "kubectl label namespace shop istio-injection- istio.io/rev=prod-canary --overwrite",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
@@ -1935,7 +2059,7 @@ mod tests {
             ..helm_input(Strategy::Canary)
         };
         assert!(commands(&plan(&input)).contains(
-            &"helm upgrade istio-base istio/base -n istio-system --version 1.31.3 -f '<current values>' --set defaultRevision=1-31-3"
+            &"helm upgrade istio-base istio-release/base -n istio-system --version 1.31.3 -f '<current values>' --set defaultRevision=1-31-3"
                 .to_string()
         ));
     }
@@ -2503,6 +2627,32 @@ mod tests {
         assert_eq!(shown.lines().count(), 4);
         assert!(shown.ends_with("# … and the same for 7 more namespaces"));
         assert_eq!(restart.full_command().lines().count(), 10);
+    }
+
+    #[test]
+    fn namespaces_on_default_injection_move_by_label_unless_the_default_moves() {
+        let mesh = helm_mesh(); // `shop` has istio-injection=enabled
+        let cfg = Config {
+            version: "1.31.3".into(),
+            revision: "1-31-3".into(),
+            ..Config::new(&mesh)
+        };
+        let relabels = |c: &Config| {
+            commands(&c.plan(&mesh).steps)
+                .into_iter()
+                .filter(|c| c.starts_with("kubectl label"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            relabels(&cfg),
+            ["kubectl label namespace shop istio-injection- istio.io/rev=1-31-3 --overwrite"],
+            "restarting alone would inject from the old default again"
+        );
+        let default = Config {
+            make_default: true,
+            ..cfg.clone()
+        };
+        assert!(relabels(&default).is_empty(), "the new default injects them already");
     }
 
     #[test]

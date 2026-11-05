@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
 use eframe::egui::{self, Align, Layout, RichText};
 
 use super::helm::{Loadable, helm_for};
@@ -13,10 +12,8 @@ use crate::app::{Action, ClusterView};
 use crate::k8s::conn::Connection;
 use crate::k8s::helm::{Chart, Helm, Release};
 use crate::k8s::istio::{
-    self, Action as StepAction, Config, Driver, Istioctl, Mesh, Mode, Planned, REPO_NAME, REPO_URL, SYSTEM_NAMESPACE,
-    Severity, Step, Tool,
+    self, Action as StepAction, Config, Driver, Istioctl, Mesh, Mode, Planned, REPO_NAME, Severity, Step,
 };
-use crate::k8s::ops;
 use crate::settings::Settings;
 use crate::theme::Palette;
 
@@ -1074,7 +1071,7 @@ fn versions_picker(ui: &mut egui::Ui, w: &mut Wizard, helm: &Helm, ctx: &egui::C
             {
                 let h = helm.clone();
                 w.versions.start(ctx, async move {
-                    ensure_repo(&h, true).await?;
+                    istio::ensure_repo(&h, true).await?;
                     h.chart_versions(format!("{REPO_NAME}/istiod")).await
                 });
             }
@@ -1173,7 +1170,9 @@ fn steps(
         if matches!(step.action, StepAction::Verify { .. }) {
             w.runs[i].done = true;
         } else {
-            w.runs[i].load.start(&ctx, execute(step.action, version, h, ic, cn));
+            w.runs[i]
+                .load
+                .start(&ctx, istio::run_step(step.action, version, h, ic, cn));
         }
     }
 }
@@ -1304,115 +1303,6 @@ fn step_card(
             run.skipped = true;
         }
     });
-}
-
-/// The Istio chart repository, added when the cluster's machine doesn't have it yet.
-async fn ensure_repo(helm: &Helm, refresh: bool) -> Result<()> {
-    let repos = helm.clone().repos().await?;
-    if !repos.iter().any(|r| r.name == REPO_NAME) {
-        helm.clone().add_repo(REPO_NAME.into(), REPO_URL.into()).await?;
-    } else if refresh {
-        helm.clone()
-            .exec(vec!["repo".into(), "update".into(), REPO_NAME.into()])
-            .await?;
-    }
-    Ok(())
-}
-
-/// A release's own values, which `helm get values` prints as `null` when there are none.
-async fn current_values(helm: &Helm, namespace: &str, name: &str) -> Result<String> {
-    let values = helm.clone().values(namespace.into(), name.into(), false).await?;
-    Ok(if values.trim() == "null" { String::new() } else { values })
-}
-
-/// Runs one step and returns what it printed.
-async fn execute(
-    action: StepAction,
-    target_version: String,
-    helm: Helm,
-    istioctl: Istioctl,
-    conn: Arc<Connection>,
-) -> Result<String> {
-    match action {
-        StepAction::Cli(Tool::Helm, args) => helm.exec(args).await,
-        StepAction::Cli(Tool::Istioctl, args) => istioctl.run_for(&target_version, &args).await,
-        StepAction::IstioctlApply { verb, args, overlay } => {
-            let mut all = vec![verb];
-            let file = if overlay.trim().is_empty() {
-                None
-            } else {
-                let path =
-                    std::env::temp_dir().join(format!("kaleido-istio-{}.yaml", jiff::Timestamp::now().as_nanosecond()));
-                crate::catalog::write_private(&path, overlay.as_bytes())?;
-                all.extend(["-f".into(), path.to_string_lossy().into_owned()]);
-                Some(path)
-            };
-            all.extend(args);
-            all.push("-y".into());
-            let result = istioctl.run_for(&target_version, &all).await;
-            if let Some(path) = file {
-                let _ = std::fs::remove_file(path);
-            }
-            result
-        }
-        StepAction::HelmUpgrade {
-            release,
-            chart,
-            version,
-            set,
-        } => {
-            ensure_repo(&helm, false).await?;
-            let values = current_values(&helm, &release.namespace, &release.name).await?;
-            helm.upgrade(release.namespace, release.name, chart, version, values, set)
-                .await
-        }
-        StepAction::HelmInstall {
-            release,
-            chart,
-            version,
-            set,
-            values_from,
-        } => {
-            ensure_repo(&helm, false).await?;
-            let values = match values_from {
-                Some(from) => current_values(&helm, &from.namespace, &from.name).await?,
-                None => String::new(),
-            };
-            helm.install_with(chart, version, release.name, release.namespace, values, set)
-                .await
-        }
-        StepAction::HelmTag { tag, revision, version } => {
-            ensure_repo(&helm, false).await?;
-            let yaml = helm
-                .template(
-                    SYSTEM_NAMESPACE.into(),
-                    "istiod".into(),
-                    format!("{REPO_NAME}/istiod"),
-                    version,
-                    "templates/revision-tags-mwc.yaml".into(),
-                    vec![format!("revisionTags={{{tag}}}"), format!("revision={revision}")],
-                )
-                .await?;
-            Ok(ops::apply_yaml(conn, yaml, SYSTEM_NAMESPACE.into()).await?.join("\n"))
-        }
-        StepAction::Relabel { namespaces, target } => {
-            let mut lines = Vec::new();
-            for ns in namespaces {
-                ops::relabel_namespace(conn.clone(), ns.clone(), target.clone()).await?;
-                lines.push(format!("namespace/{ns} labeled {}={target}", istio::REVISION_LABEL));
-            }
-            Ok(lines.join("\n"))
-        }
-        StepAction::Restart { namespaces } => {
-            let mut lines = Vec::new();
-            for ns in namespaces {
-                let n = ops::restart_namespace(conn.clone(), ns.clone()).await?;
-                lines.push(format!("{ns}: restarted {n} workload{}", if n == 1 { "" } else { "s" }));
-            }
-            Ok(lines.join("\n"))
-        }
-        StepAction::Verify { .. } => Ok(String::new()),
-    }
 }
 
 /// Which proxies run which version now: the total, and the namespaces that still run something
