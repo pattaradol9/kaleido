@@ -3,6 +3,7 @@
 //! values, quotas, autoscaler limits and disruption budgets), sent as one merge patch, so a
 //! routine change doesn't need a trip through the YAML editor.
 
+use super::margin_xy;
 use std::collections::BTreeSet;
 
 use base64::Engine;
@@ -807,7 +808,7 @@ fn data_section(ui: &mut egui::Ui, data: &mut DataForm, was: &DataForm, shown: &
                         .fill(p.bg)
                         .stroke(Stroke::new(1.0, p.border))
                         .corner_radius(super::radius::M)
-                        .inner_margin(Margin::symmetric(10, 7))
+                        .inner_margin(margin_xy(space::M, space::S))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -830,7 +831,7 @@ fn data_section(ui: &mut egui::Ui, data: &mut DataForm, was: &DataForm, shown: &
                                 egui::TextEdit::multiline(&mut e.value)
                                     .id_salt((i, "value"))
                                     .font(font)
-                                    .margin(super::margin_xy(space::S + 2.0, 7.0))
+                                    .margin(super::margin_xy(space::M, space::S))
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY),
                             )
@@ -890,7 +891,7 @@ fn reference(from: Option<&Value>) -> String {
 
 fn label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(RichText::new(text).size(12.5).strong().color(p.muted));
-    ui.add_space(2.0);
+    ui.add_space(space::XXS);
 }
 
 /// A single-line text field `width` wide, as tall as the other controls.

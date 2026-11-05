@@ -783,6 +783,26 @@ fn pod(
         }],
     });
     spec["serviceAccountName"] = json!("default");
+    // The gateway runs with a mesh sidecar, so the demo has pods with several containers.
+    if name.starts_with("api-gateway") && matches!(state, PodState::Running) {
+        let proxy = json!({"name": "istio-proxy", "image": "docker.io/istio/proxyv2:1.24.0"});
+        spec["containers"]
+            .as_array_mut()
+            .expect("containers")
+            .push(proxy.clone());
+        spec["initContainers"] = json!([{"name": "istio-init", "image": "docker.io/istio/proxyv2:1.24.0"}]);
+        status["containerStatuses"]
+            .as_array_mut()
+            .expect("statuses")
+            .push(json!({
+                "name": "istio-proxy", "image": proxy["image"], "ready": true, "restartCount": 0,
+                "started": true, "state": {"running": {"startedAt": ago(age)}},
+            }));
+        status["initContainerStatuses"] = json!([{
+            "name": "istio-init", "image": proxy["image"], "ready": true, "restartCount": 0,
+            "state": {"terminated": {"reason": "Completed", "exitCode": 0, "finishedAt": ago(age)}},
+        }]);
+    }
     if node_name.is_some() {
         let ip = format!("10.42.{}.{}", name.len() % 3, 10 + name.len() * 3 % 200);
         status["podIPs"] = json!([{"ip": ip}]);

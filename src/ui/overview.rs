@@ -1,5 +1,6 @@
 //! Cluster overview, workloads overview and the port forwarding page.
 
+use super::space;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -103,7 +104,7 @@ pub fn cluster(
                 p,
             );
         });
-        ui.add_space(12.0);
+        ui.add_space(space::M);
         ui.columns(2, |cols| {
             let pct = |v: f64, cap: f64| if cap > 0.0 { v / cap } else { 0.0 };
             let fmt_pct = |v: f64, cap: f64| format!("{:.0}%", pct(v, cap) * 100.0);
@@ -154,7 +155,7 @@ pub fn cluster(
                 p,
             );
         });
-        ui.add_space(12.0);
+        ui.add_space(space::M);
         warnings(ui, view, conn, &nodes, p, actions);
     });
 }
@@ -170,7 +171,7 @@ fn stat(ui: &mut egui::Ui, label: &str, value: &str, caption: &str, color: egui:
                 .extra_letter_spacing(0.6)
                 .color(p.muted),
         );
-        ui.add_space(2.0);
+        ui.add_space(space::XXS);
         ui.label(RichText::new(value).size(28.0).strong().color(p.text));
         ui.label(RichText::new(caption).size(12.0).color(p.muted));
         ui.min_rect()
@@ -194,7 +195,7 @@ fn resource_card(
             ui.label(RichText::new(title).size(16.0).strong());
             ui.label(RichText::new(subtitle).color(p.muted));
         });
-        ui.add_space(10.0);
+        ui.add_space(space::M);
         ui.columns(3, |cols| {
             let colors = [p.accent, p.ok, p.pending];
             for (i, (fraction, value, caption)) in rings.into_iter().enumerate() {
@@ -274,7 +275,7 @@ fn warnings(
             ui.label(RichText::new("Warnings").strong().size(15.0));
             ui.label(RichText::new(rows.len().to_string()).color(if rows.is_empty() { p.ok } else { p.warning }));
         });
-        ui.add_space(6.0);
+        ui.add_space(space::S);
         if rows.is_empty() {
             ui.label(RichText::new("No issues found").color(p.ok));
             return;
@@ -349,7 +350,7 @@ pub fn workloads(
                             {
                                 actions.push(Action::Navigate(Page::Kind(key.into())));
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(space::S);
                             let total = items.len().max(1) as f32;
                             let width = ui.available_width();
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
@@ -364,7 +365,7 @@ pub fn workloads(
                                 ui.painter().rect_filled(r, 0.0, p.health(*h));
                                 x += w;
                             }
-                            ui.add_space(4.0);
+                            ui.add_space(space::XS);
                             for (h, n) in counts {
                                 ui.horizontal(|ui| {
                                     super::dot(ui, p.health(h));
@@ -375,9 +376,9 @@ pub fn workloads(
                     });
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(space::S);
         }
-        ui.add_space(6.0);
+        ui.add_space(space::S);
         // Recent events, like the bottom of Lens' workloads overview.
         let mut events: Vec<Arc<DynamicObject>> = conn
             .store("Event")
@@ -390,7 +391,7 @@ pub fn workloads(
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Events").strong().size(15.0));
-            ui.add_space(6.0);
+            ui.add_space(space::S);
             if events.is_empty() {
                 ui.label(RichText::new("No recent events").color(p.muted));
                 return;

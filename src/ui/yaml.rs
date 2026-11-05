@@ -2,6 +2,7 @@
 //! the cluster's own schemas, indents the next line on Enter, and says what the completion list
 //! would replace. The formatting itself is in [`crate::k8s::util::format_yaml`].
 
+use super::{margin, space};
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -108,7 +109,7 @@ impl Editor {
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0, p.border))
                         .corner_radius(radius::M)
-                        .inner_margin(Margin::same(4))
+                        .inner_margin(margin(space::XS))
                         .shadow(egui::Shadow {
                             offset: [0, 6],
                             blur: 18,

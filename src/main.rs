@@ -25,6 +25,8 @@ fn main() -> Result<()> {
     let _guard = runtime.enter();
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/256x256.png"))?;
+    // `--demo` opens a made-up cluster: no kubeconfig, no network, and settings stay untouched.
+    let demo = std::env::args().any(|arg| arg == "--demo");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kaleido")
@@ -36,11 +38,12 @@ fn main() -> Result<()> {
             .with_decorations(false)
             // Transparent, so the rounded corners of the window show what is behind them.
             .with_transparent(true),
+        // Reopen where and how large the window was left (or maximized), kept on a visible monitor.
+        // The demo never remembers anything.
+        persist_window: !demo,
         ..Default::default()
     };
 
-    // `--demo` opens a made-up cluster: no kubeconfig, no network, and settings stay untouched.
-    let demo = std::env::args().any(|arg| arg == "--demo");
     eframe::run_native(
         "kaleido",
         options,

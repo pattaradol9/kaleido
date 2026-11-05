@@ -1,5 +1,6 @@
 //! Application state, the action dispatcher and the top-level frame layout.
 
+use crate::ui::space;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,6 +149,12 @@ pub struct ListState {
     pub cache: Option<ui::list::RowCache>,
     /// Column titles the user switched off; `None` until first shown, then seeded with defaults.
     pub hidden: Option<BTreeSet<String>>,
+    /// Widths each data column had last frame, by column index. They tell the next frame how much
+    /// room the columns a user can resize leave for the flexible ones.
+    pub measured: Vec<f32>,
+    /// The widths the flexible columns were given, kept while a drag is resizing another column so
+    /// that the borders follow the pointer.
+    pub flex: Vec<(usize, f32)>,
 }
 
 pub struct ClusterView {
@@ -302,12 +309,15 @@ pub struct App {
     pub icon_textures: HashMap<String, egui::TextureHandle>,
     /// The file dialog open for a cluster's picture, and the cluster it is for.
     icon_pick: Option<(String, Task<Option<PathBuf>>)>,
+    /// What the app itself uses of the machine, shown under Preferences.
+    pub usage: crate::usage::Usage,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = Settings::load();
         theme::apply(&cc.egui_ctx, theme::theme(&settings.theme));
+        theme::apply_scale(&cc.egui_ctx, settings.ui_scale());
         theme::install_fallback_fonts(&cc.egui_ctx);
         let catalog = catalog::load(&settings.kubeconfigs);
         Self {
@@ -334,6 +344,7 @@ impl App {
             hidden: false,
             icon_textures: HashMap::new(),
             icon_pick: None,
+            usage: crate::usage::Usage::new(),
         }
     }
 
@@ -356,6 +367,7 @@ impl App {
             ..Default::default()
         };
         theme::apply(ctx, theme::theme(&settings.theme));
+        theme::apply_scale(ctx, settings.ui_scale());
         let entry = crate::demo::entry();
         let conn = Arc::new(crate::demo::connection(ctx.clone())?);
         let view = ClusterView::new(entry.clone(), ConnState::Ready(conn), BTreeSet::new());
@@ -386,6 +398,7 @@ impl App {
             hidden: false,
             icon_textures: HashMap::new(),
             icon_pick: None,
+            usage: crate::usage::Usage::demo(),
         })
     }
 
@@ -1004,7 +1017,7 @@ impl App {
                         ui::dialog_title(ui, &format!("Scale {}", obj.name), &obj.label(), &p);
                         ui.horizontal(|ui| {
                             ui.label("Desired replicas");
-                            ui.add_space(8.0);
+                            ui.add_space(space::S);
                             if ui
                                 .add(
                                     ui::Button::new("", &p)
@@ -1029,7 +1042,7 @@ impl App {
                                 *replicas += 1;
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(space::S);
                         ui.spacing_mut().slider_width = ui.available_width();
                         ui.add(egui::Slider::new(replicas, 0..=50).show_value(false));
                         ui::dialog_footer(ui, |ui| {
@@ -1061,7 +1074,7 @@ impl App {
                             ui.label("Local port");
                             ui::text_field(ui, local, "random", 90.0);
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(space::XS);
                         ui::checkbox(ui, open, "Open in browser", &p);
                         ui::dialog_footer(ui, |ui| {
                             if ui::primary_button(ui, "Start", &p).clicked() {
@@ -1104,7 +1117,7 @@ impl App {
                         );
                         ui.label("Kubeconfig file or folder");
                         ui::text_field(ui, path, "~/.kube/other-config", f32::INFINITY);
-                        ui.add_space(10.0);
+                        ui.add_space(space::M);
                         ui.label("…or paste kubeconfig YAML");
                         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                             ui.add(
@@ -1169,7 +1182,7 @@ impl App {
                     if ui::toast::show(ui, &t.text, t.error, &p) {
                         dismiss = Some(i);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(space::S);
                 }
                 if let Some(i) = dismiss {
                     self.toasts.remove(i);
@@ -1179,15 +1192,33 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let (palette, escape, back, fwd) = ctx.input_mut(|i| {
+        let (palette, escape, back, fwd, zoom) = ctx.input_mut(|i| {
+            let cmd = egui::Modifiers::COMMAND;
+            let bigger = i.consume_key(cmd, egui::Key::Equals) | i.consume_key(cmd, egui::Key::Plus);
+            let smaller = i.consume_key(cmd, egui::Key::Minus);
+            let reset = i.consume_key(cmd, egui::Key::Num0);
             (
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P)
                     | i.consume_key(egui::Modifiers::COMMAND, egui::Key::K),
                 i.key_pressed(egui::Key::Escape),
                 i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft),
                 i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight),
+                if bigger {
+                    Some(1)
+                } else if smaller {
+                    Some(-1)
+                } else if reset {
+                    Some(0)
+                } else {
+                    None
+                },
             )
         });
+        if let Some(step) = zoom {
+            self.settings.step_font_size(step);
+            theme::apply_scale(ctx, self.settings.ui_scale());
+            self.settings.save();
+        }
         if palette {
             actions.push(Action::CommandPalette);
         }

@@ -17,7 +17,7 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Port forwarding | Pod and service ports (services resolve `targetPort` to a ready pod), with a list page, open in browser and stop. |
 | Helm | Releases: values (edit and upgrade), history and rollback, notes, manifest, uninstall. Charts: repo add and remove, search, README, versions, install. Works with Helm 3 and 4. |
 | Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events. |
-| Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Pick one from the gallery in Preferences, or type "theme" in the command palette, which previews each theme as you move through the list. |
+| Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Font size (9 to 20 pt, 12 by default) scales text and controls together: pick it in Preferences or press Ctrl/Cmd and + or -, and 0 to reset. Pick one from the gallery in Preferences (its Resource usage page graphs the app's own memory and CPU and counts what it holds for your clusters), or type "theme" in the command palette, which previews each theme as you move through the list. |
 | Navigation | Sidebar with live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
 
 ## Build and run
@@ -38,7 +38,7 @@ settings are never saved.
 `overview`, `workloads`, `port-forwards`, `helm-charts`, `helm-releases`.
 
 Requirements: `helm` on `PATH` (or set its path in Preferences) for the Helm pages. `kubectl` is only
-needed inside the terminal. Settings, including the theme, live in `~/.config/kaleido/settings.json`
+needed inside the terminal. The window reopens where and how large it was left, or maximized, and is moved back onto a visible monitor if the one it was on is gone (kept in `app.ron` next to `settings.json`; `--demo` remembers nothing). Settings, including the theme, live in `~/.config/kaleido/settings.json`
 (`~/Library/Application Support/kaleido` on macOS, `%APPDATA%\kaleido` on Windows). A Nerd Font found through
 fontconfig (or in the system and user font folders on Windows and macOS) is used as a fallback, so
 shell prompts with powerline glyphs render in the terminal.

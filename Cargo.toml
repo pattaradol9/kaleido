@@ -1,6 +1,6 @@
 [package]
 name = "kaleido"
-version = "1.0.0"
+version = "1.0.11"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
 
@@ -8,7 +8,7 @@ description = "A desktop Kubernetes IDE"
 anyhow = "1.0.104"
 base64 = "0.23.1"
 dirs = "7.0.0"
-eframe = "0.36"
+eframe = { version = "0.36", features = ["persistence"] }
 egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
 egui_extras = { version = "0.36", features = ["svg"] }
 futures = "0.3.34"
@@ -30,6 +30,7 @@ vt100 = "0.16.2"
 semver = "1.0.28"
 ureq = "3.4.2"
 http = "1.5.0"
+sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 
 # The tray icon on Linux is driven by GTK, which winit does not run.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -22,6 +22,8 @@ pub struct Settings {
     pub catalog_layout: CatalogLayout,
     /// Colour theme id from [`crate::theme::THEMES`].
     pub theme: String,
+    /// Size in points of the interface's body text. The whole interface scales with it.
+    pub font_size: f32,
     pub log_tail_lines: i64,
     pub log_timestamps: bool,
     pub terminal_font_size: f32,
@@ -64,6 +66,7 @@ impl Default for Settings {
             cluster_icons: BTreeMap::new(),
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
+            font_size: DEFAULT_FONT_SIZE,
             // Same initial window as Lens' pod log view.
             log_tail_lines: 500,
             log_timestamps: false,
@@ -76,7 +79,38 @@ impl Default for Settings {
     }
 }
 
+/// Body text size, in points, that the interface is designed at: a scale of 1.
+pub const BASE_FONT_SIZE: f32 = 13.5;
+/// What a fresh install uses: compact, so more data fits on screen.
+pub const DEFAULT_FONT_SIZE: f32 = 12.0;
+/// The sizes offered in Preferences and stepped through by Ctrl/Cmd + and -.
+pub const FONT_SIZES: [f32; 10] = [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0];
+
 impl Settings {
+    /// Zoom factor that makes the body text `font_size` points.
+    pub fn ui_scale(&self) -> f32 {
+        self.font_size.clamp(FONT_SIZES[0], FONT_SIZES[FONT_SIZES.len() - 1]) / BASE_FONT_SIZE
+    }
+
+    /// The next larger (`step > 0`) or smaller (`step < 0`) size in [`FONT_SIZES`], or the default
+    /// for `0`. Stays put at either end.
+    pub fn step_font_size(&mut self, step: i32) {
+        self.font_size = match step {
+            0 => DEFAULT_FONT_SIZE,
+            s if s > 0 => FONT_SIZES
+                .iter()
+                .copied()
+                .find(|v| *v > self.font_size)
+                .unwrap_or(self.font_size),
+            _ => FONT_SIZES
+                .iter()
+                .rev()
+                .copied()
+                .find(|v| *v < self.font_size)
+                .unwrap_or(self.font_size),
+        };
+    }
+
     pub fn dir() -> PathBuf {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("kaleido")
     }
@@ -121,5 +155,69 @@ impl Settings {
             return "powershell.exe".into();
         }
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_size_steps_through_the_offered_sizes() {
+        let mut s = Settings::default();
+        assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
+        s.step_font_size(1);
+        assert_eq!(s.font_size, 13.0);
+        s.step_font_size(-1);
+        s.step_font_size(-1);
+        assert_eq!(s.font_size, 11.0);
+        s.step_font_size(0);
+        assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn font_size_stops_at_either_end() {
+        let mut s = Settings {
+            font_size: 9.0,
+            ..Default::default()
+        };
+        s.step_font_size(-1);
+        assert_eq!(s.font_size, 9.0);
+        s.font_size = 20.0;
+        s.step_font_size(1);
+        assert_eq!(s.font_size, 20.0);
+    }
+
+    #[test]
+    fn a_stored_size_between_steps_moves_to_the_next_step() {
+        let mut s = Settings {
+            font_size: 12.5,
+            ..Default::default()
+        };
+        s.step_font_size(1);
+        assert_eq!(s.font_size, 13.0);
+        s.font_size = 12.5;
+        s.step_font_size(-1);
+        assert_eq!(s.font_size, 12.0);
+    }
+
+    #[test]
+    fn scale_is_relative_to_the_design_size_and_clamped() {
+        let s = Settings {
+            font_size: BASE_FONT_SIZE,
+            ..Default::default()
+        };
+        assert!((s.ui_scale() - 1.0).abs() < 1e-6);
+        let tiny = Settings {
+            font_size: 1.0,
+            ..Default::default()
+        };
+        assert!((tiny.ui_scale() - 9.0 / BASE_FONT_SIZE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn settings_files_without_a_font_size_get_the_default() {
+        let s: Settings = serde_json::from_str("{\"theme\":\"nord\"}").unwrap();
+        assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
     }
 }

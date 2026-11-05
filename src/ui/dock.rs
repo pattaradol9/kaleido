@@ -1,5 +1,6 @@
 //! The bottom dock: terminals, pod logs and YAML editors as tabs, like Lens' dock.
 
+use super::{margin_xy, space};
 use std::sync::Arc;
 
 use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
@@ -300,7 +301,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                             close = Some(i);
                         }
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(space::S);
                     if super::icon_button(ui, super::Icon::Terminal, "New terminal", p).clicked() {
                         actions.push(Action::OpenTerminal);
                     }
@@ -346,7 +347,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
         }
         let active = dock.active;
         egui::Frame::new()
-            .inner_margin(Margin::symmetric(12, 8))
+            .inner_margin(margin_xy(space::M, space::S))
             .show(ui, |ui| {
                 let tab = &mut dock.tabs[active];
                 match &mut tab.kind {
@@ -529,11 +530,11 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f3
                 .size(12.0),
         );
     }
-    ui.add_space(4.0);
+    ui.add_space(space::XS);
     egui::Frame::new()
         .fill(p.terminal_bg)
         .corner_radius(6)
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(margin_xy(space::M, space::S))
         .show(ui, |ui| {
             let font = egui::FontId::monospace(font_size);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));

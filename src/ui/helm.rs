@@ -1,8 +1,9 @@
 //! Helm Charts and Releases pages.
 
+use super::{margin, space};
 use std::sync::Arc;
 
-use eframe::egui::{self, Align, Layout, Margin, RichText};
+use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::{Action, ClusterView, Op};
 use crate::catalog::ClusterEntry;
@@ -159,7 +160,7 @@ pub fn releases(
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
         super::details::shell(&ctx, area, egui::Id::new("helm-release"), p, |ui| {
-            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+            egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
                 release_detail(ui, detail, &h, p, actions, &mut close);
             });
         });
@@ -478,7 +479,7 @@ pub fn charts(
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
         super::details::shell(&ctx, area, egui::Id::new("helm-chart"), p, |ui| {
-            egui::Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+            egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
                 chart_detail(ui, detail, &h, &default_ns, p, actions, &mut close);
             });
         });
@@ -560,7 +561,7 @@ pub fn charts(
                 });
             });
         });
-    ui.add_space(6.0);
+    ui.add_space(space::S);
 
     if error_or_spinner(ui, &state.charts, p) {
         return;

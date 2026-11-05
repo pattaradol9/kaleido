@@ -178,6 +178,72 @@ pub enum Health {
     Neutral,
 }
 
+/// A container's state as words and a health, from its entry in `containerStatuses`: `None` means
+/// kubelet has not reported it yet.
+pub fn container_state(st: Option<&Value>) -> (String, Health) {
+    let Some(st) = st else {
+        return ("waiting".into(), Health::Pending);
+    };
+    if st.pointer("/state/running").is_some() {
+        let ready = st.get("ready").and_then(Value::as_bool) == Some(true);
+        return (
+            if ready {
+                "running, ready".into()
+            } else {
+                "running".into()
+            },
+            if ready { Health::Ok } else { Health::Pending },
+        );
+    }
+    if let Some(w) = st.pointer("/state/waiting") {
+        let reason = vstr(w, "/reason");
+        let health = if reason.contains("BackOff") || reason.contains("Err") {
+            Health::Error
+        } else {
+            Health::Pending
+        };
+        return (format!("waiting: {reason}"), health);
+    }
+    if let Some(t) = st.pointer("/state/terminated") {
+        let code = vi64(t, "/exitCode").unwrap_or(0);
+        return (
+            format!("terminated: {} (exit {code})", vstr(t, "/reason")),
+            if code == 0 { Health::Neutral } else { Health::Error },
+        );
+    }
+    ("unknown".into(), Health::Warning)
+}
+
+/// One container of a pod, as the table's Containers column draws it: a box coloured by `health`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerMark {
+    pub name: String,
+    pub state: String,
+    pub health: Health,
+}
+
+/// The containers that count towards a pod's READY (its containers and its sidecars), each with its
+/// state, sidecars first as they start first.
+pub fn pod_container_marks(pod: &DynamicObject) -> Vec<ContainerMark> {
+    let status_of = |path: &str, name: &str| -> Option<Value> {
+        arr_at(pod, path).iter().find(|s| vstr(s, "/name") == name).cloned()
+    };
+    let sidecars = arr_at(pod, "/spec/initContainers")
+        .iter()
+        .filter(|c| vstr(c, "/restartPolicy") == "Always")
+        .map(|c| (vstr(c, "/name").to_string(), "/status/initContainerStatuses"));
+    let mains = arr_at(pod, "/spec/containers")
+        .iter()
+        .map(|c| (vstr(c, "/name").to_string(), "/status/containerStatuses"));
+    sidecars
+        .chain(mains)
+        .map(|(name, path)| {
+            let (state, health) = container_state(status_of(path, &name).as_ref());
+            ContainerMark { name, state, health }
+        })
+        .collect()
+}
+
 /// What `kubectl get pods` prints for a pod (Lens shows the same): status, ready/total and restarts.
 pub struct PodSummary {
     pub status: String,
@@ -524,5 +590,48 @@ mod tests {
         assert_eq!((s.status.as_str(), s.ready, s.total, s.restarts), ("Running", 2, 2, 10));
         assert_eq!(status_health("Running"), Health::Ok);
         assert_eq!(status_health("CrashLoopBackOff"), Health::Error);
+    }
+
+    #[test]
+    fn container_marks_follow_each_containers_state() {
+        let marks = pod_container_marks(&pod(serde_json::json!({
+            "metadata": {"name": "p"},
+            "spec": {
+                "initContainers": [
+                    {"name": "setup"},
+                    {"name": "proxy", "restartPolicy": "Always"}
+                ],
+                "containers": [{"name": "app"}, {"name": "worker"}, {"name": "job"}, {"name": "new"}]
+            },
+            "status": {
+                "initContainerStatuses": [
+                    {"name": "setup", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}},
+                    {"name": "proxy", "ready": true, "state": {"running": {}}}
+                ],
+                "containerStatuses": [
+                    {"name": "app", "ready": true, "state": {"running": {}}},
+                    {"name": "worker", "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+                    {"name": "job", "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}
+                ]
+            }
+        })));
+        let seen: Vec<(&str, Health)> = marks.iter().map(|m| (m.name.as_str(), m.health)).collect();
+        // The plain init container is not shown; the sidecar leads; a container with no status yet waits.
+        assert_eq!(
+            seen,
+            [
+                ("proxy", Health::Ok),
+                ("app", Health::Ok),
+                ("worker", Health::Error),
+                ("job", Health::Error),
+                ("new", Health::Pending),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_running_container_that_is_not_ready_is_pending() {
+        let (state, health) = container_state(Some(&serde_json::json!({"ready": false, "state": {"running": {}}})));
+        assert_eq!((state.as_str(), health), ("running", Health::Pending));
     }
 }

@@ -1,6 +1,6 @@
 //! The hotbar on the far left and the cluster catalog page.
 
-use eframe::egui::{self, Align, Align2, Color32, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Stroke};
 
 use super::{margin_xy, radius, space};
 
@@ -160,7 +160,7 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
     }
     // Room for each avatar's ring (3 points out, 2 wide) with a gap between neighbours.
     let previous_spacing = ui.spacing().item_spacing.y;
-    ui.spacing_mut().item_spacing.y = 14.0;
+    ui.spacing_mut().item_spacing.y = space::L;
     for id in ids {
         let Some(entry) = app.catalog.clusters.iter().find(|c| c.id == id) else {
             continue;
@@ -215,12 +215,16 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
 pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let p = app.palette;
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(32, 24)))
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg)
+                .inner_margin(margin_xy(space::XXL, space::XL)),
+        )
         .show(root, |ui| {
             let mut picked_layout = None;
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = space::XXS;
                     ui.label(RichText::new("Catalog").size(24.0).strong());
                     let n = app.catalog.clusters.len();
                     let connected = app.clusters.len();
@@ -256,7 +260,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     picked_layout = layout_switch(ui, app.settings.catalog_layout, &p);
                 });
             });
-            ui.add_space(18.0);
+            ui.add_space(space::L);
             if let Some(layout) = picked_layout {
                 app.settings.catalog_layout = layout;
                 app.settings.save();
@@ -385,7 +389,7 @@ fn compact_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
                 ui.horizontal(|ui| {
                     cluster_avatar(ui, app, &c.id, &name, 36.0);
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = space::XS;
                         ui.add(egui::Label::new(RichText::new(&name).strong()).truncate());
                         match status {
                             Some((color, text)) => super::pill(ui, text, color, p),
@@ -508,12 +512,12 @@ fn card_body(
     ui.horizontal(|ui| {
         cluster_avatar(ui, app, &c.id, name, 42.0);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = space::XXS;
             ui.add(egui::Label::new(RichText::new(name).strong().size(14.5)).truncate());
             ui.add(egui::Label::new(RichText::new(&c.server).color(p.muted).size(12.0)).truncate());
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(space::M);
     ui.horizontal(|ui| {
         match status {
             Some((color, text)) => super::pill(ui, text, color, p),
@@ -523,7 +527,7 @@ fn card_body(
             ui.label(RichText::new(ns.to_string()).size(12.0).color(p.muted));
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(space::XS);
     ui.add(
         egui::Label::new(
             RichText::new(c.kubeconfig.display().to_string())
@@ -532,7 +536,7 @@ fn card_body(
         )
         .truncate(),
     );
-    ui.add_space(10.0);
+    ui.add_space(space::M);
     ui.horizontal(|ui| {
         let open = if status.is_some() { "Open" } else { "Connect" };
         if super::primary_button(ui, open, p).clicked() {
@@ -590,10 +594,10 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                     );
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(space::L);
             caption(ui, "COLOUR", &p);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
                 for hex in ICON_COLORS {
                     let selected = current.color.as_deref() == Some(hex);
                     if swatch(ui, parse_hex(hex).unwrap_or(Color32::GRAY), selected, &p).clicked() {
@@ -601,11 +605,11 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(space::S);
             if super::small_button(ui, "Automatic colour", &p).clicked() {
                 actions.push(Action::SetClusterColor(id.clone(), None));
             }
-            ui.add_space(16.0);
+            ui.add_space(space::L);
             caption(ui, "PICTURE", &p);
             ui.horizontal(|ui| {
                 if super::tool_button(ui, "Upload picture…", &p).clicked() {
@@ -615,13 +619,13 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                     actions.push(Action::ClearClusterImage(id.clone()));
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(space::XS);
             ui.label(
                 RichText::new("PNG or JPEG. Scaled to fit the avatar.")
                     .size(12.0)
                     .color(p.muted),
             );
-            ui.add_space(14.0);
+            ui.add_space(space::L);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if super::primary_button(ui, "Done", &p).clicked() {
                     done = true;
@@ -635,7 +639,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
 
 fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(RichText::new(text).size(11.0).strong().color(p.muted));
-    ui.add_space(4.0);
+    ui.add_space(space::XS);
 }
 
 /// A colour choice: a filled dot, ringed when it is the current one.

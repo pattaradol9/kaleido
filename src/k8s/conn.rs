@@ -182,6 +182,13 @@ impl Connection {
         Some(store.clone())
     }
 
+    /// How many watches are running and how many objects they hold in memory.
+    pub fn watch_stats(&self) -> (usize, usize) {
+        let stores = self.stores.lock().unwrap();
+        let objects = stores.values().map(|s| s.read().items.len()).sum();
+        (stores.len(), objects)
+    }
+
     /// The store for a kind if its watch is already running; never starts one.
     pub fn running_store(&self, key: &str) -> Option<Arc<Store>> {
         self.stores.lock().unwrap().get(key).cloned()

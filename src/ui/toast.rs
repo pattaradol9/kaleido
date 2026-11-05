@@ -1,6 +1,7 @@
 //! A toast: a short notice that stacks in the bottom corner and clears itself after a few seconds.
 
-use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke};
+use super::margin_xy;
+use eframe::egui::{self, Color32, RichText, Sense, Stroke};
 
 use super::{radius, space};
 use crate::theme::Palette;
@@ -17,7 +18,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, error: bool, p: &Palette) -> bool {
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(radius::L)
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(margin_xy(space::L, space::M))
         .shadow(egui::Shadow {
             offset: [0, 6],
             blur: 20,

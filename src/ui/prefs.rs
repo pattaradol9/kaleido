@@ -1,6 +1,7 @@
 //! Preferences: a list of sections on the left, and the chosen section's settings on the right.
 
-use eframe::egui::{self, Align, Layout, Margin, RichText};
+use super::{margin, margin_xy, radius, size, space};
+use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::{Action, App};
 use crate::catalog;
@@ -16,16 +17,20 @@ enum Section {
     Helm,
     Kubeconfig,
     Clusters,
+    Resources,
+    About,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 8] = [
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
         Section::Helm,
         Section::Kubeconfig,
         Section::Clusters,
+        Section::Resources,
+        Section::About,
     ];
 
     fn title(self) -> &'static str {
@@ -36,6 +41,8 @@ impl Section {
             Section::Helm => "Helm",
             Section::Kubeconfig => "Kubeconfig sources",
             Section::Clusters => "Cluster names",
+            Section::Resources => "Resource usage",
+            Section::About => "About",
         }
     }
 
@@ -49,6 +56,10 @@ impl Section {
             Section::Helm => "The helm program Kaleido runs for chart and release actions.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
             Section::Clusters => "Names shown in place of the context name. Clear a name to go back to the context.",
+            Section::Resources => {
+                "What Kaleido itself uses of this computer. The figures update every second while this page is open."
+            }
+            Section::About => "The version you are running, and whether a newer one has been released.",
         }
     }
 }
@@ -63,21 +74,21 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let mut changed = false;
 
     egui::Panel::left("prefs-nav")
-        .exact_size(224.0)
+        .exact_size(NAV_WIDTH)
         .resizable(false)
         .frame(
             egui::Frame::new()
                 .fill(p.sidebar)
-                .inner_margin(Margin::symmetric(12, 20)),
+                .inner_margin(margin_xy(space::M, space::XL)),
         )
         .show(root, |ui| {
             ui.label(RichText::new("Preferences").strong().size(16.0));
-            ui.add_space(12.0);
+            ui.add_space(space::M);
+            ui.spacing_mut().item_spacing.y = space::XXS;
             for item in Section::ALL {
-                if super::tab(ui, item.title(), item == section, &p).clicked() {
+                if nav_item(ui, item.title(), item == section, &p).clicked() {
                     section = item;
                 }
-                ui.add_space(2.0);
             }
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.label(
@@ -90,21 +101,28 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     root.ctx().data_mut(|d| d.insert_temp(id, section));
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(32, 24)))
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg)
+                .inner_margin(margin_xy(space::XXL, space::XL)),
+        )
         .show(root, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(1280.0));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading(RichText::new(section.title()).strong());
+                ui.add_space(space::XXS);
                 ui.label(RichText::new(section.about()).color(p.muted));
-                ui.add_space(16.0);
-                super::card(ui, &p, |ui| match section {
-                    Section::Appearance => appearance(ui, app, actions, &p),
+                ui.add_space(space::XL);
+                match section {
+                    Section::Appearance => changed |= appearance(ui, app, actions, &p),
                     Section::Terminal => changed |= terminal(ui, app, &p),
                     Section::Logs => changed |= logs(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
                     Section::Kubeconfig => changed |= kubeconfig(ui, app, actions, &p),
                     Section::Clusters => changed |= clusters(ui, app, &p),
-                });
+                    Section::Resources => resources(ui, app, &p),
+                    Section::About => about(ui, app, actions, &p),
+                }
+                ui.add_space(space::XL);
             });
         });
 
@@ -113,106 +131,285 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     }
 }
 
-fn appearance(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>, p: &Palette) {
-    let current = theme::theme(&app.settings.theme).id;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(16.0, 16.0);
-        for t in theme::THEMES {
-            if super::theme_preview(ui, t, t.id == current, p).clicked() {
-                actions.push(Action::SetTheme(t.id.to_string()));
+/// Width of the list of sections.
+const NAV_WIDTH: f32 = 208.0;
+
+/// Width given to the control on the right of a setting.
+const CONTROL_WIDTH: f32 = 280.0;
+
+/// One entry in the list of sections: a full-width row that fills with the accent when chosen.
+fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    let fill = if selected {
+        p.tint(p.accent, p.sidebar, 0.16)
+    } else if response.hovered() {
+        p.tint(p.text, p.sidebar, 0.06)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let color = if selected { p.text } else { p.muted };
+    let color = if response.hovered() { p.text } else { color };
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::M, fill);
+    if selected {
+        let bar = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(0.0, space::S),
+            egui::vec2(2.0, rect.height() - 2.0 * space::S),
+        );
+        painter.rect_filled(bar, 1.0, p.accent);
+    }
+    painter.text(
+        egui::pos2(rect.left() + space::M, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A titled group of settings: a small heading above one card whose rows are split by hairlines.
+fn group(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    if !title.is_empty() {
+        ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(p.muted));
+        ui.add_space(space::S);
+    }
+    super::card_rows(ui, p, add);
+    ui.add_space(space::XL);
+}
+
+/// One setting: its name and a short hint on the left, its control flush right on the same row.
+fn setting(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    hint: &str,
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    row(
+        ui,
+        p,
+        |ui| {
+            if hint.is_empty() {
+                lead(ui);
             }
-        }
+            ui.label(RichText::new(label).strong());
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).size(12.0).color(p.muted));
+            }
+        },
+        control,
+    )
+}
+
+/// A row with anything on the left and a control flush right, centred on the left side's height.
+fn row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    left: impl FnOnce(&mut egui::Ui),
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    super::row_break(ui, p);
+    let width = ui.available_width();
+    let left_width = (width - CONTROL_WIDTH - space::L).max(120.0);
+    let mut changed = false;
+    ui.horizontal_top(|ui| {
+        let origin = ui.cursor().left_top();
+        let text = ui.allocate_ui_with_layout(egui::vec2(left_width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(left_width);
+            ui.set_min_height(size::CONTROL);
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            // Centre one- and two-line texts on the control.
+            left(ui);
+        });
+        let height = text.response.rect.height();
+        let slot = egui::Rect::from_min_size(
+            egui::pos2(origin.x + width - CONTROL_WIDTH, origin.y),
+            egui::vec2(CONTROL_WIDTH, height),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(slot)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| changed = control(ui),
+        );
     });
+    changed
+}
+
+/// Space above a single line of text so that it sits level with a control as tall as a row.
+fn lead(ui: &mut egui::Ui) {
+    let line = ui.text_style_height(&egui::TextStyle::Body);
+    ui.add_space(((size::CONTROL - line) / 2.0).max(0.0));
+}
+
+/// A row whose right side is plain text rather than a control.
+fn fact(ui: &mut egui::Ui, p: &Palette, label: &str, hint: &str, value: impl Into<String>) {
+    let value = value.into();
+    setting(ui, p, label, hint, |ui| {
+        ui.label(RichText::new(value).monospace());
+        false
+    });
+}
+
+fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {
+    let mut changed = false;
+    group(ui, p, "Interface", |ui| {
+        changed |= setting(
+            ui,
+            p,
+            "Font size",
+            "Text and controls scale together. Ctrl/Cmd + and - also change it.",
+            |ui| {
+                let changed = font_size(
+                    ui,
+                    &mut app.settings.font_size,
+                    "prefs-ui-size",
+                    &crate::settings::FONT_SIZES,
+                    p,
+                );
+                if changed {
+                    theme::apply_scale(ui.ctx(), app.settings.ui_scale());
+                }
+                changed
+            },
+        );
+    });
+    ui.label(RichText::new("THEME").size(11.0).strong().color(p.muted));
+    ui.add_space(space::S);
+    let current = theme::theme(&app.settings.theme).id;
+    // As many columns as fit, widened to fill the row.
+    let gap = space::L;
+    let columns = (((ui.available_width() + gap) / (super::THEME_PREVIEW_WIDTH + gap)) as usize).max(1);
+    let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
+    ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+    for row in theme::THEMES.chunks(columns) {
+        ui.horizontal(|ui| {
+            for t in row {
+                if super::theme_preview(ui, t, width, t.id == current, p).clicked() {
+                    actions.push(Action::SetTheme(t.id.to_string()));
+                }
+            }
+        });
+    }
+    changed
 }
 
 fn terminal(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let shell_hint = app.settings.shell();
     let mut changed = false;
-    egui::Grid::new("prefs-terminal")
-        .num_columns(2)
-        .min_col_width(200.0)
-        .spacing([32.0, 16.0])
-        .show(ui, |ui| {
-            changed |= setting(ui, p, "Shell", "Program started in new terminals", |ui| {
-                super::text_field(ui, &mut app.settings.shell, &shell_hint, 300.0).changed()
-            });
-            changed |= setting(ui, p, "Font size", "In points", |ui| {
-                font_size(ui, &mut app.settings.terminal_font_size, "prefs-terminal-size", p)
-            });
+    group(ui, p, "", |ui| {
+        changed |= setting(ui, p, "Shell", "Program started in new terminals", |ui| {
+            super::text_field(ui, &mut app.settings.shell, &shell_hint, CONTROL_WIDTH).changed()
         });
+        changed |= setting(ui, p, "Font size", "In points", |ui| {
+            font_size(
+                ui,
+                &mut app.settings.terminal_font_size,
+                "prefs-terminal-size",
+                &TERMINAL_SIZES,
+                p,
+            )
+        });
+    });
     changed
 }
 
 fn logs(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
-    egui::Grid::new("prefs-logs")
-        .num_columns(2)
-        .min_col_width(200.0)
-        .spacing([32.0, 16.0])
-        .show(ui, |ui| {
-            changed |= setting(ui, p, "Lines to load first", "The rest loads as you scroll up", |ui| {
-                super::number_field(ui, &mut app.settings.log_tail_lines, 10..=100_000, 50.0, 96.0, p).changed()
-            });
-            changed |= setting(ui, p, "Font size", "In points", |ui| {
-                font_size(ui, &mut app.settings.log_font_size, "prefs-log-size", p)
-            });
-            changed |= setting(ui, p, "Show timestamps", "Prefix each line with its time", |ui| {
-                super::checkbox(ui, &mut app.settings.log_timestamps, "", p).changed()
-            });
+    group(ui, p, "", |ui| {
+        changed |= setting(ui, p, "Lines to load first", "The rest loads as you scroll up", |ui| {
+            super::number_field(ui, &mut app.settings.log_tail_lines, 10..=100_000, 50.0, 120.0, p).changed()
         });
+        changed |= setting(ui, p, "Font size", "In points", |ui| {
+            font_size(
+                ui,
+                &mut app.settings.log_font_size,
+                "prefs-log-size",
+                &TERMINAL_SIZES,
+                p,
+            )
+        });
+        changed |= setting(ui, p, "Show timestamps", "Prefix each line with its time", |ui| {
+            super::checkbox(ui, &mut app.settings.log_timestamps, "", p).changed()
+        });
+    });
     changed
 }
 
 fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
-    egui::Grid::new("prefs-helm")
-        .num_columns(2)
-        .min_col_width(200.0)
-        .spacing([32.0, 16.0])
-        .show(ui, |ui| {
-            changed |= setting(ui, p, "Helm binary", "A name on PATH, or a full path", |ui| {
-                super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", 300.0).changed()
-            });
+    group(ui, p, "", |ui| {
+        changed |= setting(ui, p, "Helm binary", "A name on PATH, or a full path", |ui| {
+            super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", CONTROL_WIDTH).changed()
         });
+    });
     changed
 }
 
 fn kubeconfig(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {
     let mut changed = false;
     let mut remove = None;
-    for (i, path) in app.settings.kubeconfigs.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(path.display().to_string()).monospace());
-            if super::small_button(ui, "Remove", p).clicked() {
+    group(ui, p, "Extra sources", |ui| {
+        for (i, path) in app.settings.kubeconfigs.iter().enumerate() {
+            let removed = row(
+                ui,
+                p,
+                |ui| {
+                    lead(ui);
+                    ui.label(RichText::new(path.display().to_string()).monospace());
+                },
+                |ui| super::small_button(ui, "Remove", p).clicked(),
+            );
+            if removed {
                 remove = Some(i);
             }
-        });
-        ui.add_space(4.0);
-    }
+        }
+        if app.settings.kubeconfigs.is_empty() {
+            row(
+                ui,
+                p,
+                |ui| {
+                    lead(ui);
+                    ui.label(RichText::new("No extra sources yet.").color(p.muted));
+                },
+                |_| false,
+            );
+        }
+        row(
+            ui,
+            p,
+            |ui| {
+                lead(ui);
+                ui.label(RichText::new("Add another kubeconfig file to read clusters from.").color(p.muted));
+            },
+            |ui| {
+                if super::tool_button(ui, "Add kubeconfig…", p).clicked() {
+                    actions.push(Action::AddKubeconfig);
+                }
+                false
+            },
+        );
+    });
     if let Some(i) = remove {
         app.settings.kubeconfigs.remove(i);
         changed = true;
         actions.push(Action::ReloadCatalog);
     }
-    if app.settings.kubeconfigs.is_empty() {
-        ui.label(RichText::new("No extra sources yet.").color(p.muted));
-    }
-    ui.add_space(8.0);
-    if super::tool_button(ui, "Add kubeconfig…", p).clicked() {
-        actions.push(Action::AddKubeconfig);
-    }
 
-    ui.add_space(20.0);
-    ui.label(RichText::new("FILES READ NOW").size(11.0).strong().color(p.muted));
-    ui.add_space(4.0);
-    for path in catalog::sources(&app.settings.kubeconfigs) {
-        ui.label(
-            RichText::new(path.display().to_string())
-                .monospace()
-                .size(12.0)
-                .color(p.muted),
-        );
-    }
+    group(ui, p, "Files read now", |ui| {
+        for path in catalog::sources(&app.settings.kubeconfigs) {
+            super::row_break(ui, p);
+            ui.label(
+                RichText::new(path.display().to_string())
+                    .monospace()
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        }
+    });
     changed
 }
 
@@ -222,35 +419,336 @@ fn clusters(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         ui.label(RichText::new("No clusters found yet.").color(p.muted));
         return false;
     }
-    egui::Grid::new("prefs-clusters")
-        .num_columns(2)
-        .min_col_width(200.0)
-        .spacing([32.0, 16.0])
-        .show(ui, |ui| {
-            for c in &app.catalog.clusters {
-                let mut name = app.settings.cluster_names.get(&c.id).cloned().unwrap_or_default();
-                changed |= setting(ui, p, &c.context, &c.server, |ui| {
-                    let edited = super::text_field(ui, &mut name, &c.context, 300.0).changed();
-                    if edited {
-                        if name.trim().is_empty() {
-                            app.settings.cluster_names.remove(&c.id);
-                        } else {
-                            app.settings.cluster_names.insert(c.id.clone(), name.clone());
-                        }
+    group(ui, p, "", |ui| {
+        for c in &app.catalog.clusters {
+            let mut name = app.settings.cluster_names.get(&c.id).cloned().unwrap_or_default();
+            changed |= setting(ui, p, &c.context, &c.server, |ui| {
+                let edited = super::text_field(ui, &mut name, &c.context, CONTROL_WIDTH).changed();
+                if edited {
+                    if name.trim().is_empty() {
+                        app.settings.cluster_names.remove(&c.id);
+                    } else {
+                        app.settings.cluster_names.insert(c.id.clone(), name.clone());
                     }
-                    edited
-                });
-            }
-        });
+                }
+                edited
+            });
+        }
+    });
     changed
 }
 
+/// The logo, the version and the update check.
+fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) {
+    use crate::update::State;
+
+    app.update.poll();
+    super::card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::L;
+            ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(56.0, 56.0)));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = space::XXS;
+                ui.label(RichText::new("Kaleido").size(20.0).strong());
+                ui.label(RichText::new(env!("CARGO_PKG_DESCRIPTION")).color(p.muted));
+                if super::link(ui, "Source on GitHub", p) {
+                    actions.push(Action::OpenUrl(format!("https://github.com/{}", crate::update::REPO)));
+                }
+            });
+        });
+    });
+    ui.add_space(space::XL);
+
+    let mut next = None;
+    group(ui, p, "Updates", |ui| {
+        fact(ui, p, "Installed version", "", env!("CARGO_PKG_VERSION"));
+        let state = &app.update;
+        let (title, color, hint) = match state {
+            State::Idle => (
+                "Check for updates",
+                p.text,
+                "Kaleido asks GitHub whether a newer release is out.".to_string(),
+            ),
+            State::Checking(_) => ("Checking for updates…", p.text, String::new()),
+            State::UpToDate => ("You're up to date", p.ok, "This is the newest release.".to_string()),
+            State::Available(r) => (
+                "A new version is available",
+                p.accent,
+                if r.archive.is_some() {
+                    format!("Version {} can be downloaded.", r.version)
+                } else {
+                    format!("Version {} has no build for this platform yet.", r.version)
+                },
+            ),
+            State::Downloading(r, _) => (
+                "Downloading…",
+                p.text,
+                r.archive.as_ref().map_or(String::new(), |a| a.name.clone()),
+            ),
+            State::Downloaded(path) => (
+                "Downloaded",
+                p.ok,
+                format!(
+                    "Saved to {}. Install it the way you installed Kaleido, then restart.",
+                    path.display()
+                ),
+            ),
+            State::Failed(message) => ("The check failed", p.error, message.clone()),
+        };
+        let busy = matches!(state, State::Checking(_) | State::Downloading(..));
+        row(
+            ui,
+            p,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.label(RichText::new(title).strong().color(color));
+                });
+                if !hint.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&hint).size(12.0).color(p.muted)).wrap());
+                }
+            },
+            |ui| {
+                // Buttons are added from the right, so the main one goes first.
+                match state {
+                    State::Idle => {
+                        if super::primary_button(ui, "Check for updates", p).clicked() {
+                            next = Some(State::check(ui.ctx()));
+                        }
+                    }
+                    State::UpToDate => {
+                        if super::tool_button(ui, "Check again", p).clicked() {
+                            next = Some(State::check(ui.ctx()));
+                        }
+                    }
+                    State::Failed(_) => {
+                        if super::tool_button(ui, "Try again", p).clicked() {
+                            next = Some(State::check(ui.ctx()));
+                        }
+                    }
+                    State::Available(release) => {
+                        if let Some(asset) = &release.archive
+                            && super::primary_button(ui, "Download", p).clicked()
+                        {
+                            next = Some(State::download(ui.ctx(), release.clone(), asset.clone()));
+                        }
+                        if super::tool_button(ui, "Release page", p).clicked() {
+                            actions.push(Action::OpenUrl(release.page.clone()));
+                        }
+                    }
+                    State::Downloaded(path) => {
+                        if super::primary_button(ui, "Show in folder", p).clicked() {
+                            let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                            actions.push(Action::OpenUrl(dir));
+                        }
+                    }
+                    State::Checking(_) | State::Downloading(..) => {}
+                }
+                false
+            },
+        );
+    });
+    if let Some(next) = next {
+        app.update = next;
+    }
+    if let State::Available(release) = &app.update {
+        group(ui, p, "Release notes", |ui| {
+            super::row_break(ui, p);
+            if release.notes.trim().is_empty() {
+                ui.label(RichText::new("This release has no notes.").color(p.muted));
+            } else {
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(release.notes.trim()).color(p.muted)).wrap());
+                });
+            }
+        });
+    }
+}
+
+/// What the app uses of the machine, and what it is holding on to for the clusters.
+fn resources(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
+    if app.usage.tick() || app.usage.is_live() {
+        ui.ctx().request_repaint_after(crate::usage::INTERVAL);
+    }
+    let u = &app.usage;
+
+    let memory_hint = if u.total_memory > 0 {
+        format!("of {} on this computer", crate::usage::bytes(u.total_memory))
+    } else {
+        String::new()
+    };
+    let cpu_hint = format!("of one core · {} cores", u.cores);
+    let memory: Vec<f32> = u.memory.iter().map(|&b| b as f32).collect();
+    let cpu: Vec<f32> = u.cpu.iter().copied().collect();
+    let (memory_now, cpu_now) = (crate::usage::bytes(u.memory_now()), format!("{:.1} %", u.cpu_now()));
+    ui.columns(2, |cols| {
+        tile(
+            &mut cols[0],
+            p,
+            "Memory",
+            &memory_now,
+            &memory_hint,
+            &memory,
+            0.0,
+            memory_label,
+        );
+        tile(&mut cols[1], p, "CPU", &cpu_now, &cpu_hint, &cpu, 10.0, cpu_label);
+    });
+    ui.add_space(space::XL);
+
+    let (mut ready, mut watches, mut objects, mut terminals, mut logs, mut editors) = (0, 0, 0, 0, 0, 0);
+    for view in app.clusters.values() {
+        if let crate::app::ConnState::Ready(conn) = &view.state {
+            ready += 1;
+            let (w, o) = conn.watch_stats();
+            watches += w;
+            objects += o;
+        }
+        for tab in &view.dock.tabs {
+            match tab.kind {
+                super::dock::DockKind::Terminal(_) => terminals += 1,
+                super::dock::DockKind::Logs(_) => logs += 1,
+                _ => editors += 1,
+            }
+        }
+    }
+    let open = app.forwards.len();
+
+    group(ui, p, "Process", |ui| {
+        fact(
+            ui,
+            p,
+            "Running for",
+            "Since Kaleido was started",
+            crate::usage::span(u.uptime),
+        );
+        fact(
+            ui,
+            p,
+            "Share of memory",
+            "Of everything installed in this computer",
+            if u.total_memory > 0 {
+                format!("{:.1} %", 100.0 * u.memory_now() as f64 / u.total_memory as f64)
+            } else {
+                "–".into()
+            },
+        );
+    });
+    group(ui, p, "Held for your clusters", |ui| {
+        fact(ui, p, "Connected clusters", "", ready.to_string());
+        fact(
+            ui,
+            p,
+            "Live watches",
+            "One for each kind of resource you have opened",
+            watches.to_string(),
+        );
+        fact(
+            ui,
+            p,
+            "Objects in memory",
+            "Kept up to date by the watches",
+            objects.to_string(),
+        );
+    });
+    group(ui, p, "Open in the dock", |ui| {
+        fact(ui, p, "Terminals", "Each one is a shell process", terminals.to_string());
+        fact(ui, p, "Log streams", "", logs.to_string());
+        fact(ui, p, "Editors", "YAML being edited or created", editors.to_string());
+        fact(ui, p, "Port forwards", "", open.to_string());
+    });
+}
+
+/// A figure with its caption and a bar graph of how it moved over the last two minutes.
+#[allow(clippy::too_many_arguments)]
+fn tile(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    value: &str,
+    hint: &str,
+    history: &[f32],
+    floor: f32,
+    label: fn(f32) -> String,
+) {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(super::CARD_RADIUS)
+        .inner_margin(margin(space::L))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(p.muted));
+            ui.add_space(space::XS);
+            ui.label(RichText::new(value).size(24.0).strong());
+            ui.label(RichText::new(hint).size(12.0).color(p.muted));
+            ui.add_space(space::M);
+            graph(ui, p, history, floor, label);
+        });
+}
+
+/// Bars for the samples, newest at the right. The scale starts at zero and reaches at least `floor`.
+fn graph(ui: &mut egui::Ui, p: &Palette, history: &[f32], floor: f32, label: fn(f32) -> String) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::S, p.field());
+    let top = history.iter().copied().fold(floor, f32::max) * 1.1;
+    if top <= 0.0 {
+        return;
+    }
+    let slot = rect.width() / crate::usage::HISTORY as f32;
+    let first = crate::usage::HISTORY.saturating_sub(history.len());
+    let px = 1.0 / ui.pixels_per_point();
+    let snap = |x: f32| (x / px).round() * px;
+    for (i, &v) in history.iter().enumerate() {
+        let x0 = snap(rect.left() + (first + i) as f32 * slot);
+        let x1 = snap(rect.left() + (first + i + 1) as f32 * slot);
+        let h = (v / top).clamp(0.0, 1.0) * (rect.height() - 2.0);
+        // A pixel of air between bars, unless they are too thin to spare it.
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.bottom() - 1.0 - h),
+            egui::pos2(if x1 - x0 > 2.0 * px { x1 - px } else { x1 }, rect.bottom() - 1.0),
+        );
+        let newest = i + 1 == history.len();
+        painter.rect_filled(
+            bar,
+            0.0,
+            if newest {
+                p.accent
+            } else {
+                p.accent.gamma_multiply(0.55)
+            },
+        );
+    }
+    response.on_hover_text(format!(
+        "Highest in the last two minutes: {}",
+        label(history.iter().copied().fold(0.0, f32::max))
+    ));
+}
+
+fn memory_label(bytes: f32) -> String {
+    crate::usage::bytes(bytes as u64)
+}
+
+fn cpu_label(percent: f32) -> String {
+    format!("{percent:.1} %")
+}
+
+/// Whole font sizes offered for the terminal and log views.
+const TERMINAL_SIZES: [f32; 16] = [
+    9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0,
+];
+
 /// A drop-down of whole font sizes; a stored size between two steps is shown as it is.
-fn font_size(ui: &mut egui::Ui, value: &mut f32, id: &str, p: &Palette) -> bool {
+fn font_size(ui: &mut egui::Ui, value: &mut f32, id: &str, sizes: &[f32], p: &Palette) -> bool {
     let mut changed = false;
     ui.push_id(id, |ui| {
         super::select(ui, &format!("{value} pt"), 120.0, p, |ui| {
-            for size in (9..=24).map(|s| s as f32) {
+            for &size in sizes {
                 if ui.selectable_label(*value == size, format!("{size} pt")).clicked() {
                     *value = size;
                     changed = true;
@@ -259,24 +757,5 @@ fn font_size(ui: &mut egui::Ui, value: &mut f32, id: &str, p: &Palette) -> bool 
             }
         });
     });
-    changed
-}
-
-/// One setting: its name and a short hint on the left, its control on the right.
-fn setting(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    label: &str,
-    hint: &str,
-    control: impl FnOnce(&mut egui::Ui) -> bool,
-) -> bool {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).strong());
-        if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(12.0).color(p.muted));
-        }
-    });
-    let changed = control(ui);
-    ui.end_row();
     changed
 }

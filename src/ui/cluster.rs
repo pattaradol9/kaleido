@@ -1,5 +1,6 @@
 //! The cluster frame: sidebar, top bar, status bar, dock, details drawer and the routed page.
 
+use super::margin;
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
@@ -28,13 +29,13 @@ pub fn show(
         ConnState::Connecting(_) => {
             centered_card(root, p, |ui| {
                 ui.add(egui::Spinner::new().size(32.0).color(p.accent));
-                ui.add_space(14.0);
+                ui.add_space(space::L);
                 ui.label(
                     RichText::new(format!("Connecting to {}", view.entry.context))
                         .size(17.0)
                         .strong(),
                 );
-                ui.add_space(4.0);
+                ui.add_space(space::XS);
                 ui.label(RichText::new(&view.entry.server).color(p.muted));
             });
             return;
@@ -43,18 +44,18 @@ pub fn show(
             let err = err.clone();
             centered_card(root, p, |ui| {
                 ui.label(RichText::new("Couldn't connect").size(18.0).strong().color(p.error));
-                ui.add_space(4.0);
+                ui.add_space(space::XS);
                 ui.label(RichText::new(&view.entry.context).color(p.muted));
-                ui.add_space(12.0);
+                ui.add_space(space::M);
                 egui::Frame::new()
                     .fill(p.terminal_bg)
                     .corner_radius(6)
-                    .inner_margin(Margin::same(12))
+                    .inner_margin(margin(space::M))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(&err).monospace().color(p.text)).wrap());
                     });
-                ui.add_space(14.0);
+                ui.add_space(space::L);
                 ui.horizontal(|ui| {
                     if super::primary_button(ui, "Reconnect", p).clicked() {
                         actions.push(Action::Connect(view.entry.id.clone()));
@@ -104,7 +105,7 @@ fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::U
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.28).max(40.0));
                 ui.set_max_width(560.0);
-                super::card_frame(p).inner_margin(Margin::same(28)).show(ui, |ui| {
+                super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
                     ui.set_width(500.0);
                     ui.vertical_centered(add);
                 });
@@ -118,9 +119,9 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
         .frame(egui::Frame::new().fill(p.hotbar).inner_margin(margin_xy(space::L, 0.0)))
         .show(root, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = space::S;
                 let item = |text: String| RichText::new(text).color(p.muted).size(11.5);
-                let gap = |ui: &mut egui::Ui| ui.add_space(12.0);
+                let gap = |ui: &mut egui::Ui| ui.add_space(space::M);
                 let (color, state) = match &view.state {
                     ConnState::Ready(_) => (p.ok, "Connected"),
                     ConnState::Connecting(_) => (p.pending, "Connecting"),
@@ -141,7 +142,7 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                     ui.label(item(metrics.into()));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.spacing_mut().item_spacing.x = space::L;
                     ui.label(item(format!("v{}", env!("CARGO_PKG_VERSION"))));
                     let mine = forwards.iter().filter(|f| f.cluster_id == view.entry.id).count();
                     if mine > 0 {
@@ -249,7 +250,7 @@ fn sidebar(
 
             let sections = nav_sections(conn);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = space::XXS;
                 let needle = view.nav_filter.trim().to_lowercase();
                 if !needle.is_empty() {
                     nav_matches(ui, view, conn, &sections, &needle, submitted, p, actions);
@@ -285,8 +286,8 @@ fn cluster_header(ui: &mut egui::Ui, view: &ClusterView, conn: &Connection, sett
         ui.painter().circle_filled(badge.rect.right_bottom(), 5.5, p.sidebar);
         ui.painter().circle_filled(badge.rect.right_bottom(), 3.8, p.ok);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_space(1.0);
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            ui.add_space(space::XXS);
             ui.add(egui::Label::new(RichText::new(&name).strong().size(14.0).color(p.text)).truncate());
             ui.label(
                 RichText::new(format!("Kubernetes {}", conn.server_version))
@@ -521,7 +522,7 @@ impl<'a> NavRow<'a> {
             galley,
             color,
         );
-        let right = rect.right_center() - egui::vec2(space::S + 2.0, 0.0);
+        let right = rect.right_center() - egui::vec2(space::M, 0.0);
         if let Some(open) = self.chevron {
             let icon = if open {
                 super::Icon::ChevronDown

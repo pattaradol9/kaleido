@@ -116,12 +116,52 @@ at_sizes!(deployment_details, |h| {
     open_details(&mut h, "Deployment.apps", "api-gateway");
 });
 
+/// The drawer lists every action as an icon button, with no "More" menu hiding some of them.
+#[test]
+fn drawer_shows_every_action_as_an_icon() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    for label in ["Shell", "Logs", "Edit YAML", "Delete"] {
+        assert!(h.query_all_by_label(label).next().is_some(), "pod drawer lacks {label}");
+    }
+    assert!(h.query_all_by_label("More").next().is_none(), "the More menu is gone");
+
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+    for label in ["Scale", "Restart", "Edit YAML", "Delete"] {
+        assert!(
+            h.query_all_by_label(label).next().is_some(),
+            "deployment drawer lacks {label}"
+        );
+    }
+    assert!(
+        h.query_all_by_label_contains("Edit: Change replicas").next().is_some(),
+        "the Configure form has its own button"
+    );
+}
+
 at_sizes!(configure, |h| {
     go(&mut h, Page::Kind("Deployment.apps".into()));
     open_details(&mut h, "Deployment.apps", "api-gateway");
     h.get_by_label("Configure").click();
     settle(&mut h);
 });
+
+/// A pod with several containers asks which one: a drop-down with the names on the left, after a
+/// dot that tells running containers from finished ones.
+#[test]
+fn logs_menu_lists_containers_left_aligned() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    h.query_all_by_label("Logs").next().expect("the logs icon").click();
+    settle(&mut h);
+    for name in ["istio-proxy", "istio-init"] {
+        assert!(h.query_all_by_label(name).next().is_some(), "the menu lacks {name}");
+    }
+    h.snapshot("logs_menu");
+}
 
 #[test]
 fn drawer_floats_over_the_list() {
@@ -298,6 +338,58 @@ at_sizes!(preferences, |h| {
     settle(&mut h);
 });
 
+fn open_prefs_section(h: &mut Harness<'_, App>, title: &str) {
+    h.state_mut().settings.shell = "/bin/bash".into();
+    h.state_mut().screen = Screen::Preferences;
+    settle(h);
+    h.get_by_label(title).click();
+    settle(h);
+}
+
+at_sizes!(preferences_resources, |h| {
+    open_prefs_section(&mut h, "Resource usage");
+});
+
+#[test]
+fn resource_usage_lists_what_the_app_holds() {
+    let mut h = harness(1440.0, 900.0);
+    open_prefs_section(&mut h, "Resource usage");
+    for label in [
+        "MEMORY",
+        "CPU",
+        "Connected clusters",
+        "Objects in memory",
+        "Terminals",
+        "Port forwards",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "the resource page has no {label:?}"
+        );
+    }
+}
+
+#[test]
+fn every_preferences_page_opens() {
+    let mut h = harness(1280.0, 800.0);
+    for title in [
+        "Terminal",
+        "Logs",
+        "Helm",
+        "Kubeconfig sources",
+        "Cluster names",
+        "Resource usage",
+        "Appearance",
+    ] {
+        open_prefs_section(&mut h, title);
+        assert!(
+            h.query_all_by_label(title).count() >= 2,
+            "{title} should be both a list entry and the page heading"
+        );
+        h.snapshot(format!("preferences_page_{}", title.to_lowercase().replace(' ', "_")));
+    }
+}
+
 // Every colour must come from the palette, so a light theme has to look as finished as the dark one.
 at_sizes!(light_theme, |h| {
     let light = kaleido::theme::theme("kaleido-light");
@@ -354,7 +446,8 @@ fn logs_from_drawer_closes_it() {
     let _runtime = runtime().enter();
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Pod".into()));
-    open_details(&mut h, "Pod", "api-gateway");
+    // One container, so the header's Logs icon acts at once instead of asking which.
+    open_details(&mut h, "Pod", "grafana");
     // The header button; each container card has its own Logs button below it.
     h.get_all_by_label("Logs").next().expect("drawer Logs button").click();
     settle(&mut h);
@@ -625,4 +718,36 @@ fn shift_tab_outdents_the_line() {
         .value()
         .unwrap_or_default();
     assert!(text.ends_with("\n"), "after Shift+Tab: {text:?}");
+}
+
+#[test]
+fn preferences_about_checks_for_updates() {
+    use kaleido::update::{Asset, Release, State};
+    let mut h = harness(1280.0, 800.0);
+    open_prefs_section(&mut h, "About");
+    for label in ["Installed version", "Check for updates"] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "the About page has no {label:?}"
+        );
+    }
+    h.snapshot("preferences_about_idle");
+
+    h.state_mut().update = State::Available(Release {
+        version: semver::Version::new(9, 0, 0),
+        page: "https://github.com/pattaradol9/kaleido/releases/tag/v9.0.0".into(),
+        notes: "Faster log streaming.\n\n- Logs keep their place when you scroll.".into(),
+        archive: Some(Asset {
+            name: "kaleido-v9.0.0.tar.gz".into(),
+            url: "https://example.test/kaleido.tar.gz".into(),
+        }),
+    });
+    settle(&mut h);
+    assert!(h.query_all_by_label("Download").next().is_some());
+    assert!(h.query_all_by_label("Release page").next().is_some());
+    h.snapshot("preferences_about_available");
+
+    h.state_mut().update = State::UpToDate;
+    settle(&mut h);
+    assert!(h.query_all_by_label("Check again").next().is_some());
 }

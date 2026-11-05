@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Layout, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
 use kube::api::DynamicObject;
 
-use super::{margin_xy, size, space};
+use super::{margin_xy, radius, size, space};
 use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns::{self, Cell, Ctx, SortKey};
 use crate::k8s::conn::{Connection, kind_key};
@@ -177,16 +177,18 @@ pub fn show(
         .collect();
     // Columns that don't fit the window are left out, least useful first, rather than pushing
     // Status and Age off the right edge.
-    let fixed = CHECK_WIDTH + MORE_WIDTH + NAME_MIN + 2.0 * space::S;
+    // One gap between each pair of the check, Name, the other columns and the actions column.
+    let fixed = CHECK_WIDTH + MORE_WIDTH + NAME_MIN + 3.0 * space::S;
     let width_of = |cols: &[usize]| {
         fixed
             + cols
                 .iter()
                 .skip(1)
-                .map(|&i| flex_width(cache.widths[i]).unwrap_or(cache.widths[i]) + space::S)
+                .map(|&i| flex_min(&cache.titles[i], cache.widths[i]) + space::S)
                 .sum::<f32>()
     };
-    let room = ui.available_width();
+    // What the table gets: the card's own padding and border come off the width.
+    let room = ui.available_width() - 2.0 * space::S - 2.0;
     let mut squeezed = 0;
     while width_of(&visible) > room {
         let Some(drop) = least_useful(&visible, &cache.titles) else {
@@ -307,9 +309,9 @@ pub fn show(
     let mut hovered_row = None;
     let mut selected_row = None;
 
-    // Rows are separated by hairlines rather than stripes; each cell paints its share of the line,
-    // widened over the column gap.
-    let gap = egui::vec2(space::XS, 0.0);
+    // Rows are separated by hairlines rather than stripes. Each line is painted once per row, across
+    // the whole card, because a cell's painter is clipped to the cell and left gaps at every column.
+    let mut separators: Vec<f32> = Vec::new();
     let hairline = Stroke::new(1.0, p.border.gamma_multiply(0.7));
     let header_fill = p.tint(p.text, p.card, 0.035);
     super::card_frame(p)
@@ -341,6 +343,7 @@ pub fn show(
             let body = egui::Rect::from_x_y_ranges(band.x_range(), (band.bottom() + 1.0)..=(inner.bottom() - 1.0));
             let hover_shape = ui.painter().add(egui::Shape::Noop);
             let select_shape = ui.painter().add(egui::Shape::Noop);
+            let lines_shape = ui.painter().add(egui::Shape::Noop);
             let row_gap = ui.spacing().item_spacing.y;
             // Quiet table chrome: no column lines until a resize handle is hovered.
             let visuals = &mut ui.visuals_mut();
@@ -349,26 +352,63 @@ pub fn show(
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Every data column keeps the width it is given or dragged to, so a drag follows the
-                    // pointer. Slack goes to a spacer after the last column, not to Name, which would
-                    // shrink as its neighbour grew and make the borders chase the mouse. Name starts
-                    // out as wide as the slack the other columns leave.
+                    // The table always spans the card. Name, Namespace and the long free-text columns
+                    // (event messages) share the room the other columns leave, in proportion to their
+                    // weights, and are recomputed every frame so a resized window never leaves a gap.
+                    // The other columns keep the width they are given or dragged to. While a drag is in
+                    // progress the flexible widths stay frozen: if they followed the drag, the column
+                    // being dragged would move under the pointer and its border would run away.
+                    let flexible = |i: usize| i == 0 || flex_weight(&cache.titles[i], cache.widths[i]).is_some();
+                    let measured = |i: usize| {
+                        list.measured
+                            .get(i)
+                            .copied()
+                            .filter(|w| *w > 0.0)
+                            .unwrap_or(cache.widths[i])
+                            .max(40.0)
+                    };
                     let others: f32 = visible
                         .iter()
-                        .skip(1)
-                        .filter(|&&i| flex_width(cache.widths[i]).is_none())
-                        .map(|&i| cache.widths[i].max(40.0) + space::S)
+                        .filter(|&&i| !flexible(i))
+                        .map(|&i| measured(i) + space::S)
                         .sum();
-                    // Name and the long free-text columns (event messages) split what is left.
-                    let sharing = 1 + visible
-                        .iter()
-                        .skip(1)
-                        .filter(|&&i| flex_width(cache.widths[i]).is_some())
-                        .count();
-                    let share = (ui.available_width() - CHECK_WIDTH - MORE_WIDTH - others - 2.0 * space::S)
-                        / sharing as f32
-                        - space::S;
-                    let name_width = share.max(NAME_MIN);
+                    let flex_cols: Vec<usize> = visible.iter().copied().filter(|&i| flexible(i)).collect();
+                    let weight = |i: usize| {
+                        if i == 0 {
+                            3.0
+                        } else {
+                            flex_weight(&cache.titles[i], cache.widths[i]).unwrap_or(1.0)
+                        }
+                    };
+                    let min_of = |i: usize| {
+                        if i == 0 {
+                            NAME_MIN
+                        } else {
+                            flex_min(&cache.titles[i], cache.widths[i])
+                        }
+                    };
+                    let room = ui.available_width()
+                        - CHECK_WIDTH
+                        - MORE_WIDTH
+                        - others
+                        - 2.0 * space::S
+                        - flex_cols.len() as f32 * space::S;
+                    let total_weight: f32 = flex_cols.iter().map(|&i| weight(i)).sum();
+                    let dragging = ui.ctx().dragged_id().is_some();
+                    let frozen = dragging
+                        && list.flex.len() == flex_cols.len()
+                        && list.flex.iter().map(|f| f.0).eq(flex_cols.iter().copied());
+                    let flex_widths: Vec<(usize, f32)> = if frozen {
+                        list.flex.clone()
+                    } else {
+                        flex_cols
+                            .iter()
+                            .map(|&i| (i, (room * weight(i) / total_weight).max(min_of(i)).floor()))
+                            .collect()
+                    };
+                    list.flex = flex_widths.clone();
+                    let flex_width_of = |i: usize| flex_widths.iter().find(|f| f.0 == i).map(|f| f.1);
+                    let mut seen = vec![0.0f32; cache.titles.len()];
                     let mut table = TableBuilder::new(ui)
                         .id_salt((key, visible.len()))
                         .striped(false)
@@ -378,10 +418,8 @@ pub fn show(
                         .cell_layout(Layout::left_to_right(Align::Center))
                         .column(Column::exact(CHECK_WIDTH).resizable(false));
                     for &i in &visible {
-                        table = table.column(if i == 0 {
-                            Column::initial(name_width).at_least(NAME_MIN).clip(true)
-                        } else if let Some(min) = flex_width(cache.widths[i]) {
-                            Column::initial(share.max(min)).at_least(min).clip(true)
+                        table = table.column(if let Some(width) = flex_width_of(i) {
+                            Column::exact(width).resizable(false).clip(true)
                         } else {
                             Column::initial(cache.widths[i]).at_least(40.0).clip(true)
                         });
@@ -389,6 +427,7 @@ pub fn show(
                     table = table.column(Column::remainder().at_least(MORE_WIDTH).resizable(false));
                     if reset_widths {
                         table.reset();
+                        list.measured.clear();
                     }
 
                     table
@@ -402,6 +441,7 @@ pub fn show(
                             for &i in &visible {
                                 let title = &cache.titles[i];
                                 header.col(|ui| {
+                                    seen[i] = ui.max_rect().width();
                                     let sorted = sort.0 == i;
                                     let arrow = match (sorted, sort.1) {
                                         (false, _) => "",
@@ -448,14 +488,7 @@ pub fn show(
                                 let is_selected = selected
                                     .as_ref()
                                     .is_some_and(|s| s.key == key && s.namespace == r.namespace && s.name == r.name);
-                                let separator = |ui: &egui::Ui| {
-                                    if index != last {
-                                        let r = ui.max_rect().expand2(gap);
-                                        ui.painter().hline(r.x_range(), r.bottom(), hairline);
-                                    }
-                                };
                                 row.col(|ui| {
-                                    separator(ui);
                                     let mut on = list.checked.contains(&id);
                                     if super::checkbox_centered(ui, &mut on, p).changed() {
                                         toggled.push((id.clone(), on));
@@ -465,12 +498,10 @@ pub fn show(
                                     let cell = &r.cells[i];
                                     let title = cache.titles[i].as_str();
                                     row.col(|ui| {
-                                        separator(ui);
                                         cell_contents(ui, cell, title, i == 0, cache.numeric[i], p);
                                     });
                                 }
                                 row.col(|ui| {
-                                    separator(ui);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let more = super::more_button(ui, p);
                                         egui::Popup::menu(&more).show(|ui| object_menu(ui, conn, key, &r.obj, actions));
@@ -479,6 +510,9 @@ pub fn show(
                                 let response = row.response();
                                 // The row's band, from hairline to hairline.
                                 let band = response.rect.expand2(egui::vec2(0.0, row_gap / 2.0));
+                                if index != last {
+                                    separators.push(band.bottom());
+                                }
                                 if is_selected {
                                     selected_row = Some(band);
                                 } else if response.contains_pointer() {
@@ -490,6 +524,10 @@ pub fn show(
                                 response.context_menu(|ui| object_menu(ui, conn, key, &r.obj, actions));
                             });
                         });
+                    // Let the next frame size the flexible columns from what these ended up at.
+                    if !dragging {
+                        list.measured = seen;
+                    }
                 });
             let painter = ui.painter().with_clip_rect(body);
             let fill = |rect: egui::Rect| {
@@ -506,6 +544,15 @@ pub fn show(
                     se: r,
                 }
             };
+            // Snapped to whole pixels so every line is one crisp pixel row at any interface size.
+            let lines: Vec<egui::Shape> = separators
+                .iter()
+                .map(|&y| {
+                    let y = painter.round_to_pixel_center(y);
+                    egui::Shape::hline(body.x_range(), y, hairline)
+                })
+                .collect();
+            painter.set(lines_shape, egui::Shape::Vec(lines));
             if let Some(rect) = hovered_row {
                 let rect = egui::Rect::from_x_y_ranges(body.x_range(), rect.y_range());
                 painter.set(
@@ -556,7 +603,7 @@ pub fn show(
 const CHECK_WIDTH: f32 = 32.0;
 /// Wide enough to keep the actions button clear of the floating scroll bar.
 const MORE_WIDTH: f32 = 44.0;
-const NAME_MIN: f32 = 220.0;
+const NAME_MIN: f32 = 180.0;
 
 /// Columns that always stay when the window is too narrow for all of them.
 const KEEP: &[&str] = &["Namespace", "Status", "Ready", "Age", "Last Seen"];
@@ -569,6 +616,26 @@ const FLEX_MIN: f32 = 200.0;
 /// The minimum width of a flexible column, or `None` for a fixed one.
 fn flex_width(default: f32) -> Option<f32> {
     (default >= FLEX_FROM).then_some(FLEX_MIN)
+}
+
+/// How much of the spare width a data column takes relative to the others, or `None` when it keeps
+/// a fixed width. Namespace grows with Name so long namespaces are not cut off.
+fn flex_weight(title: &str, default: f32) -> Option<f32> {
+    if title == "Namespace" {
+        Some(2.0)
+    } else {
+        flex_width(default).map(|_| 3.0)
+    }
+}
+
+/// The least width a flexible column is given.
+fn flex_min(title: &str, default: f32) -> f32 {
+    if title == "Namespace" {
+        // Namespaces cut off with an ellipsis; they may give up some of their default width first.
+        default.min(100.0)
+    } else {
+        flex_width(default).unwrap_or(default)
+    }
 }
 /// Columns to leave out first when the window is too narrow, most expendable first.
 const EXPENDABLE: &[&str] = &[
@@ -604,6 +671,10 @@ fn cell_contents(ui: &mut egui::Ui, cell: &Cell, title: &str, name: bool, numeri
         }
         _ => {}
     }
+    if !cell.marks.is_empty() {
+        containers_boxes(ui, cell, p);
+        return;
+    }
     if title == "Conditions" && !cell.text.is_empty() {
         // The cell's health belongs to the object, not to each condition: a missing "Available"
         // is the problem, not the "Progressing" that is there. So tags are green only when all is
@@ -636,6 +707,30 @@ fn cell_contents(ui: &mut egui::Ui, cell: &Cell, title: &str, name: bool, numeri
     }
 }
 
+/// A pod's containers as a row of small boxes, one each, coloured by state: green ready, amber
+/// starting or not ready, red failing, grey finished. Hovering lists them by name.
+fn containers_boxes(ui: &mut egui::Ui, cell: &Cell, p: &Palette) {
+    const BOX: f32 = 10.0;
+    let n = cell.marks.len() as f32;
+    let width = n * BOX + (n - 1.0) * space::XS;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Keep right-aligned content off the next column's left-aligned text.
+        ui.add_space(space::M);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, BOX), egui::Sense::hover());
+        for (i, mark) in cell.marks.iter().enumerate() {
+            let color = match mark.health {
+                Health::Neutral => p.muted.gamma_multiply(0.45),
+                health => p.health(health),
+            };
+            let min = rect.min + egui::vec2(i as f32 * (BOX + space::XS), 0.0);
+            ui.painter()
+                .rect_filled(egui::Rect::from_min_size(min, egui::vec2(BOX, BOX)), 2.0, color);
+        }
+        let list: Vec<String> = cell.marks.iter().map(|m| format!("{}: {}", m.name, m.state)).collect();
+        response.on_hover_text(format!("{} ready\n{}", cell.text, list.join("\n")));
+    });
+}
+
 /// Columns hidden until the user turns them on, to keep the default table within one screen.
 fn default_hidden(key: &str) -> BTreeSet<String> {
     let titles: &[&str] = match key {
@@ -648,47 +743,184 @@ fn default_hidden(key: &str) -> BTreeSet<String> {
     titles.iter().map(|t| t.to_string()).collect()
 }
 
-/// The per-object action menu shared by list rows and the details drawer.
-pub fn object_menu(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &DynamicObject, actions: &mut Vec<Action>) {
+/// One thing that can be done to an object. The list rows' menu and the details drawer's buttons are
+/// both drawn from the same [`object_actions`], so they can never disagree.
+pub struct ObjAction {
+    /// Stable name, for callers that handle an action themselves.
+    pub id: &'static str,
+    pub label: String,
+    pub icon: super::Icon,
+    pub kind: ObjActionKind,
+    pub danger: bool,
+}
+
+pub enum ObjActionKind {
+    /// Does it on a click.
+    Run(Action),
+    /// Asks which one first: a container, a port.
+    Pick(Vec<PickItem>),
+}
+
+/// One choice in a [`ObjActionKind::Pick`] menu.
+pub struct PickItem {
+    pub label: String,
+    /// A status dot before the label: lit for a running container, dim for one that is not.
+    pub running: Option<bool>,
+    pub action: Action,
+}
+
+impl PickItem {
+    fn new(label: impl Into<String>, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            running: None,
+            action,
+        }
+    }
+}
+
+impl ObjAction {
+    fn run(id: &'static str, label: &str, icon: super::Icon, action: Action) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            icon,
+            kind: ObjActionKind::Run(action),
+            danger: false,
+        }
+    }
+
+    fn pick(id: &'static str, label: &str, icon: super::Icon, items: Vec<PickItem>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            icon,
+            kind: ObjActionKind::Pick(items),
+            danger: false,
+        }
+    }
+
+    /// Draws this action as a menu entry.
+    pub fn show_in_menu(self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let text = if self.danger {
+            RichText::new(&self.label).color(egui::Color32::from_rgb(232, 84, 84))
+        } else {
+            RichText::new(&self.label)
+        };
+        match self.kind {
+            ObjActionKind::Run(action) => {
+                if ui.button(text).clicked() {
+                    actions.push(action);
+                    ui.close();
+                }
+            }
+            ObjActionKind::Pick(items) => {
+                ui.menu_button(text, |ui| {
+                    for item in items {
+                        if ui.button(item.label).clicked() {
+                            actions.push(item.action);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Draws this action as an icon button with its name as the tooltip. One that needs a choice
+    /// opens a drop-down of the choices below it.
+    pub fn show_as_icon(self, ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
+        match self.kind {
+            ObjActionKind::Run(action) => {
+                if super::icon_button_styled(ui, self.icon, &self.label, self.danger, false, p).clicked() {
+                    actions.push(action);
+                }
+            }
+            ObjActionKind::Pick(items) => {
+                let response = super::icon_button_styled(ui, self.icon, &self.label, self.danger, true, p);
+                egui::Popup::menu(&response).show(|ui| {
+                    // Rows are drawn by hand so the text sits on the left, after the status dot.
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let galleys: Vec<_> = items
+                        .iter()
+                        .map(|item| ui.painter().layout_no_wrap(item.label.clone(), font.clone(), p.text))
+                        .collect();
+                    let widest = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
+                    let dots = items.iter().any(|item| item.running.is_some());
+                    let dot_room = if dots { space::M + space::XS } else { 0.0 };
+                    let width = (widest + dot_room + 2.0 * space::S).max(120.0);
+                    for (item, galley) in items.into_iter().zip(galleys) {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(width, size::CONTROL_S), egui::Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.label.as_str())
+                        });
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, radius::S, p.hover());
+                        }
+                        let mut x = rect.left() + space::S;
+                        if let Some(running) = item.running {
+                            let color = if running { p.ok } else { p.muted.gamma_multiply(0.5) };
+                            ui.painter()
+                                .circle_filled(egui::pos2(x + space::XS, rect.center().y), 3.5, color);
+                            x += dot_room;
+                        }
+                        let top = rect.center().y - galley.size().y / 2.0;
+                        ui.painter().galley(egui::pos2(x, top), galley, p.text);
+                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            actions.push(item.action);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Everything that can be done to this object, in display order, ending with Delete when allowed.
+pub fn object_actions(conn: &Connection, key: &str, obj: &DynamicObject) -> Vec<ObjAction> {
+    use super::Icon;
     let ns = util::namespace(obj).to_string();
     let name = util::name(obj).to_string();
     let obj_ref = ObjRef::new(key, &ns, &name);
     let info = conn.resource(key);
     let can = |verb: &str| info.is_some_and(|i| i.can(verb));
+    let mut out = Vec::new();
 
     if key == "Pod" {
         let containers: Vec<String> = util::arr_at(obj, "/spec/containers")
             .iter()
             .map(|c| util::vstr(c, "/name").to_string())
             .collect();
-        container_items(
-            ui,
-            "Shell",
-            &containers,
-            |c| Action::OpenShell {
-                namespace: ns.clone(),
-                pod: name.clone(),
-                container: c,
-            },
-            actions,
-        );
         let mut all = containers.clone();
         all.extend(
             util::arr_at(obj, "/spec/initContainers")
                 .iter()
                 .map(|c| util::vstr(c, "/name").to_string()),
         );
-        container_items(
-            ui,
-            "Logs",
-            &all,
-            |c| Action::OpenLogs {
-                namespace: ns.clone(),
-                pod: name.clone(),
+        let running = running_containers(obj);
+        let (shell_ns, shell_pod) = (ns.clone(), name.clone());
+        out.push(per_container(
+            "shell",
+            "Shell",
+            Icon::Terminal,
+            &containers,
+            &running,
+            move |c| Action::OpenShell {
+                namespace: shell_ns.clone(),
+                pod: shell_pod.clone(),
                 container: c,
             },
-            actions,
-        );
+        ));
+        let (logs_ns, logs_pod) = (ns.clone(), name.clone());
+        out.push(per_container("logs", "Logs", Icon::Lines, &all, &running, move |c| {
+            Action::OpenLogs {
+                namespace: logs_ns.clone(),
+                pod: logs_pod.clone(),
+                container: c,
+            }
+        }));
         let ports: Vec<u16> = util::arr_at(obj, "/spec/containers")
             .iter()
             .flat_map(|c| {
@@ -698,22 +930,9 @@ pub fn object_menu(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &Dynami
             })
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
-        if !ports.is_empty() {
-            ui.menu_button("Forward port", |ui| {
-                for port in ports {
-                    if ui.button(port.to_string()).clicked() {
-                        actions.push(Action::ForwardDialog {
-                            target: Target::Pod,
-                            namespace: ns.clone(),
-                            name: name.clone(),
-                            port,
-                        });
-                        ui.close();
-                    }
-                }
-            });
+        if let Some(action) = forward_action(Target::Pod, &ns, &name, ports) {
+            out.push(action);
         }
-        ui.separator();
     }
     if key == "Service" {
         let ports: Vec<u16> = util::arr_at(obj, "/spec/ports")
@@ -721,112 +940,161 @@ pub fn object_menu(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &Dynami
             .filter_map(|p| util::vi64(p, "/port"))
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
-        if !ports.is_empty() {
-            ui.menu_button("Forward port", |ui| {
-                for port in ports {
-                    if ui.button(port.to_string()).clicked() {
-                        actions.push(Action::ForwardDialog {
-                            target: Target::Service,
-                            namespace: ns.clone(),
-                            name: name.clone(),
-                            port,
-                        });
-                        ui.close();
-                    }
-                }
-            });
-            ui.separator();
+        if let Some(action) = forward_action(Target::Service, &ns, &name, ports) {
+            out.push(action);
         }
     }
-    if kinds::is_scalable(key) && can("patch") && ui.button("Scale").clicked() {
+    if kinds::is_scalable(key) && can("patch") {
         let replicas = util::i64_at(obj, "/spec/replicas").unwrap_or(1);
-        actions.push(Action::ScaleDialog(obj_ref.clone(), replicas));
-        ui.close();
+        out.push(ObjAction::run(
+            "scale",
+            "Scale",
+            Icon::Scale,
+            Action::ScaleDialog(obj_ref.clone(), replicas),
+        ));
     }
-    if kinds::is_restartable(key) && can("patch") && ui.button("Restart").clicked() {
-        actions.push(Action::Confirm {
-            title: "Restart workload?".into(),
-            message: format!(
-                "Roll out new pods for {}. Existing pods are replaced gradually.",
-                obj_ref.label()
-            ),
-            op: Op::Restart(obj_ref.clone()),
-        });
-        ui.close();
+    if kinds::is_restartable(key) && can("patch") {
+        out.push(ObjAction::run(
+            "restart",
+            "Restart",
+            Icon::Reload,
+            Action::Confirm {
+                title: "Restart workload?".into(),
+                message: format!(
+                    "Roll out new pods for {}. Existing pods are replaced gradually.",
+                    obj_ref.label()
+                ),
+                op: Op::Restart(obj_ref.clone()),
+            },
+        ));
     }
     if key == "CronJob.batch" && can("patch") {
-        if ui.button("Trigger").clicked() {
-            actions.push(Action::Run(Op::TriggerCronJob(obj_ref.clone())));
-            ui.close();
-        }
+        out.push(ObjAction::run(
+            "trigger",
+            "Trigger",
+            Icon::Play,
+            Action::Run(Op::TriggerCronJob(obj_ref.clone())),
+        ));
         let suspended = util::get(obj, "/spec/suspend")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if ui.button(if suspended { "Resume" } else { "Suspend" }).clicked() {
-            actions.push(Action::Run(Op::Suspend(obj_ref.clone(), !suspended)));
-            ui.close();
-        }
+        out.push(ObjAction::run(
+            "suspend",
+            if suspended { "Resume" } else { "Suspend" },
+            if suspended { Icon::Play } else { Icon::Pause },
+            Action::Run(Op::Suspend(obj_ref.clone(), !suspended)),
+        ));
     }
     if key == "Node" && can("patch") {
         let cordoned = util::get(obj, "/spec/unschedulable")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if cordoned {
-            if ui.button("Uncordon").clicked() {
-                actions.push(Action::Run(Op::Uncordon(name.clone())));
-                ui.close();
-            }
-        } else if ui.button("Cordon").clicked() {
-            actions.push(Action::Run(Op::Cordon(name.clone())));
-            ui.close();
-        }
-        if ui.button("Drain").clicked() {
-            actions.push(Action::Confirm {
+        out.push(if cordoned {
+            ObjAction::run(
+                "cordon",
+                "Uncordon",
+                Icon::Play,
+                Action::Run(Op::Uncordon(name.clone())),
+            )
+        } else {
+            ObjAction::run("cordon", "Cordon", Icon::Ban, Action::Run(Op::Cordon(name.clone())))
+        });
+        out.push(ObjAction::run(
+            "drain",
+            "Drain",
+            Icon::Drain,
+            Action::Confirm {
                 title: format!("Drain node {name}?"),
                 message: "The node is cordoned and its pods are evicted, except DaemonSet and mirror pods.".into(),
                 op: Op::Drain(name.clone()),
-            });
-            ui.close();
+            },
+        ));
+    }
+    out.push(ObjAction::run(
+        "edit-yaml",
+        "Edit YAML",
+        Icon::Edit,
+        Action::Edit(obj_ref.clone()),
+    ));
+    if can("delete") {
+        let mut delete = ObjAction::run(
+            "delete",
+            "Delete",
+            Icon::Trash,
+            Action::Confirm {
+                title: format!("Delete {}?", obj_ref.key.split('.').next().unwrap_or("object")),
+                message: format!("{} will be deleted. This cannot be undone.", obj_ref.label()),
+                op: Op::Delete(vec![obj_ref.clone()]),
+            },
+        );
+        delete.danger = true;
+        out.push(delete);
+    }
+    out
+}
+
+/// The per-object action menu of a list row: every action of [`object_actions`], Delete set apart.
+pub fn object_menu(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &DynamicObject, actions: &mut Vec<Action>) {
+    for action in object_actions(conn, key, obj) {
+        if action.danger {
+            ui.separator();
         }
-    }
-    if ui.button("Edit YAML").clicked() {
-        actions.push(Action::Edit(obj_ref.clone()));
-        ui.close();
-    }
-    if can("delete")
-        && ui
-            .button(RichText::new("Delete").color(egui::Color32::from_rgb(232, 84, 84)))
-            .clicked()
-    {
-        actions.push(Action::Confirm {
-            title: format!("Delete {}?", obj_ref.key.split('.').next().unwrap_or("object")),
-            message: format!("{} will be deleted. This cannot be undone.", obj_ref.label()),
-            op: Op::Delete(vec![obj_ref.clone()]),
-        });
-        ui.close();
+        action.show_in_menu(ui, actions);
     }
 }
 
-fn container_items(
-    ui: &mut egui::Ui,
-    label: &str,
-    containers: &[String],
-    make: impl Fn(Option<String>) -> Action,
-    actions: &mut Vec<Action>,
-) {
-    if containers.len() <= 1 {
-        if ui.button(label).clicked() {
-            actions.push(make(containers.first().cloned()));
-            ui.close();
-        }
-        return;
+/// "Forward port": a choice of the given ports, or nothing to offer without any.
+fn forward_action(target: Target, namespace: &str, name: &str, ports: Vec<u16>) -> Option<ObjAction> {
+    if ports.is_empty() {
+        return None;
     }
-    ui.menu_button(label, |ui| {
-        for c in containers {
-            if ui.button(c).clicked() {
-                actions.push(make(Some(c.clone())));
-                ui.close();
-            }
-        }
-    });
+    let items = ports
+        .into_iter()
+        .map(|port| {
+            PickItem::new(
+                port.to_string(),
+                Action::ForwardDialog {
+                    target,
+                    namespace: namespace.to_string(),
+                    name: name.to_string(),
+                    port,
+                },
+            )
+        })
+        .collect();
+    Some(ObjAction::pick("forward", "Forward port", super::Icon::Network, items))
+}
+
+/// An action on a pod's container: direct for one container, a choice for several, each marked
+/// with whether it is running.
+fn per_container(
+    id: &'static str,
+    label: &str,
+    icon: super::Icon,
+    containers: &[String],
+    running: &[String],
+    make: impl Fn(Option<String>) -> Action,
+) -> ObjAction {
+    if containers.len() <= 1 {
+        return ObjAction::run(id, label, icon, make(containers.first().cloned()));
+    }
+    let items = containers
+        .iter()
+        .map(|c| PickItem {
+            label: c.clone(),
+            running: Some(running.contains(c)),
+            action: make(Some(c.clone())),
+        })
+        .collect();
+    ObjAction::pick(id, label, icon, items)
+}
+
+/// Names of a pod's containers, init containers included, that are running now.
+fn running_containers(obj: &DynamicObject) -> Vec<String> {
+    ["/status/containerStatuses", "/status/initContainerStatuses"]
+        .iter()
+        .flat_map(|path| util::arr_at(obj, path))
+        .filter(|c| c.pointer("/state/running").is_some())
+        .map(|c| util::vstr(c, "/name").to_string())
+        .collect()
 }

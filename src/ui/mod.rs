@@ -27,6 +27,8 @@ use crate::theme::Palette;
 /// Spacing scale in logical points. Margins, gaps and padding all come from this scale, so
 /// screens line up with each other; avoid one-off numbers.
 pub mod space {
+    /// Hairline gaps between tightly stacked lines.
+    pub const XXS: f32 = 2.0;
     pub const XS: f32 = 4.0;
     pub const S: f32 = 8.0;
     pub const M: f32 = 12.0;
@@ -45,16 +47,16 @@ pub mod radius {
 /// Fixed heights of bars, controls and rows.
 pub mod size {
     /// Buttons, text fields and pickers.
-    pub const CONTROL: f32 = 30.0;
+    pub const CONTROL: f32 = 28.0;
     /// Small buttons inside rows and cards.
-    pub const CONTROL_S: f32 = 24.0;
+    pub const CONTROL_S: f32 = 22.0;
     /// The window's own titlebar, drawn above everything when the native frame is off.
-    pub const TITLE_BAR: f32 = 36.0;
-    pub const TOP_BAR: f32 = 56.0;
-    pub const STATUS_BAR: f32 = 26.0;
-    pub const NAV_ROW: f32 = 30.0;
-    pub const TABLE_HEADER: f32 = 36.0;
-    pub const TABLE_ROW: f32 = 36.0;
+    pub const TITLE_BAR: f32 = 32.0;
+    pub const TOP_BAR: f32 = 48.0;
+    pub const STATUS_BAR: f32 = 24.0;
+    pub const NAV_ROW: f32 = 28.0;
+    pub const TABLE_HEADER: f32 = 28.0;
+    pub const TABLE_ROW: f32 = 30.0;
 }
 
 /// A [`Margin`] with the same value on every side, from the [`space`] scale.
@@ -146,7 +148,7 @@ pub fn wrap_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| {
         ui.set_max_width(width);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);
             add(ui);
         });
     });
@@ -162,7 +164,7 @@ pub fn chips<'a>(ui: &mut egui::Ui, items: impl IntoIterator<Item = &'a str>, co
 
 /// Section heading: small uppercase label over a hairline, as in VS Code's side panels.
 pub fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
-    ui.add_space(16.0);
+    ui.add_space(space::L);
     ui.label(
         RichText::new(title.to_uppercase())
             .size(11.0)
@@ -173,7 +175,7 @@ pub fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
     let rect = ui.available_rect_before_wrap();
     ui.painter()
         .hline(rect.x_range(), rect.top() + 3.0, Stroke::new(1.0, p.border));
-    ui.add_space(10.0);
+    ui.add_space(space::M);
 }
 
 /// Width of the label column in key/value rows.
@@ -182,7 +184,7 @@ const KEY_WIDTH: f32 = 132.0;
 /// A block of key/value rows.
 pub fn rows(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 7.0;
+        ui.spacing_mut().item_spacing.y = space::S;
         add(ui);
     });
 }
@@ -223,7 +225,7 @@ pub fn row_break(ui: &mut egui::Ui, p: &Palette) {
 }
 
 /// Padding above and below each row of a card.
-const ROW_PAD: f32 = 8.0;
+const ROW_PAD: f32 = space::S;
 
 /// One key/value row with the key top-aligned in a fixed column, so multi-line values read well.
 pub fn kv_row(ui: &mut egui::Ui, key: impl Into<String>, p: &Palette, value: impl FnOnce(&mut egui::Ui)) {
@@ -272,7 +274,7 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CARD_RADIUS)
-        .inner_margin(Margin::same(16))
+        .inner_margin(margin(space::L))
         .shadow(egui::Shadow {
             offset: [0, 2],
             blur: 8,
@@ -321,7 +323,7 @@ pub fn tag(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui::
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), color);
-    let size = egui::vec2(galley.size().x + 2.0 * space::S - 2.0, 20.0);
+    let size = egui::vec2(galley.size().x + 2.0 * space::S, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, radius::S, p.tint(color, p.card, 0.14));
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
@@ -482,13 +484,40 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui:
 
 /// A frameless icon button that lights up on hover.
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, p.hover());
+    icon_button_styled(ui, icon, tip, false, false, p)
+}
+
+/// An [`icon_button`] for an action. `danger` turns it red on hover; `opens_menu` keeps it lit while
+/// the menu it opens is showing.
+pub fn icon_button_styled(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tip: &str,
+    danger: bool,
+    opens_menu: bool,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size::CONTROL, size::CONTROL_S), egui::Sense::click());
+    let open = opens_menu && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let lit = response.hovered() || open;
+    if lit {
+        let fill = if danger {
+            p.tint(p.error, p.panel, 0.18)
+        } else {
+            p.hover()
+        };
+        ui.painter().rect_filled(rect, radius::M, fill);
     }
-    let color = if response.hovered() { p.text } else { p.muted };
+    let color = match (lit, danger) {
+        (true, true) => p.error,
+        (true, false) => p.text,
+        (false, _) => p.muted,
+    };
     icon.paint(ui.painter(), rect.center(), glyph::SIZE, color);
-    pointer(response).on_hover_text(tip)
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    let response = pointer(response);
+    // A menu that is open covers its own tooltip.
+    if open { response } else { response.on_hover_text(tip) }
 }
 
 /// A small frameless × for dismissing a chip, toast or search text. True when clicked.
@@ -520,14 +549,14 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
         .fill(field_fill(p))
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(radius::M)
-        .inner_margin(margin_xy(space::S + 2.0, 0.0))
+        .inner_margin(margin_xy(space::M, 0.0))
         .show(ui, |ui| {
             // The frame adds its margin and a 1-point stroke on each side; the whole field must
             // come out exactly `width` wide, or a panel sized to its content grows every frame.
-            ui.set_width(width - 2.0 * (space::S + 2.0) - 2.0);
+            ui.set_width(width - 2.0 * (space::M) - 2.0);
             ui.set_height(size::CONTROL - 2.0);
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S - 2.0;
+                ui.spacing_mut().item_spacing.x = space::S;
                 glyph::show(ui, Icon::Search, 14.0, p.muted);
                 let clear = if text.is_empty() { 0.0 } else { 24.0 };
                 let edit = ui.add(
@@ -684,7 +713,7 @@ impl egui::Widget for Button<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let p = self.p;
         let (height, pad, font) = if self.small {
-            (size::CONTROL_S, space::S + 2.0, egui::FontId::proportional(12.5))
+            (size::CONTROL_S, space::M, egui::FontId::proportional(12.5))
         } else {
             (size::CONTROL, space::M, egui::FontId::proportional(13.5))
         };
@@ -697,7 +726,7 @@ impl egui::Widget for Button<'_> {
         let chevron = if self.chevron { CHEVRON.x + space::S } else { 0.0 };
         let icon_w = match self.icon {
             Some(_) if self.label.is_empty() => glyph::SIZE,
-            Some(_) => glyph::SIZE + space::S - 2.0,
+            Some(_) => glyph::SIZE + space::S,
             None => 0.0,
         };
         let content = galley.size().x + chevron + icon_w;
@@ -824,7 +853,7 @@ pub fn select_field(ui: &mut egui::Ui, label: &str, width: f32, accent: bool, p:
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
-        let pad = space::S + 2.0;
+        let pad = space::M;
         let chevron_x = rect.right() - pad - CHEVRON.x / 2.0;
         let text_rect = egui::Rect::from_min_max(
             egui::pos2(rect.left() + pad, rect.top()),
@@ -861,7 +890,7 @@ pub fn select(
 /// A single-line text field `width` wide and [`size::CONTROL`] tall. Returned as a builder, so
 /// callers can still set an id or a monospace font; [`text_field`] adds it as is.
 pub fn text_edit<'t>(text: &'t mut dyn egui::TextBuffer, hint: &str, width: f32) -> egui::TextEdit<'t> {
-    let margin = margin_xy(space::S + 2.0, 0.0);
+    let margin = margin_xy(space::M, 0.0);
     egui::TextEdit::singleline(text)
         .hint_text(hint)
         .margin(margin)
@@ -977,7 +1006,7 @@ pub fn dialog_frame(p: &Palette) -> egui::Frame {
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(12)
-        .inner_margin(Margin::same(22))
+        .inner_margin(margin(space::XL))
         .shadow(egui::Shadow {
             offset: [0, 10],
             blur: 30,
@@ -990,10 +1019,10 @@ pub fn dialog_frame(p: &Palette) -> egui::Frame {
 pub fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str, p: &Palette) {
     ui.label(RichText::new(title).size(17.0).strong().color(p.text));
     if !subtitle.is_empty() {
-        ui.add_space(6.0);
+        ui.add_space(space::S);
         ui.add(egui::Label::new(RichText::new(subtitle).color(p.muted)).wrap());
     }
-    ui.add_space(14.0);
+    ui.add_space(space::L);
 }
 
 /// A dialog's button row, right-aligned. Add the primary button first: it ends up on the right.
@@ -1001,7 +1030,7 @@ pub fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str, p: &Palette)
 /// The row gets a fixed height; a bare right-to-left layout would take all the height the modal
 /// offers and stretch the dialog.
 pub fn dialog_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(18.0);
+    ui.add_space(space::L);
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), size::CONTROL),
         egui::Layout::right_to_left(egui::Align::Center),
@@ -1009,10 +1038,20 @@ pub fn dialog_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
+/// The narrowest a [`theme_preview`] is drawn.
+pub const THEME_PREVIEW_WIDTH: f32 = 208.0;
+
 /// A miniature of a theme: hotbar, sidebar, content with text lines, an accent button and the
-/// ANSI colours. Returns the click response.
-pub fn theme_preview(ui: &mut egui::Ui, theme: &crate::theme::Theme, selected: bool, p: &Palette) -> egui::Response {
-    let size = egui::vec2(208.0, 150.0);
+/// ANSI colours, `width` wide. Returns the click response.
+pub fn theme_preview(
+    ui: &mut egui::Ui,
+    theme: &crate::theme::Theme,
+    width: f32,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let size = egui::vec2(width, 150.0);
+    let scale = width / THEME_PREVIEW_WIDTH;
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let t = theme.palette;
     let painter = ui.painter();
@@ -1043,7 +1082,10 @@ pub fn theme_preview(ui: &mut egui::Ui, theme: &crate::theme::Theme, selected: b
         painter.rect_filled(r, 2.0, if i == 1 { t.accent } else { t.muted.gamma_multiply(0.7) });
     }
     let content_left = side.right() + 10.0;
-    for (i, w) in [96.0, 72.0, 110.0, 60.0].iter().enumerate() {
+    for (i, w) in [96.0 * scale, 72.0 * scale, 110.0 * scale, 60.0 * scale]
+        .iter()
+        .enumerate()
+    {
         let y = preview.top() + 14.0 + i as f32 * 11.0;
         let color = if i == 0 { t.text } else { t.muted };
         painter.rect_filled(
@@ -1100,10 +1142,10 @@ pub fn theme_preview(ui: &mut egui::Ui, theme: &crate::theme::Theme, selected: b
 /// A centred message for empty or failed states.
 pub fn empty(ui: &mut egui::Ui, title: &str, detail: &str, p: &Palette) {
     ui.vertical_centered(|ui| {
-        ui.add_space(80.0);
+        ui.add_space(space::XXL * 2.0);
         ui.label(RichText::new(title).size(18.0).color(p.muted));
         if !detail.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(space::S);
             ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());
         }
     });

@@ -1,5 +1,6 @@
 //! The details drawer that slides over the page from the right when an object is selected.
 
+use super::{margin, margin_xy};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ const PAGE_PEEK: f32 = 160.0;
 const ANNOTATIONS_SHOWN: usize = 3;
 
 /// Left and right padding shared by the header, the tabs and the body, so their edges line up.
-const PAD: f32 = 20.0;
+const PAD: f32 = space::L;
 
 /// A block's title: a small uppercase caption above the card that follows it.
 fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
@@ -178,7 +179,7 @@ fn contents(
         actions,
     );
     let Some(obj) = obj else {
-        ui.add_space(30.0);
+        ui.add_space(space::XXL);
         super::empty(
             ui,
             "Object not found",
@@ -189,7 +190,7 @@ fn contents(
     };
 
     ui.horizontal(|ui| {
-        ui.add_space(PAD - 10.0);
+        ui.add_space(PAD - space::S);
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut tabs = vec![(Tab::Overview, "Overview")];
         if configurable {
@@ -293,7 +294,7 @@ fn header(
     egui::Frame::new()
         .inner_margin(Margin {
             left: PAD as i8,
-            right: (PAD - 4.0) as i8,
+            right: (PAD - space::XS) as i8,
             top: 16,
             bottom: 12,
         })
@@ -307,9 +308,9 @@ fn header(
                     }
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(space::XS);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = space::XXS;
                 let room = (ui.available_width() - 34.0).max(60.0);
                 ui.scope(|ui| {
                     ui.set_max_width(room);
@@ -335,49 +336,41 @@ fn header(
                     _ => None,
                 };
                 if let Some(status) = status {
-                    ui.add_space(6.0);
+                    ui.add_space(space::S);
                     super::pill(ui, &status, p.health(util::status_health(&status)), p);
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(space::M);
+            // Every action on the object as an icon button, named by its tooltip: the same list the
+            // rows' menu is drawn from. Those that need a choice open a drop-down.
             ui.horizontal_wrapped(|ui| {
-                if target.key == "Pod" {
-                    if ui
-                        .add(super::Button::new("Shell", p).icon(super::Icon::Terminal))
-                        .clicked()
-                    {
-                        actions.push(Action::OpenShell {
-                            namespace: target.namespace.clone(),
-                            pod: target.name.clone(),
-                            container: None,
-                        });
-                    }
-                    if ui.add(super::Button::new("Logs", p).icon(super::Icon::Lines)).clicked() {
-                        actions.push(Action::OpenLogs {
-                            namespace: target.namespace.clone(),
-                            pod: target.name.clone(),
-                            container: None,
-                        });
-                    }
-                }
+                ui.spacing_mut().item_spacing.x = space::XS;
                 if target.key == "Service" {
                     service_forward(ui, conn, target, obj, forwards, p, actions);
                 }
-                // Workloads and config objects edit in the Configure form; YAML stays one click away under More.
-                if configurable {
-                    if ui
-                        .add(super::Button::new("Edit", p).icon(super::Icon::Edit))
-                        .on_hover_text(super::configure::edit_hint(&target.key))
+                for action in super::list::object_actions(conn, &target.key, obj) {
+                    // The Service's forwarding has its own buttons above, which know what is running.
+                    if target.key == "Service" && action.id == "forward" {
+                        continue;
+                    }
+                    if action.danger {
+                        ui.add_space(space::S);
+                    }
+                    // Workloads and config objects edit in the Configure form, next to the YAML editor.
+                    if action.id == "edit-yaml"
+                        && configurable
+                        && super::icon_button(
+                            ui,
+                            super::Icon::Sliders,
+                            &format!("Edit: {}", super::configure::edit_hint(&target.key)),
+                            p,
+                        )
                         .clicked()
                     {
                         *tab = Tab::Configure;
                     }
-                } else if ui.add(super::Button::new("Edit", p).icon(super::Icon::Edit)).clicked() {
-                    actions.push(Action::Edit(target.clone()));
+                    action.show_as_icon(ui, p, actions);
                 }
-                super::menu_button(ui, "More", p, |ui| {
-                    super::list::object_menu(ui, conn, &target.key, obj, actions);
-                });
             });
         });
 }
@@ -541,7 +534,7 @@ fn stats(ui: &mut egui::Ui, items: Vec<Stat>, p: &Palette, actions: &mut Vec<Act
                     for stat in row {
                         ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(cell);
-                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.spacing_mut().item_spacing.y = space::XS;
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(stat.label.to_uppercase())
@@ -640,7 +633,7 @@ fn metadata(
                     let all = view.details_view.all_annotations || items.len() <= ANNOTATIONS_SHOWN + 1;
                     let shown = if all { items.len() } else { ANNOTATIONS_SHOWN };
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = space::XS;
                         for item in &items[..shown] {
                             annotation(ui, item, p);
                         }
@@ -985,12 +978,12 @@ fn container(
     actions: &mut Vec<Action>,
 ) {
     let name = vstr(c, "/name");
-    let (state, health) = container_state(st);
+    let (state, health) = util::container_state(st);
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(super::radius::L)
-        .inner_margin(Margin::same(14))
+        .inner_margin(margin(space::L))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1027,7 +1020,7 @@ fn container(
             egui::Frame::new()
                 .fill(p.tint(p.text, p.card, 0.04))
                 .corner_radius(super::radius::S)
-                .inner_margin(super::margin_xy(space::S, 5.0))
+                .inner_margin(super::margin_xy(space::S, space::XS))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let r = ui
@@ -1234,7 +1227,7 @@ fn pairs(ui: &mut egui::Ui, p: &Palette, items: impl Iterator<Item = (String, En
         .fold(0.0, f32::max);
     let key_width = widest.clamp(80.0, ui.available_width() * 0.45) + space::M;
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = space::XS;
         for (key, value) in &items {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1282,40 +1275,6 @@ fn probe_text(probe: &Value) -> (String, String) {
         vi64(probe, "/failureThreshold").unwrap_or(3),
     );
     (how, timing)
-}
-
-fn container_state(st: Option<&Value>) -> (String, Health) {
-    let Some(st) = st else {
-        return ("waiting".into(), Health::Pending);
-    };
-    if st.pointer("/state/running").is_some() {
-        let ready = st.get("ready").and_then(Value::as_bool) == Some(true);
-        return (
-            if ready {
-                "running, ready".into()
-            } else {
-                "running".into()
-            },
-            if ready { Health::Ok } else { Health::Pending },
-        );
-    }
-    if let Some(w) = st.pointer("/state/waiting") {
-        let reason = vstr(w, "/reason");
-        let health = if reason.contains("BackOff") || reason.contains("Err") {
-            Health::Error
-        } else {
-            Health::Pending
-        };
-        return (format!("waiting: {reason}"), health);
-    }
-    if let Some(t) = st.pointer("/state/terminated") {
-        let code = vi64(t, "/exitCode").unwrap_or(0);
-        return (
-            format!("terminated: {} (exit {code})", vstr(t, "/reason")),
-            if code == 0 { Health::Neutral } else { Health::Error },
-        );
-    }
-    ("unknown".into(), Health::Warning)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1755,7 +1714,7 @@ fn data_card(
             egui::Frame::new()
                 .fill(p.bg)
                 .corner_radius(super::radius::M)
-                .inner_margin(Margin::symmetric(10, 7))
+                .inner_margin(margin_xy(space::M, space::S))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     match value {
@@ -1924,7 +1883,7 @@ fn ingress(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette, actions: &mut Ve
                 let route = vstr(path, "/path");
                 let url = format!("{scheme}://{shown_host}{}", if route.is_empty() { "/" } else { route });
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = space::XXS;
                     if host.is_empty() {
                         ui.add(egui::Label::new(&url).truncate());
                     } else if link(ui, &url, p) {
@@ -2162,7 +2121,7 @@ fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette
                 },
             ))
             .corner_radius(super::radius::L)
-            .inner_margin(Margin::symmetric(12, 8))
+            .inner_margin(margin_xy(space::M, space::S))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -2183,6 +2142,6 @@ fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette
                 });
                 ui.add(egui::Label::new(str_at(e, "/message")).wrap());
             });
-        ui.add_space(4.0);
+        ui.add_space(space::XS);
     }
 }

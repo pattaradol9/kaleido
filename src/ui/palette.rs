@@ -1,5 +1,6 @@
 //! The command palette (Ctrl+K or Ctrl+Shift+P): jump to any page or cluster by typing.
 
+use super::{margin, margin_xy, space};
 use eframe::egui::{self, Key, RichText};
 
 use crate::app::{Action, App, Screen};
@@ -133,7 +134,7 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
         .fill(p.panel)
         .stroke(egui::Stroke::new(1.0, p.border))
         .corner_radius(10)
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(margin(space::M))
         .shadow(egui::Shadow {
             offset: [0, 10],
             blur: 30,
@@ -151,16 +152,16 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
                 egui::TextEdit::singleline(&mut state.query)
                     .hint_text("Type a command, page, cluster or theme…")
                     .font(egui::FontId::proportional(15.0))
-                    .margin(egui::Margin::symmetric(10, 7))
+                    .margin(margin_xy(space::M, space::S))
                     .desired_width(f32::INFINITY),
             );
             r.request_focus();
             if r.changed() {
                 state.selected = 0;
             }
-            ui.add_space(6.0);
+            ui.add_space(space::S);
             egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = space::XXS;
                 for (i, item) in filtered.iter().enumerate().take(200) {
                     let selected = i == state.selected;
                     let (rect, r) =

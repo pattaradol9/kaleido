@@ -3,7 +3,8 @@
 //! a copy of the object's editable fields as JSON; what changed goes out as a merge patch, after
 //! the schema's checks pass.
 
-use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
+use super::margin_xy;
+use eframe::egui::{self, Align, Layout, RichText, Stroke};
 use serde_json::{Map, Value, json};
 
 use super::configure::{is_cpu, is_memory, is_quota};
@@ -842,7 +843,7 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(super::radius::L)
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(margin_xy(space::L, space::M))
 }
 
 fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
@@ -853,7 +854,7 @@ fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
 fn control(ui: &mut egui::Ui, doc: &mut Value, was: &Value, ptr: &str, f: &Field, width: f32, p: &Palette) {
     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::LEFT), |ui| {
         ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = space::XS;
         let label = ui.label(RichText::new(f.label).size(12.0).color(p.muted));
         if !f.hint.is_empty() {
             label.on_hover_text(f.hint);
@@ -1094,7 +1095,7 @@ pub fn show(ui: &mut egui::Ui, schema: &Schema, key: &str, doc: &mut Value, was:
 
 fn note(ui: &mut egui::Ui, text: &str, p: &Palette) {
     if !text.is_empty() {
-        ui.add_space(2.0);
+        ui.add_space(space::XXS);
         ui.label(RichText::new(text).size(12.0).color(p.muted));
     }
     ui.add_space(space::S);

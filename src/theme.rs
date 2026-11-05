@@ -779,6 +779,15 @@ impl Palette {
     }
 }
 
+/// Scales the whole interface, text and controls together. Our own shortcuts and the Font size
+/// preference drive it, so egui's built-in Ctrl +/- zoom is switched off.
+pub fn apply_scale(ctx: &egui::Context, scale: f32) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    if (ctx.zoom_factor() - scale).abs() > f32::EPSILON {
+        ctx.set_zoom_factor(scale);
+    }
+}
+
 pub fn apply(ctx: &egui::Context, theme: &Theme) {
     let p = theme.palette;
     let mut visuals = if theme.dark {
@@ -842,10 +851,10 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.global_style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.interact_size.y = 22.0;
-    style.spacing.menu_margin = egui::Margin::same(6);
+    style.spacing.item_spacing = egui::vec2(crate::ui::space::S, crate::ui::space::XS);
+    style.spacing.button_padding = egui::vec2(crate::ui::space::M, crate::ui::space::XS);
+    style.spacing.interact_size.y = 20.0;
+    style.spacing.menu_margin = egui::Margin::same(crate::ui::space::S as i8);
     use egui::{FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),

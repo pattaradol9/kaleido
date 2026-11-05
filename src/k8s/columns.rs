@@ -69,6 +69,8 @@ pub struct Cell {
     pub text: String,
     pub sort: SortKey,
     pub health: Option<Health>,
+    /// For a pod's Containers column: one entry per container, drawn as coloured boxes.
+    pub marks: Vec<util::ContainerMark>,
 }
 
 impl Cell {
@@ -78,6 +80,7 @@ impl Cell {
             sort: SortKey::Text(text.clone()),
             text,
             health: None,
+            marks: Vec::new(),
         }
     }
 
@@ -86,6 +89,7 @@ impl Cell {
             text: text.into(),
             sort: SortKey::Num(value),
             health: None,
+            marks: Vec::new(),
         }
     }
 
@@ -96,7 +100,13 @@ impl Cell {
             sort: SortKey::Text(text.clone()),
             text,
             health: Some(health),
+            marks: Vec::new(),
         }
+    }
+
+    pub fn with_marks(mut self, marks: Vec<util::ContainerMark>) -> Self {
+        self.marks = marks;
+        self
     }
 
     pub fn with_health(mut self, health: Health) -> Self {
@@ -169,7 +179,7 @@ fn kind_columns(key: &str) -> Vec<ColumnDef> {
         "Pod" => vec![
             col("Containers", 84.0, |o, _| {
                 let s = util::pod_summary(o);
-                ratio(s.ready, s.total)
+                ratio(s.ready, s.total).with_marks(util::pod_container_marks(o))
             }),
             col("CPU", 64.0, |o, ctx| {
                 match ctx.metrics.pods.get(&(util::namespace(o).into(), util::name(o).into())) {

@@ -112,7 +112,7 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
 }
 
 /// The release notes in a scrollable card, left-aligned. Empty notes show nothing.
-fn notes(ui: &mut egui::Ui, release: &Release, p: &Palette) {
+pub(super) fn notes(ui: &mut egui::Ui, release: &Release, p: &Palette) {
     let text = release.notes.trim();
     if text.is_empty() {
         return;
