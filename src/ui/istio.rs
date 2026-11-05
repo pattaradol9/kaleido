@@ -195,7 +195,7 @@ pub fn show(
         return;
     }
 
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         control_planes(ui, mesh, p);
         namespaces(ui, mesh, p);
     });
