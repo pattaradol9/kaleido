@@ -400,6 +400,28 @@ fn resource_usage_lists_what_the_app_holds() {
 }
 
 #[test]
+fn the_display_scale_can_be_picked_or_typed() {
+    let mut h = harness(1280.0, 800.0);
+    // Appearance is the page Preferences opens on.
+    h.state_mut().screen = Screen::Preferences;
+    settle(&mut h);
+    // Without a monitor to measure, Auto is the designed size; the box beside it shows the same.
+    assert!(h.query_by_label("Display scale").is_some());
+    assert!(h.query_by_label("Auto (100%)").is_some(), "the list should lead with Auto");
+    assert!(
+        h.query_all_by_label_contains("100%").count() >= 2,
+        "the box should show the scale in percent besides the list"
+    );
+
+    // A scale chosen in the settings is what the interface runs at, times the font size's zoom.
+    h.state_mut().settings.display_scale = Some(1.5);
+    let expected = h.state().settings.ui_scale() * 1.5;
+    assert!((h.state().scale() - expected).abs() < 1e-6);
+    settle(&mut h);
+    assert!(h.query_by_label("150%").is_some(), "the list should show the chosen scale");
+}
+
+#[test]
 fn every_preferences_page_opens() {
     let mut h = harness(1280.0, 800.0);
     for title in [
@@ -1025,6 +1047,262 @@ fn traffic_waits_for_a_capture_to_start() {
     assert!(h.query_all_by_label_contains("Start capture").next().is_some());
     assert!(h.query_all_by_label_contains("Uninstall").next().is_some());
     h.snapshot("traffic_idle");
+}
+
+/// Presses at `from`, drags to `to` and reports whether the window was asked to start a resize.
+fn resize_started(h: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2) -> Option<egui::ResizeDirection> {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut found = None;
+    let mut look = |h: &Harness<'_, App>| {
+        for output in h.output().viewport_output.values() {
+            for command in &output.commands {
+                if let egui::ViewportCommand::BeginResize(dir) = command {
+                    found = Some(*dir);
+                }
+            }
+        }
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    look(h);
+    for i in 1..=6 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0)));
+        h.step();
+        look(h);
+    }
+    h.event(button(to, false));
+    h.step();
+    h.step();
+    found
+}
+
+#[test]
+fn the_window_resizes_from_every_edge_and_corner() {
+    use egui::ResizeDirection as Dir;
+    use kaleido::ui::titlebar::{RESIZE_CORNER_PX, RESIZE_EDGE_PX};
+    let (w, hgt) = (1280.0, 800.0);
+    let mut h = harness(w, hgt);
+    // The zones are physical pixels; in points they depend on the scale.
+    let ppp = h.ctx.pixels_per_point();
+    let (edge, corner) = (RESIZE_EDGE_PX / ppp, RESIZE_CORNER_PX / ppp);
+    let (mx, my) = (w / 2.0, hgt / 2.0);
+    // A pointer just inside the far end of each zone still starts the resize, and each edge and
+    // corner starts its own direction, the corners well away from the strips beside them.
+    let cases = [
+        // The strip along the top is thinner, so as not to cover the titlebar's buttons.
+        (egui::pos2(mx, 2.0), egui::vec2(0.0, -20.0), Dir::North),
+        (egui::pos2(mx, hgt - edge + 1.0), egui::vec2(0.0, 20.0), Dir::South),
+        (egui::pos2(edge - 1.0, my), egui::vec2(-20.0, 0.0), Dir::West),
+        (egui::pos2(w - edge + 1.0, my), egui::vec2(20.0, 0.0), Dir::East),
+        (egui::pos2(corner - 2.0, corner - 2.0), egui::vec2(-20.0, -20.0), Dir::NorthWest),
+        (egui::pos2(corner - 2.0, hgt - corner + 2.0), egui::vec2(-20.0, 20.0), Dir::SouthWest),
+        (egui::pos2(w - corner + 2.0, hgt - corner + 2.0), egui::vec2(20.0, 20.0), Dir::SouthEast),
+    ];
+    // The window controls fill the top-right corner; elsewhere that corner resizes as well.
+    if cfg!(target_os = "macos") {
+        let ne = egui::pos2(w - corner + 2.0, corner - 2.0);
+        assert_eq!(resize_started(&mut h, ne, ne + egui::vec2(20.0, -20.0)), Some(Dir::NorthEast));
+    } else {
+        let corner_of_close = egui::pos2(w - 2.0, 2.0);
+        assert_eq!(resize_started(&mut h, corner_of_close, corner_of_close + egui::vec2(10.0, -10.0)), None);
+        // The right strip starts below the bar, and the top strip stops before the controls.
+        let below_bar = egui::pos2(w - 2.0, 40.0);
+        assert_eq!(resize_started(&mut h, below_bar, below_bar + egui::vec2(20.0, 0.0)), Some(Dir::East));
+        let left_of_controls = egui::pos2(w - 3.0 * 46.0 - 20.0, 2.0);
+        assert_eq!(
+            resize_started(&mut h, left_of_controls, left_of_controls + egui::vec2(0.0, -20.0)),
+            Some(Dir::North)
+        );
+    }
+    for (from, drag, want) in cases {
+        assert_eq!(resize_started(&mut h, from, from + drag), Some(want), "pressing at {from:?}");
+    }
+    // The titlebar's buttons keep their clicks: a drag zone above a button would take them. The
+    // left end of the bar starts beyond the corner zone; the window controls fill the right end.
+    let inset = kaleido::ui::titlebar::bar_inset(&h.ctx);
+    assert!(inset >= corner, "the bar's content must start beyond the corner zones");
+    if !cfg!(target_os = "macos") {
+        // Three 46 x 32 point controls, flush right: none of them is under a resize zone (the sample
+        // stays a point inside, as egui grows each area a little for the pointer).
+        for step_x in 0..=12 {
+            for step_y in 0..=6 {
+                let x = (w - 3.0 * 46.0 + 3.0 * 46.0 * step_x as f32 / 12.0).clamp(w - 3.0 * 46.0 + 1.0, w - 1.0);
+                let pos = egui::pos2(x, (32.0 * step_y as f32 / 6.0).clamp(1.0, 31.0));
+                let layer = h.ctx.layer_id_at(pos);
+                assert!(
+                    !format!("{layer:?}").contains("window-resize"),
+                    "a resize zone covers a window control at {pos:?}"
+                );
+            }
+        }
+    }
+    // Further in than the edge strip, a press is the app's own business, not a resize.
+    let inside = egui::pos2(w - edge - 6.0, my);
+    assert_eq!(resize_started(&mut h, inside, inside + egui::vec2(20.0, 0.0)), None);
+}
+
+#[test]
+fn titlebar_buttons_show_a_pointing_hand() {
+    if cfg!(target_os = "macos") {
+        return; // The window controls are traffic lights on the left there.
+    }
+    let (w, hgt) = (1280.0, 800.0);
+    let mut h = harness(w, hgt);
+    let cursor_at = |h: &mut Harness<'_, App>, pos: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(pos));
+        h.step();
+        h.step();
+        h.output().platform_output.cursor_icon
+    };
+    // Each of the three window controls, flush against the right edge.
+    for centre in [23.0, 69.0, 115.0] {
+        let cursor = cursor_at(&mut h, egui::pos2(w - centre, 16.0));
+        assert_eq!(cursor, egui::CursorIcon::PointingHand, "{centre} points from the right edge");
+    }
+    // The bar itself, between the buttons, is only a place to drag.
+    assert_eq!(cursor_at(&mut h, egui::pos2(w / 2.0, 16.0)), egui::CursorIcon::Default);
+}
+
+/// Middle of the list's header row, in points, at the window size the tests use.
+const HEADER_Y: f32 = 155.0;
+
+/// Where the column borders of the list can be grabbed, by the cursor that shows over the header.
+fn column_borders(h: &mut Harness<'_, App>) -> Vec<f32> {
+    let mut borders = Vec::new();
+    let mut start = None;
+    for x in (330..1430).step_by(2) {
+        h.event(egui::Event::PointerMoved(egui::pos2(x as f32, HEADER_Y)));
+        h.step();
+        let on = h.output().platform_output.cursor_icon == egui::CursorIcon::ResizeColumn;
+        match (on, start) {
+            (true, None) => start = Some(x),
+            (false, Some(from)) => {
+                borders.push((from + x - 2) as f32 / 2.0);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    borders
+}
+
+fn drag_from_to(h: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    for i in 1..=10 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 10.0)));
+        h.step();
+    }
+    h.event(button(to, false));
+    h.step();
+    h.step();
+}
+
+#[test]
+fn a_column_border_follows_the_pointer_and_the_rest_stay_put() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    let before = column_borders(&mut h);
+    assert!(before.len() >= 4, "expected a border between neighbouring columns, got {before:?}");
+    // The border between two fixed columns (Pods | Replicas here).
+    let k = 1;
+    for dx in [-20.0, 30.0] {
+        let before = column_borders(&mut h);
+        drag_from_to(&mut h, egui::pos2(before[k], HEADER_Y), egui::pos2(before[k] + dx, HEADER_Y));
+        let after = column_borders(&mut h);
+        assert_eq!(after.len(), before.len());
+        assert!((after[k] - (before[k] + dx)).abs() <= 2.0, "the border should follow: {before:?} -> {after:?}");
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            if i != k {
+                assert!((a - b).abs() <= 2.0, "border {i} must not move: {before:?} -> {after:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn column_borders_can_only_be_grabbed_in_the_header() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    let borders = column_borders(&mut h);
+    let x = borders[1];
+    // Over the border in a row the pointer is a plain pointer, not a column resize.
+    for y in [HEADER_Y + 40.0, HEADER_Y + 120.0, HEADER_Y + 250.0] {
+        h.event(egui::Event::PointerMoved(egui::pos2(x, y)));
+        h.step();
+        h.step();
+        assert_ne!(
+            h.output().platform_output.cursor_icon,
+            egui::CursorIcon::ResizeColumn,
+            "no resize cursor over a row at y={y}"
+        );
+    }
+    // And dragging from a row there leaves every border where it was.
+    drag_from_to(&mut h, egui::pos2(x, HEADER_Y + 40.0), egui::pos2(x - 40.0, HEADER_Y + 40.0));
+    let after = column_borders(&mut h);
+    assert_eq!(after.len(), borders.len());
+    for (a, b) in after.iter().zip(&borders) {
+        assert!((a - b).abs() <= 2.0, "a drag in a row must not resize: {borders:?} -> {after:?}");
+    }
+}
+
+#[test]
+fn dragging_a_border_to_the_extreme_stops_at_the_neighbours_least_width() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    let before = column_borders(&mut h);
+    let k = 1;
+    for dx in [4000.0, -4000.0] {
+        let now = column_borders(&mut h);
+        drag_from_to(&mut h, egui::pos2(now[k], HEADER_Y), egui::pos2((now[k] + dx).clamp(1.0, 1430.0), HEADER_Y));
+        let after = column_borders(&mut h);
+        assert_eq!(after.len(), before.len(), "no border may be lost: {after:?}");
+        assert!(after.windows(2).all(|w| w[1] - w[0] > 12.0), "columns must not collapse: {after:?}");
+    }
+}
+
+#[test]
+fn a_double_click_on_a_border_restores_the_default_widths() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    let original = column_borders(&mut h);
+    drag_from_to(&mut h, egui::pos2(original[1], HEADER_Y), egui::pos2(original[1] - 25.0, HEADER_Y));
+    let moved = column_borders(&mut h);
+    assert!((moved[1] - original[1] + 25.0).abs() <= 2.0, "{original:?} -> {moved:?}");
+    let at = egui::pos2(moved[1], HEADER_Y);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    // The harness runs one frame per queued event, which would space the clicks too far apart for
+    // a double click; handing both to egui in one frame keeps them together.
+    for pressed in [true, false, true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.step();
+    h.step();
+    let restored = column_borders(&mut h);
+    for (r, o) in restored.iter().zip(&original) {
+        assert!((r - o).abs() <= 2.0, "borders should be back: {original:?} -> {restored:?}");
+    }
 }
 
 fn istio_mesh() -> kaleido::k8s::istio::Mesh {

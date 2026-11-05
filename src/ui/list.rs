@@ -1,6 +1,6 @@
 //! Resource list pages: a sortable, searchable, multi-select table for any kind.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use eframe::egui::{self, Align, Layout, RichText, Stroke};
@@ -178,6 +178,10 @@ pub fn show(
         .collect();
     // Columns that don't fit the window are left out, least useful first, rather than pushing
     // Status and Age off the right edge.
+    // Widths the user dragged columns to, by title. They are kept with the app's other state, so
+    // they survive a restart.
+    let widths_id = egui::Id::new(("kaleido-column-widths", key));
+    let mut user: BTreeMap<String, f32> = ui.data_mut(|d| d.get_persisted(widths_id)).unwrap_or_default();
     // One gap between each pair of the check, Name, the other columns and the actions column.
     let fixed = CHECK_WIDTH + MORE_WIDTH + NAME_MIN + 3.0 * space::S;
     let width_of = |cols: &[usize]| {
@@ -185,7 +189,10 @@ pub fn show(
             + cols
                 .iter()
                 .skip(1)
-                .map(|&i| flex_min(&cache.titles[i], cache.widths[i]) + space::S)
+                .map(|&i| {
+                    let least = flex_min(&cache.titles[i], cache.widths[i]);
+                    user.get(&cache.titles[i]).copied().unwrap_or(least) + space::S
+                })
                 .sum::<f32>()
     };
     // What the table gets: the card's own padding and border come off the width.
@@ -350,30 +357,29 @@ pub fn show(
             let visuals = &mut ui.visuals_mut();
             visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
             visuals.widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
+            // Filled in while the table is laid out, for the handles drawn over it afterwards.
+            let mut edges: Vec<(usize, f32)> = Vec::new();
+            let mut col_widths: Vec<(usize, f32)> = Vec::new();
+            let header_mins: Vec<f32> = (0..cache.titles.len())
+                .map(|i| header_min(ui, &cache.titles[i]))
+                .collect();
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // The table always spans the card. Name, Namespace and the long free-text columns
                     // (event messages) share the room the other columns leave, in proportion to their
                     // weights, and are recomputed every frame so a resized window never leaves a gap.
-                    // The other columns keep the width they are given or dragged to. While a drag is in
-                    // progress the flexible widths stay frozen: if they followed the drag, the column
-                    // being dragged would move under the pointer and its border would run away.
+                    // The other columns keep the width they are given or dragged to.
                     let flexible = |i: usize| i == 0 || flex_weight(&cache.titles[i], cache.widths[i]).is_some();
-                    let measured = |i: usize| {
-                        list.measured
-                            .get(i)
+                    // Name, and any flexible column the user has not sized, share what the others leave.
+                    let free = |i: usize| i == 0 || (flexible(i) && !user.contains_key(&cache.titles[i]));
+                    let least = |i: usize| col_least(i, cache, &header_mins);
+                    let fixed_width = |i: usize| {
+                        user.get(&cache.titles[i])
                             .copied()
-                            .filter(|w| *w > 0.0)
                             .unwrap_or(cache.widths[i])
-                            .max(40.0)
+                            .max(least(i))
                     };
-                    let others: f32 = visible
-                        .iter()
-                        .filter(|&&i| !flexible(i))
-                        .map(|&i| measured(i) + space::S)
-                        .sum();
-                    let flex_cols: Vec<usize> = visible.iter().copied().filter(|&i| flexible(i)).collect();
                     let weight = |i: usize| {
                         if i == 0 {
                             3.0
@@ -388,47 +394,53 @@ pub fn show(
                             flex_min(&cache.titles[i], cache.widths[i])
                         }
                     };
+                    let others: f32 = visible
+                        .iter()
+                        .filter(|&&i| !free(i))
+                        .map(|&i| fixed_width(i) + space::S)
+                        .sum();
+                    let free_cols: Vec<usize> = visible.iter().copied().filter(|&i| free(i)).collect();
+                    // A point narrower than the scroll area, or the table fills it exactly and the
+                    // rounding of the area's edge to whole pixels makes a scroll bar appear.
+                    ui.set_max_width(ui.available_width() - 1.0);
                     let room = ui.available_width()
                         - CHECK_WIDTH
                         - MORE_WIDTH
                         - others
                         - 2.0 * space::S
-                        - flex_cols.len() as f32 * space::S;
-                    let total_weight: f32 = flex_cols.iter().map(|&i| weight(i)).sum();
-                    let dragging = ui.ctx().dragged_id().is_some();
-                    let frozen = dragging
-                        && list.flex.len() == flex_cols.len()
-                        && list.flex.iter().map(|f| f.0).eq(flex_cols.iter().copied());
-                    let flex_widths: Vec<(usize, f32)> = if frozen {
-                        list.flex.clone()
-                    } else {
-                        flex_cols
-                            .iter()
-                            .map(|&i| (i, (room * weight(i) / total_weight).max(min_of(i)).floor()))
-                            .collect()
-                    };
-                    list.flex = flex_widths.clone();
-                    let flex_width_of = |i: usize| flex_widths.iter().find(|f| f.0 == i).map(|f| f.1);
-                    let mut seen = vec![0.0f32; cache.titles.len()];
+                        - free_cols.len() as f32 * space::S;
+                    let total_weight: f32 = free_cols.iter().map(|&i| weight(i)).sum();
+                    // Every column's width this frame, in the order shown. The handles between
+                    // columns start their drags from these.
+                    col_widths = visible
+                        .iter()
+                        .map(|&i| {
+                            let width = if free(i) {
+                                (room * weight(i) / total_weight).max(min_of(i)).floor()
+                            } else {
+                                fixed_width(i)
+                            };
+                            (i, width)
+                        })
+                        .collect();
+                    let width_for = |i: usize| col_widths.iter().find(|c| c.0 == i).map_or(0.0, |c| c.1);
                     let mut table = TableBuilder::new(ui)
                         .id_salt((key, visible.len()))
                         .striped(false)
-                        .resizable(true)
+                        // The columns are sized above and resized by the handles drawn after the
+                        // table: egui_extras' own handle moves a column's edge without the neighbour
+                        // giving way, so the edge ran away from the pointer.
+                        .resizable(false)
                         .auto_shrink([false, false])
                         .sense(egui::Sense::click())
                         .cell_layout(Layout::left_to_right(Align::Center))
-                        .column(Column::exact(CHECK_WIDTH).resizable(false));
+                        .column(Column::exact(CHECK_WIDTH));
                     for &i in &visible {
-                        table = table.column(if let Some(width) = flex_width_of(i) {
-                            Column::exact(width).resizable(false).clip(true)
-                        } else {
-                            Column::initial(cache.widths[i]).at_least(40.0).clip(true)
-                        });
+                        table = table.column(Column::exact(width_for(i)).clip(true));
                     }
-                    table = table.column(Column::remainder().at_least(MORE_WIDTH).resizable(false));
+                    table = table.column(Column::remainder().at_least(MORE_WIDTH));
                     if reset_widths {
                         table.reset();
-                        list.measured.clear();
                     }
 
                     table
@@ -442,7 +454,8 @@ pub fn show(
                             for &i in &visible {
                                 let title = &cache.titles[i];
                                 header.col(|ui| {
-                                    seen[i] = ui.max_rect().width();
+                                    edges.retain(|e| e.0 != i);
+                                    edges.push((i, ui.max_rect().right() + ui.spacing().item_spacing.x / 2.0));
                                     let sorted = sort.0 == i;
                                     let arrow = match (sorted, sort.1) {
                                         (false, _) => "",
@@ -503,10 +516,8 @@ pub fn show(
                                     });
                                 }
                                 row.col(|ui| {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let more = super::more_button(ui, p);
-                                        egui::Popup::menu(&more).show(|ui| object_menu(ui, conn, key, &r.obj, actions));
-                                    });
+                                    let more = super::more_button_centered(ui, p);
+                                    egui::Popup::menu(&more).show(|ui| object_menu(ui, conn, key, &r.obj, actions));
                                 });
                                 let response = row.response();
                                 // The row's band, from hairline to hairline.
@@ -525,11 +536,73 @@ pub fn show(
                                 response.context_menu(|ui| object_menu(ui, conn, key, &r.obj, actions));
                             });
                         });
-                    // Let the next frame size the flexible columns from what these ended up at.
-                    if !dragging {
-                        list.measured = seen;
-                    }
                 });
+            // The border between two neighbouring columns: drag it to move it, double-click to give
+            // both columns their default widths back. Moving it hands width from one column to the
+            // other, so the border stays under the pointer and the table keeps its width.
+            let mut changed = false;
+            if reset_widths {
+                changed = !user.is_empty();
+                user.clear();
+            }
+            let handle_clip = egui::Rect::from_x_y_ranges(band.x_range(), band.top()..=body.bottom());
+            let handle_painter = ui.painter().with_clip_rect(handle_clip);
+            for k in 0..edges.len().saturating_sub(1) {
+                let ((a, x), (b, _)) = (edges[k], edges[k + 1]);
+                // Scrolled out of the card.
+                if x <= band.left() + 1.0 || x >= band.right() - 1.0 {
+                    continue;
+                }
+                let x = ui.painter().round_to_pixel_center(x);
+                // Only the header grabs: a press in a row is a click on the row, however close it is
+                // to a border.
+                let grab = egui::Rect::from_x_y_ranges((x - HANDLE_GRAB)..=(x + HANDLE_GRAB), band.y_range());
+                let id = ui.id().with(("column-handle", key, a));
+                let response = ui.interact(grab, id, egui::Sense::click_and_drag());
+                let pointer_x = ui.input(|i| i.pointer.interact_pos().map(|p| p.x));
+                let drag_id = id.with("drag");
+                let width_of = |i: usize| col_widths.iter().find(|c| c.0 == i).map_or(0.0, |c| c.1);
+                // The drag counts from where the button went down: egui reports it started only
+                // after the pointer has moved a few points.
+                if response.drag_started()
+                    && let Some(pointer) = ui.input(|i| i.pointer.press_origin().map(|p| p.x))
+                {
+                    let start = ColumnDrag {
+                        pointer,
+                        left: width_of(a),
+                        right: width_of(b),
+                    };
+                    ui.data_mut(|d| d.insert_temp(drag_id, start));
+                }
+                if response.dragged()
+                    && let (Some(pointer), Some(start)) = (pointer_x, ui.data(|d| d.get_temp::<ColumnDrag>(drag_id)))
+                {
+                    drag_columns(&mut user, cache, &header_mins, (a, b), start, pointer - start.pointer);
+                    changed = true;
+                }
+                if response.double_clicked() {
+                    changed |= user.remove(&cache.titles[a]).is_some();
+                    changed |= user.remove(&cache.titles[b]).is_some();
+                }
+                let active = response.dragged();
+                let hot = !active && response.hovered() && !ui.input(|i| i.pointer.any_down());
+                if active || hot {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                    // Hovered, the border is lit in the header; while it is dragged it runs the whole
+                    // height of the table, to line the rows up by.
+                    let color = if active { p.accent } else { p.accent.gamma_multiply(0.6) };
+                    let bottom = if active { body.bottom() } else { band.bottom() };
+                    let bar = egui::Rect::from_x_y_ranges((x - 1.0)..=(x + 1.0), band.top()..=bottom);
+                    handle_painter.rect_filled(bar, 1.0, color);
+                } else {
+                    // At rest only a short tick in the header marks the border.
+                    let (mid, half) = (band.center().y, size::TABLE_HEADER * 0.28);
+                    handle_painter.vline(x, (mid - half)..=(mid + half), Stroke::new(1.0, p.muted.gamma_multiply(0.35)));
+                }
+            }
+            if changed {
+                ui.data_mut(|d| d.insert_persisted(widths_id, user.clone()));
+            }
             let painter = ui.painter().with_clip_rect(body);
             let fill = |rect: egui::Rect| {
                 // The last row's band meets the card's rounded corners.
@@ -598,6 +671,63 @@ pub fn show(
         } else {
             actions.push(Action::Select(obj));
         }
+    }
+}
+
+/// Narrowest a column that is not flexible can be dragged to, whatever its title.
+const MIN_COLUMN: f32 = 40.0;
+/// How far either side of a column border the pointer grabs its handle.
+const HANDLE_GRAB: f32 = 5.0;
+
+/// Where a drag of a border between two columns started: the pointer, and the two widths.
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    pointer: f32,
+    left: f32,
+    right: f32,
+}
+
+/// The width a column's title needs to show whole.
+fn header_min(ui: &egui::Ui, title: &str) -> f32 {
+    let text = title.to_uppercase();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), egui::FontId::proportional(11.0), egui::Color32::WHITE);
+    (galley.size().x + 0.4 * text.chars().count() as f32 + 2.0 * space::M).max(MIN_COLUMN)
+}
+
+/// The narrowest the user can drag column `i` to: its title stays readable, but a column that is
+/// narrower than that by default can still be returned to its default.
+fn col_least(i: usize, cache: &RowCache, header_mins: &[f32]) -> f32 {
+    if i == 0 {
+        NAME_MIN
+    } else if flex_weight(&cache.titles[i], cache.widths[i]).is_some() {
+        flex_min(&cache.titles[i], cache.widths[i])
+    } else {
+        header_mins[i].min(cache.widths[i]).max(MIN_COLUMN)
+    }
+}
+
+/// Moves the border between columns `a` and `b` by `dx` from where the drag started. The width one
+/// gains the other loses. Name is the column that always takes up the slack, so when it is `a` only
+/// `b` is set.
+fn drag_columns(
+    user: &mut BTreeMap<String, f32>,
+    cache: &RowCache,
+    header_mins: &[f32],
+    (a, b): (usize, usize),
+    start: ColumnDrag,
+    dx: f32,
+) {
+    let (least_a, least_b) = (col_least(a, cache, header_mins), col_least(b, cache, header_mins));
+    if a == 0 {
+        let dx = dx.max(least_a - start.left).min(start.right - least_b);
+        user.insert(cache.titles[b].clone(), (start.right - dx).round());
+    } else {
+        let total = start.left + start.right;
+        let left = (start.left + dx).max(least_a).min(total - least_b).round();
+        user.insert(cache.titles[a].clone(), left);
+        user.insert(cache.titles[b].clone(), total - left);
     }
 }
 

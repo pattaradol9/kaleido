@@ -113,7 +113,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 .inner_margin(margin_xy(space::XXL, space::XL)),
         )
         .show(root, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::scroll_to_edge(ui, space::XXL, |ui| {
                 ui.heading(RichText::new(section.title()).strong());
                 ui.add_space(space::XXS);
                 ui.label(RichText::new(section.about()).color(p.muted));
@@ -278,7 +278,23 @@ fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
                     p,
                 );
                 if changed {
-                    theme::apply_scale(ui.ctx(), app.settings.ui_scale());
+                    theme::apply_scale(ui.ctx(), app.scale());
+                }
+                changed
+            },
+        );
+        changed |= setting(
+            ui,
+            p,
+            "Display scale",
+            "Zooms everything on top of Font size. Auto follows the monitor: larger on a 4K screen the system leaves at 100%.",
+            |ui| {
+                let auto = app.auto_display_scale();
+                // Right to left: the list at the edge, the box for any other value beside it.
+                let mut changed = display_scale(ui, &mut app.settings.display_scale, auto, p);
+                changed |= display_scale_percent(ui, &mut app.settings.display_scale, auto, p);
+                if changed {
+                    theme::apply_scale(ui.ctx(), app.scale());
                 }
                 changed
             },
@@ -781,6 +797,64 @@ fn cpu_label(percent: f32) -> String {
 const TERMINAL_SIZES: [f32; 16] = [
     9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0,
 ];
+
+/// Lowest and highest scale the box accepts, in percent.
+const SCALE_PERCENT: std::ops::RangeInclusive<f64> = 50.0..=400.0;
+
+/// A box to type (or drag) any display scale in percent. A new value is taken when the typing
+/// ends or the drag is let go: applying it on the way would resize the box under the pointer.
+fn display_scale_percent(ui: &mut egui::Ui, value: &mut Option<f32>, auto: f32, p: &Palette) -> bool {
+    let id = ui.id().with("display-scale-percent");
+    let draft: Option<f64> = ui.data(|d| d.get_temp(id));
+    let current = f64::from(value.unwrap_or(auto) * 100.0).round();
+    let mut percent = draft.unwrap_or(current);
+    let response = super::number_field_with(ui, &mut percent, SCALE_PERCENT, 1.0, 84.0, p, |drag| {
+        drag.suffix("%").fixed_decimals(0).update_while_editing(false)
+    })
+    .on_hover_text("Type a percentage, or drag");
+    if response.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, percent));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(id));
+    }
+    // A drag brought back to where it began, or one stopped at the range's end, changes nothing:
+    // it must not turn Auto into a fixed scale.
+    let done = (response.drag_stopped() || (response.changed() && !response.dragged())) && percent != current;
+    if done {
+        *value = Some((percent / 100.0) as f32);
+    }
+    done
+}
+
+fn percent(scale: f32) -> String {
+    format!("{}%", (scale * 100.0).round())
+}
+
+/// A drop-down of display scales, led by Auto, which stands for `auto` on this monitor.
+fn display_scale(ui: &mut egui::Ui, value: &mut Option<f32>, auto: f32, p: &Palette) -> bool {
+    let mut changed = false;
+    let shown = match *value {
+        None => format!("Auto ({})", percent(auto)),
+        Some(scale) => percent(scale),
+    };
+    ui.push_id("prefs-display-scale", |ui| {
+        super::select(ui, &shown, 120.0, p, |ui| {
+            if ui.selectable_label(value.is_none(), format!("Auto ({})", percent(auto))).clicked() {
+                *value = None;
+                changed = true;
+                ui.close();
+            }
+            for scale in crate::settings::DISPLAY_SCALES {
+                if ui.selectable_label(*value == Some(scale), percent(scale)).clicked() {
+                    *value = Some(scale);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        });
+    });
+    changed
+}
 
 /// A drop-down of whole font sizes; a stored size between two steps is shown as it is.
 fn font_size(ui: &mut egui::Ui, value: &mut f32, id: &str, sizes: &[f32], p: &Palette) -> bool {

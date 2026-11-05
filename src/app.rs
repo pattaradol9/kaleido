@@ -21,6 +21,9 @@ use crate::ui;
 use crate::ui::dock::{Dock, DockKind};
 use crate::update;
 
+/// Where the monitor's display factor is kept between runs, in eframe's own storage.
+const DISPLAY_FACTOR_KEY: &str = "display_factor";
+
 /// An object in a cluster, addressed by kind key, namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ObjRef {
@@ -151,12 +154,6 @@ pub struct ListState {
     pub cache: Option<ui::list::RowCache>,
     /// Column titles the user switched off; `None` until first shown, then seeded with defaults.
     pub hidden: Option<BTreeSet<String>>,
-    /// Widths each data column had last frame, by column index. They tell the next frame how much
-    /// room the columns a user can resize leave for the flexible ones.
-    pub measured: Vec<f32>,
-    /// The widths the flexible columns were given, kept while a drag is resizing another column so
-    /// that the borders follow the pointer.
-    pub flex: Vec<(usize, f32)>,
 }
 
 pub struct ClusterView {
@@ -320,15 +317,35 @@ pub struct App {
     icon_pick: Option<(String, Task<Option<PathBuf>>)>,
     /// What the app itself uses of the machine, shown under Preferences.
     pub usage: crate::usage::Usage,
+    /// How much the monitor adds to the Font size's zoom, see [`crate::display::factor`]. It is 1
+    /// until the window has reported its monitor.
+    display_factor: f32,
+    /// The scale (egui's pixels per point) of the last frame, to tell a monitor measurement that
+    /// can be trusted from one taken while the zoom was changing.
+    seen_ppp: f32,
+    /// A first run still has to size its window to the monitor, see [`crate::display::first_window`].
+    fit_window: bool,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = Settings::load();
         theme::apply(&cc.egui_ctx, theme::theme(&settings.theme));
-        theme::apply_scale(&cc.egui_ctx, settings.ui_scale());
+        // The factor the monitor gave last time, so the first frames are already the right size
+        // rather than jumping once the window has measured its monitor.
+        let display_factor = cc
+            .storage
+            .and_then(|s| s.get_string(DISPLAY_FACTOR_KEY))
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| (1.0..=4.0).contains(v))
+            .unwrap_or(1.0);
+        theme::apply_scale(
+            &cc.egui_ctx,
+            settings.ui_scale() * settings.display_scale.unwrap_or(display_factor).clamp(0.5, 4.0),
+        );
         theme::install_fallback_fonts(&cc.egui_ctx);
         let catalog = catalog::load(&settings.kubeconfigs);
+        let fitted = settings.window_fitted;
         Self {
             palette: theme::theme(&settings.theme).palette,
             settings,
@@ -354,6 +371,10 @@ impl App {
             icon_textures: HashMap::new(),
             icon_pick: None,
             usage: crate::usage::Usage::new(),
+            display_factor,
+            seen_ppp: 0.0,
+            // Nothing saved about the window yet: this is the first run on this machine.
+            fit_window: !fitted && cc.storage.is_some_and(|s| s.get_string("window").is_none()),
         }
     }
 
@@ -409,6 +430,9 @@ impl App {
             icon_textures: HashMap::new(),
             icon_pick: None,
             usage: crate::usage::Usage::demo(),
+            display_factor: 1.0,
+            seen_ppp: 0.0,
+            fit_window: false,
         })
     }
 
@@ -1236,7 +1260,7 @@ impl App {
         });
         if let Some(step) = zoom {
             self.settings.step_font_size(step);
-            theme::apply_scale(ctx, self.settings.ui_scale());
+            theme::apply_scale(ctx, self.scale());
             self.settings.save();
         }
         if palette {
@@ -1319,6 +1343,11 @@ impl eframe::App for App {
     // tray and show the window again.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_events(ctx);
+        self.fit_display(ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(DISPLAY_FACTOR_KEY, self.display_factor.to_string());
     }
 
     // The window is transparent (see main.rs): outside the rounded corners nothing is painted.
@@ -1328,6 +1357,53 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// The zoom the interface runs at: the Font size times the Display scale, which is the
+    /// monitor's own factor unless the user chose one.
+    pub fn scale(&self) -> f32 {
+        let monitor = self.settings.display_scale.unwrap_or(self.display_factor);
+        self.settings.ui_scale() * monitor.clamp(0.5, 4.0)
+    }
+
+    /// The factor "Auto" stands for on the monitor the window is on.
+    pub fn auto_display_scale(&self) -> f32 {
+        self.display_factor
+    }
+
+    /// Fits the interface (and a first run's window) to the monitor the window is on, once the
+    /// window knows which one that is, and again when it moves to another.
+    fn fit_display(&mut self, ctx: &egui::Context) {
+        // egui reports the monitor in the points of the frame before, so for a frame after the
+        // zoom changed the measurement is off by the change. Wait until the scale holds still.
+        let ppp = ctx.pixels_per_point();
+        if (ppp - self.seen_ppp).abs() > 1e-4 {
+            self.seen_ppp = ppp;
+            return;
+        }
+        let Some(os_size) = crate::display::os_monitor_size(ctx) else {
+            return;
+        };
+        let factor = crate::display::factor(os_size);
+        if (factor - self.display_factor).abs() > f32::EPSILON {
+            tracing::info!("monitor of {} x {} points: interface scaled by {factor}", os_size.x, os_size.y);
+            self.display_factor = factor;
+        }
+        theme::apply_scale(ctx, self.scale());
+        if self.fit_window {
+            // Sizes are in egui points, which carry the zoom: wait for it to settle first, or the
+            // window comes out sized for the wrong scale.
+            let native = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+            if (ppp - native * self.scale()).abs() > 0.001 {
+                return;
+            }
+            self.fit_window = false;
+            self.settings.window_fitted = true;
+            self.settings.save();
+            let size = crate::display::first_window(os_size) * native / ppp;
+            tracing::info!("first run: window of {} x {} points", size.x, size.y);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+    }
+
     /// Draws one frame and applies what the user did. Separate from [`eframe::App::ui`] so tests
     /// can drive it without an eframe window.
     pub fn show(&mut self, root: &mut egui::Ui) {

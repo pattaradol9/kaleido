@@ -788,6 +788,9 @@ pub fn apply_scale(ctx: &egui::Context, scale: f32) {
     }
 }
 
+/// Width in points of every scroll bar, hovered or not.
+const SCROLL_BAR_WIDTH: f32 = 4.0;
+
 pub fn apply(ctx: &egui::Context, theme: &Theme) {
     let p = theme.palette;
     let mut visuals = if theme.dark {
@@ -855,6 +858,10 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     style.spacing.button_padding = egui::vec2(crate::ui::space::M, crate::ui::space::XS);
     style.spacing.interact_size.y = 20.0;
     style.spacing.menu_margin = egui::Margin::same(crate::ui::space::S as i8);
+    // Scroll bars float over the content and stay one width: egui's default is a 2 point sliver
+    // that swells to 10 points when the pointer comes near, which makes the content under it jump.
+    style.spacing.scroll.bar_width = SCROLL_BAR_WIDTH;
+    style.spacing.scroll.floating_width = SCROLL_BAR_WIDTH;
     use egui::{FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),
@@ -1000,6 +1007,16 @@ fn find_font_file(files: &[std::path::PathBuf], needle: &str) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_bars_keep_one_width_whether_or_not_they_are_hovered() {
+        let ctx = egui::Context::default();
+        apply(&ctx, &THEMES[0]);
+        let scroll = ctx.global_style().spacing.scroll;
+        assert!(scroll.floating, "scroll bars float over the content");
+        assert_eq!(scroll.floating_width, scroll.bar_width, "hovering must not widen the bar");
+        assert_eq!(scroll.bar_width, SCROLL_BAR_WIDTH);
+    }
 
     #[test]
     fn font_files_match_by_name_and_skip_other_weights() {

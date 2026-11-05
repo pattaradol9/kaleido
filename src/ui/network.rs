@@ -415,7 +415,7 @@ pub fn show(
         ("Size", Some(76.0)),
     ];
     let mut open = None;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         super::card(ui, p, |ui| {
             super::data_table(ui, "traffic", &headers, rows.len(), p, |ui, row, column| {
                 let t = &rows[row];
@@ -1134,7 +1134,7 @@ fn detail(ui: &mut egui::Ui, t: &Traffic, resolver: Option<&Resolver>, side: &mu
         });
     });
     ui.add_space(space::S);
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         super::card_rows(ui, p, |ui| {
             super::kv(ui, "Time", fmt_time(t.time_ms()), p);
             super::kv(ui, "From", label(resolver, t, true).1, p);

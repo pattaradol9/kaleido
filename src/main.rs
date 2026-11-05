@@ -32,7 +32,7 @@ fn main() -> Result<()> {
             .with_title("Kaleido")
             .with_app_id("kaleido")
             .with_icon(icon)
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size(kaleido::display::FALLBACK_WINDOW)
             .with_min_inner_size([960.0, 600.0])
             // Kaleido draws its own titlebar (see ui::titlebar), so the native frame stays off.
             .with_decorations(false)

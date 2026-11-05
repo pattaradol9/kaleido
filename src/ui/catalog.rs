@@ -297,7 +297,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 CatalogLayout::List => list(ui, app, &rows, &p, actions),
                 layout => {
                     let card_w = if layout == CatalogLayout::Compact { 240.0 } else { 330.0 };
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    super::scroll_to_edge(ui, space::XXL, |ui| {
                         let gap = 16.0;
                         let per_row = ((ui.available_width() + gap) / (card_w + gap)).floor().max(1.0) as usize;
                         for chunk in rows.chunks(per_row) {

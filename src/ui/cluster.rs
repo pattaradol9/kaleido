@@ -251,7 +251,7 @@ fn sidebar(
             ui.add_space(space::M);
 
             let sections = nav_sections(conn);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            super::scroll_to_edge(ui, space::M, |ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
                 let needle = view.nav_filter.trim().to_lowercase();
                 if !needle.is_empty() {

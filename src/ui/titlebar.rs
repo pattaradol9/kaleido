@@ -4,15 +4,24 @@
 use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Stroke, ViewportCommand};
 
 use super::glyph::{self, Icon};
-use super::{margin_xy, size, space};
+use super::{size, space};
 use crate::app::Action;
 use crate::theme::Palette;
 
-/// Width of the strip along each window edge that resizes the window.
-const EDGE: f32 = 4.0;
+/// Width in physical pixels of the strip along each window edge that resizes the window. In
+/// pixels, not points, so the target stays the same size however the interface is scaled.
+pub const RESIZE_EDGE_PX: f32 = 8.0;
+/// Side in physical pixels of the square at each corner that resizes the window diagonally. Larger
+/// than the edge strip: a corner is the hardest place to hit, and the window's rounded corner
+/// leaves its outermost pixels empty.
+pub const RESIZE_CORNER_PX: f32 = 20.0;
 /// Every titlebar button is this size, smaller than the bar, and sits centred in it.
 const BUTTON_SIZE: egui::Vec2 = egui::vec2(36.0, 28.0);
 const BUTTON_RADIUS: u8 = 6;
+/// Minimize, maximize and close fill the bar's height and sit flush against the window's top-right
+/// corner, so the corner itself is the Close button's to hit.
+const CONTROL_SIZE: egui::Vec2 = egui::vec2(46.0, size::TITLE_BAR);
+const CONTROLS_WIDTH: f32 = 3.0 * CONTROL_SIZE.x;
 /// Corner radius of the window. Zero when maximized, since a maximized window fills the screen.
 pub const WINDOW_RADIUS: u8 = 10;
 
@@ -21,18 +30,32 @@ const MAC_CONTROLS: bool = cfg!(target_os = "macos");
 const LIGHT_DIAMETER: f32 = 12.0;
 const LIGHT_GAP: f32 = 8.0;
 
+/// How far the bar's content stays from the ends of the bar. The corner resize zones lie over the
+/// ends, and a drag zone above a button takes its clicks, so the buttons start clear of them. A
+/// maximized window has no such zones.
+pub fn bar_inset(ctx: &egui::Context) -> f32 {
+    if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
+        space::XS
+    } else {
+        (RESIZE_CORNER_PX / ctx.pixels_per_point()).max(space::XS)
+    }
+}
+
 pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette, actions: &mut Vec<Action>) {
     let ctx = root.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+    let inset = bar_inset(&ctx);
 
     egui::Panel::top("titlebar")
         .exact_size(size::TITLE_BAR)
         .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(p.hotbar)
-                .inner_margin(margin_xy(space::XS, 0.0)),
-        )
+        .frame(egui::Frame::new().fill(p.hotbar).inner_margin(egui::Margin {
+            left: inset as i8,
+            // The window controls on the right touch the edge; on macOS they are on the left.
+            right: if MAC_CONTROLS { inset as i8 } else { 0 },
+            top: 0,
+            bottom: 0,
+        }))
         .show(root, |ui| {
             let bar = ui.max_rect();
             // Registered before the buttons, so each button takes its own clicks and the rest of
@@ -55,8 +78,8 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
                 if MAC_CONTROLS {
-                    // Clear of the rounded window corner.
-                    ui.add_space(space::M);
+                    // Clear of the rounded window corner, if the inset has not done that already.
+                    ui.add_space((space::M - inset).max(0.0));
                     traffic_lights(ui, maximized, actions);
                     ui.add_space(space::XS);
                 } else {
@@ -73,7 +96,9 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                     if MAC_CONTROLS {
                         return;
                     }
-                    if title_button(ui, Icon::Close, "Close (keeps running in the tray)", true, p).clicked() {
+                    // The three touch one another and the window's edge.
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if control_button(ui, Icon::Close, "Close (keeps running in the tray)", p).clicked() {
                         actions.push(Action::CloseWindow);
                     }
                     let (glyph, tip) = if maximized {
@@ -81,10 +106,10 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                     } else {
                         (Icon::Maximize, "Maximize")
                     };
-                    if title_button(ui, glyph, tip, true, p).clicked() {
+                    if control_button(ui, glyph, tip, p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
-                    if title_button(ui, Icon::Minus, "Minimize", true, p).clicked() {
+                    if control_button(ui, Icon::Minus, "Minimize", p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
                 });
@@ -151,7 +176,7 @@ fn traffic_lights(ui: &mut egui::Ui, maximized: bool, actions: &mut Vec<Action>)
         .map(|(_, tip)| {
             let (_, response) = ui.allocate_exact_size(size, Sense::click());
             ui.add_space(LIGHT_GAP - ui.spacing().item_spacing.x);
-            response.on_hover_text(*tip)
+            response.on_hover_text(*tip).on_hover_cursor(egui::CursorIcon::PointingHand)
         })
         .collect();
     let group_hovered = responses.iter().any(|r| r.hovered());
@@ -197,14 +222,35 @@ fn traffic_lights(ui: &mut egui::Ui, maximized: bool, actions: &mut Vec<Action>)
 /// Every titlebar button: the same size, hover fill and drawn glyph. The glyphs are shapes rather
 /// than text because the bundled fonts lack several of the usual symbols.
 fn title_button(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(BUTTON_SIZE, Sense::click());
-    let response = response.on_hover_text(tip);
+    bar_button(ui, BUTTON_SIZE, BUTTON_RADIUS, icon, tip, enabled, p)
+}
+
+/// A window control: [`title_button`] as tall as the bar and square, so it fills its corner.
+fn control_button(ui: &mut egui::Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
+    bar_button(ui, CONTROL_SIZE, 0, icon, tip, true, p)
+}
+
+fn bar_button(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    radius: u8,
+    icon: Icon,
+    tip: &str,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let mut response = response.on_hover_text(tip);
     let enabled = enabled && ui.is_enabled();
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     let closing = icon == Icon::Close;
     let hovered = enabled && response.hovered();
     if hovered {
         let fill = if closing { p.error } else { p.hover() };
-        ui.painter().rect_filled(rect, BUTTON_RADIUS, fill);
+        // Where the fill reaches the window's corner, `finish` rounds it with the window.
+        ui.painter().rect_filled(rect, radius, fill);
     }
     let ink = match (enabled, hovered && closing) {
         (false, _) => p.muted.gamma_multiply(0.5),
@@ -279,51 +325,71 @@ pub fn resize_edges(ctx: &egui::Context) {
         return;
     }
     use egui::{CursorIcon, ResizeDirection as Dir, pos2};
+    let ppp = ctx.pixels_per_point();
+    let (edge, corner) = (RESIZE_EDGE_PX / ppp, RESIZE_CORNER_PX / ppp);
+    // Titlebar buttons start just below the top edge, and the strip above them takes their clicks:
+    // along the top it is only as thick as the gap over the buttons plus a point.
+    let top = edge.min((size::TITLE_BAR - BUTTON_SIZE.y) / 2.0 + 1.0);
+    // The window controls fill the top-right corner, so that corner is theirs: the top strip stops
+    // short of them and the right strip starts below the bar, as in other apps that draw their own bar.
+    let (north_end, east_start) = if MAC_CONTROLS {
+        (corner, corner)
+    } else {
+        (CONTROLS_WIDTH, size::TITLE_BAR)
+    };
     let r = ctx.content_rect();
     let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
     let edges = [
         (
             Dir::North,
-            Rect::from_min_max(pos2(l + EDGE, t), pos2(rt - EDGE, t + EDGE)),
+            Rect::from_min_max(pos2(l + corner, t), pos2(rt - north_end, t + top)),
             CursorIcon::ResizeVertical,
         ),
         (
             Dir::South,
-            Rect::from_min_max(pos2(l + EDGE, b - EDGE), pos2(rt - EDGE, b)),
+            Rect::from_min_max(pos2(l + corner, b - edge), pos2(rt - corner, b)),
             CursorIcon::ResizeVertical,
         ),
         (
             Dir::West,
-            Rect::from_min_max(pos2(l, t + EDGE), pos2(l + EDGE, b - EDGE)),
+            Rect::from_min_max(pos2(l, t + corner), pos2(l + edge, b - corner)),
             CursorIcon::ResizeHorizontal,
         ),
         (
             Dir::East,
-            Rect::from_min_max(pos2(rt - EDGE, t + EDGE), pos2(rt, b - EDGE)),
+            Rect::from_min_max(pos2(rt - edge, t + east_start), pos2(rt, b - corner)),
             CursorIcon::ResizeHorizontal,
         ),
         (
             Dir::NorthWest,
-            Rect::from_min_max(pos2(l, t), pos2(l + EDGE, t + EDGE)),
+            Rect::from_min_max(pos2(l, t), pos2(l + corner, t + corner)),
             CursorIcon::ResizeNwSe,
         ),
         (
             Dir::NorthEast,
-            Rect::from_min_max(pos2(rt - EDGE, t), pos2(rt, t + EDGE)),
+            // Empty where the window controls are.
+            if MAC_CONTROLS {
+                Rect::from_min_max(pos2(rt - corner, t), pos2(rt, t + corner))
+            } else {
+                Rect::NOTHING
+            },
             CursorIcon::ResizeNeSw,
         ),
         (
             Dir::SouthWest,
-            Rect::from_min_max(pos2(l, b - EDGE), pos2(l + EDGE, b)),
+            Rect::from_min_max(pos2(l, b - corner), pos2(l + corner, b)),
             CursorIcon::ResizeNeSw,
         ),
         (
             Dir::SouthEast,
-            Rect::from_min_max(pos2(rt - EDGE, b - EDGE), pos2(rt, b)),
+            Rect::from_min_max(pos2(rt - corner, b - corner), pos2(rt, b)),
             CursorIcon::ResizeNwSe,
         ),
     ];
     for (index, (dir, rect, cursor)) in edges.into_iter().enumerate() {
+        if !rect.is_positive() {
+            continue;
+        }
         egui::Area::new(egui::Id::new(("window-resize", index)))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)

@@ -205,7 +205,7 @@ pub fn releases(
         ("Status", Some(120.0)),
         ("Updated", Some(160.0)),
     ];
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         super::card(ui, p, |ui| {
             super::data_table(ui, "releases", &headers, rows.len(), p, |ui, row, column| {
                 let r = &rows[row];
@@ -579,7 +579,7 @@ pub fn charts(
         ("App Version", Some(110.0)),
         ("Description", None),
     ];
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         super::card(ui, p, |ui| {
             super::data_table(ui, "charts", &headers, charts.len(), p, |ui, row, column| {
                 let c = &charts[row];

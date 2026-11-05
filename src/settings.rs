@@ -24,6 +24,12 @@ pub struct Settings {
     pub theme: String,
     /// Size in points of the interface's body text. The whole interface scales with it.
     pub font_size: f32,
+    /// Zoom of the whole interface on top of `font_size`; `None` follows the monitor, which makes
+    /// it larger where the system leaves a high-resolution monitor at 100% (see [`crate::display`]).
+    pub display_scale: Option<f32>,
+    /// The first window has been sized to the monitor (see [`crate::display::first_window`]); set
+    /// once so a launch that never got to save its window is not taken for a first run again.
+    pub window_fitted: bool,
     pub log_tail_lines: i64,
     pub log_timestamps: bool,
     pub terminal_font_size: f32,
@@ -72,6 +78,8 @@ impl Default for Settings {
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
             font_size: DEFAULT_FONT_SIZE,
+            display_scale: None,
+            window_fitted: false,
             // Same initial window as Lens' pod log view.
             log_tail_lines: 500,
             log_timestamps: false,
@@ -90,6 +98,8 @@ impl Default for Settings {
 pub const BASE_FONT_SIZE: f32 = 13.5;
 /// What a fresh install uses: compact, so more data fits on screen.
 pub const DEFAULT_FONT_SIZE: f32 = 12.0;
+/// The display scales offered in Preferences besides Auto.
+pub const DISPLAY_SCALES: [f32; 8] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 /// The sizes offered in Preferences and stepped through by Ctrl/Cmd + and -.
 pub const FONT_SIZES: [f32; 10] = [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0];
 
@@ -222,6 +232,16 @@ mod tests {
         s.font_size = 12.5;
         s.step_font_size(-1);
         assert_eq!(s.font_size, 12.0);
+    }
+
+    #[test]
+    fn the_display_scale_follows_the_monitor_until_one_is_chosen() {
+        let old: Settings = serde_json::from_str(r#"{"font_size": 13.0}"#).unwrap();
+        assert_eq!(old.display_scale, None);
+        let chosen: Settings = serde_json::from_str(r#"{"display_scale": 1.5}"#).unwrap();
+        assert_eq!(chosen.display_scale, Some(1.5));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(back.display_scale, Some(1.5));
     }
 
     #[test]

@@ -68,6 +68,31 @@ pub fn margin(all: f32) -> Margin {
     Margin::same(all as i8)
 }
 
+/// A vertical scroll area for a page or panel that has `edge` points of padding on its right. The
+/// scroll bar goes into that padding, against the edge of the panel, and the content is pushed back
+/// by the same amount, so it sits where it would without the bar reaching out.
+pub fn scroll_to_edge<R>(
+    ui: &mut egui::Ui,
+    edge: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::containers::scroll_area::ScrollAreaOutput<R> {
+    let own = ui.available_rect_before_wrap();
+    let mut reach = own;
+    reach.max.x += edge;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(reach));
+    let out = egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .content_margin(Margin {
+            right: edge as i8,
+            ..Margin::ZERO
+        })
+        .show(&mut child, add);
+    // The parent is told it used only its own width: a panel that sized itself to what its
+    // content took would grow by `edge` every frame.
+    ui.advance_cursor_after_rect(own);
+    out
+}
+
 /// A [`Margin`] with separate horizontal and vertical values, from the [`space`] scale.
 pub fn margin_xy(x: f32, y: f32) -> Margin {
     Margin::symmetric(x as i8, y as i8)
@@ -571,10 +596,19 @@ pub fn hotbar_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str, p: 
     pointer(response).on_hover_text(tip)
 }
 
+/// What [`more_button`] allocates; [`more_button_centered`] pads by it.
+const MORE_BUTTON: egui::Vec2 = egui::vec2(28.0, 24.0);
+
+/// [`more_button`] centered in the cell it is drawn in.
+pub fn more_button_centered(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    ui.add_space(((ui.available_width() - MORE_BUTTON.x) / 2.0).max(0.0));
+    more_button(ui, p)
+}
+
 /// A frameless "more actions" button: three dots drawn as circles, since the font's ellipsis
 /// glyph is too small to hit or see.
 pub fn more_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(MORE_BUTTON, egui::Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     if response.hovered() || open {
         ui.painter().rect_filled(rect, 6.0, p.hover());
@@ -873,6 +907,19 @@ pub fn number_field<N: egui::emath::Numeric>(
     width: f32,
     p: &Palette,
 ) -> egui::Response {
+    number_field_with(ui, value, range, speed, width, p, |drag| drag)
+}
+
+/// [`number_field`] with a say in how the [`egui::DragValue`] is set up (suffix, decimals, ...).
+pub fn number_field_with<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    speed: f64,
+    width: f32,
+    p: &Palette,
+    configure: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
+) -> egui::Response {
     ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.bg_fill = p.field();
@@ -882,7 +929,7 @@ pub fn number_field<N: egui::emath::Numeric>(
         w.hovered.bg_stroke = Stroke::new(1.0, p.tint(p.text, p.border, 0.25));
         ui.add_sized(
             egui::vec2(width, size::CONTROL),
-            egui::DragValue::new(value).range(range).speed(speed),
+            configure(egui::DragValue::new(value).range(range).speed(speed)),
         )
     })
     .inner

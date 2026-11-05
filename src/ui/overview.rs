@@ -252,7 +252,7 @@ pub fn cluster(
     }
     let Some(s) = view.overview.as_ref() else { return };
 
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         ui.columns(4, |cols| {
             let ok_or = |good: bool| if good { p.ok } else { p.warning };
             let ready = s.node_squares.iter().filter(|(ready, _)| *ready).count();
@@ -667,7 +667,7 @@ pub fn workloads(
         ("Jobs", "Job.batch"),
         ("Cron Jobs", "CronJob.batch"),
     ];
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    super::scroll_to_edge(ui, space::XL, |ui| {
         // Fixed-size cards in rows; a wrapped layout would stagger cards of different heights.
         let per_row = ((ui.available_width() + 12.0) / 262.0).floor().max(1.0) as usize;
         for row in kinds.chunks(per_row) {
