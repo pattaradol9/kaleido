@@ -12,6 +12,7 @@ use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns::{self, Cell, Ctx, SortKey};
 use crate::k8s::conn::{Connection, kind_key};
 use crate::k8s::kinds::{self, CRD_KEY};
+use crate::k8s::observe::Scope;
 use crate::k8s::portforward::Target;
 use crate::k8s::store::StoreState;
 use crate::k8s::util::{self, Health};
@@ -933,6 +934,26 @@ pub fn object_actions(conn: &Connection, key: &str, obj: &DynamicObject) -> Vec<
         if let Some(action) = forward_action(Target::Pod, &ns, &name, ports) {
             out.push(action);
         }
+        out.push(ObjAction::run(
+            "traffic",
+            "Capture traffic",
+            Icon::Pulse,
+            Action::CaptureTraffic(Scope::Pod {
+                namespace: ns.clone(),
+                name: name.clone(),
+            }),
+        ));
+    }
+    if matches!(key, "Deployment.apps" | "StatefulSet.apps" | "DaemonSet.apps") {
+        out.push(ObjAction::run(
+            "traffic",
+            "Capture traffic",
+            Icon::Pulse,
+            Action::CaptureTraffic(Scope::Workload {
+                namespace: ns.clone(),
+                name: name.clone(),
+            }),
+        ));
     }
     if key == "Service" {
         let ports: Vec<u16> = util::arr_at(obj, "/spec/ports")

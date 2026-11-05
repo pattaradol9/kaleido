@@ -467,42 +467,61 @@ fn terminal_tab(ui: &mut egui::Ui, t: &mut TerminalTab, settings: &Settings, p: 
 }
 
 fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f32, p: &Palette) {
-    // Two rows, the second wrapping, so narrow windows reflow the controls instead of overlapping them.
+    // Row 1: what is being read (left) and what to do with it (right). Row 2: how it streams.
     ui.horizontal(|ui| {
-        if l.containers.len() > 1 {
-            let current = l.query.container.clone();
-            super::select(ui, &current, 160.0, p, |ui| {
-                for c in &l.containers {
-                    ui.selectable_value(&mut l.query.container, c.clone(), c);
+        ui.spacing_mut().item_spacing.x = space::M;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if super::tool_button(ui, "Save…", p)
+                .on_hover_text("Save the loaded lines to ~/Downloads")
+                .clicked()
+            {
+                let lines: Vec<String> = l.stream.buffer.lock().unwrap().lines.iter().cloned().collect();
+                let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+                let path = dir.join(format!("{}-{}.log", l.query.pod, l.query.container));
+                match std::fs::write(&path, lines.join("\n")) {
+                    Ok(()) => {
+                        let _ = open::that_detached(&dir);
+                    }
+                    Err(e) => tracing::warn!("saving logs to {}: {e}", path.display()),
                 }
+            }
+            super::search_field(ui, &mut l.search, "Search logs", 240.0, p);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::M;
+                if l.containers.len() > 1 {
+                    let current = l.query.container.clone();
+                    super::select(ui, &current, 160.0, p, |ui| {
+                        for c in &l.containers {
+                            ui.selectable_value(&mut l.query.container, c.clone(), c);
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new(&l.query.container).color(p.muted));
+                }
+                let mut path = egui::text::LayoutJob::default();
+                let body = egui::TextStyle::Body.resolve(ui.style());
+                path.append(
+                    &format!("{}/", l.query.namespace),
+                    0.0,
+                    egui::TextFormat::simple(body.clone(), p.muted),
+                );
+                path.append(&l.query.pod, 0.0, egui::TextFormat::simple(body, p.text));
+                ui.add(egui::Label::new(path).truncate());
             });
-        } else {
-            ui.label(RichText::new(&l.query.container).color(p.muted));
-        }
-        ui.add(egui::Label::new(RichText::new(format!("{}/{}", l.query.namespace, l.query.pod)).strong()).truncate());
+        });
     });
+    ui.add_space(space::XS);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::L, space::XS);
         super::checkbox(ui, &mut l.query.follow, "Follow", p);
         super::checkbox(ui, &mut l.query.timestamps, "Timestamps", p);
         super::checkbox(ui, &mut l.query.previous, "Previous container", p);
         super::checkbox(ui, &mut l.wrap, "Wrap", p);
-        ui.label("Tail");
-        super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
-        super::search_field(ui, &mut l.search, "Search logs", 200.0, p);
-        if super::tool_button(ui, "Save…", p)
-            .on_hover_text("Save the loaded lines to ~/Downloads")
-            .clicked()
-        {
-            let lines: Vec<String> = l.stream.buffer.lock().unwrap().lines.iter().cloned().collect();
-            let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-            let path = dir.join(format!("{}-{}.log", l.query.pod, l.query.container));
-            match std::fs::write(&path, lines.join("\n")) {
-                Ok(()) => {
-                    let _ = open::that_detached(&dir);
-                }
-                Err(e) => tracing::warn!("saving logs to {}: {e}", path.display()),
-            }
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            ui.label(RichText::new("Tail").color(p.muted));
+            super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
+        });
     });
     if l.query != l.started {
         l.stream = LogStream::start(conn, l.query.clone(), ui.ctx().clone());

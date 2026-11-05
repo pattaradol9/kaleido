@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod catalog;
+pub mod charts;
 pub mod cluster;
 pub mod config_form;
 pub mod configure;
@@ -10,9 +11,11 @@ pub mod dock;
 pub mod glyph;
 pub mod helm;
 pub mod list;
+pub mod network;
 pub mod overview;
 pub mod palette;
 pub mod prefs;
+pub mod service_map;
 pub mod terminal;
 pub mod titlebar;
 pub mod toast;
@@ -409,51 +412,6 @@ pub fn link(ui: &mut egui::Ui, text: &str, p: &Palette) -> bool {
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
     .clicked()
-}
-
-/// A ring gauge with a big centre value and a caption under it, like Lens' cluster pie charts.
-pub fn ring(ui: &mut egui::Ui, fraction: f32, color: Color32, value: &str, caption: &str, p: &Palette) {
-    let size = 116.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size + 22.0), egui::Sense::hover());
-    let center = egui::pos2(rect.center().x, rect.top() + size / 2.0);
-    let radius = size / 2.0 - 8.0;
-    let painter = ui.painter();
-    let arc = |from: f32, to: f32| -> Vec<egui::Pos2> {
-        let steps = 64;
-        (0..=steps)
-            .map(|i| {
-                let a = from + (to - from) * i as f32 / steps as f32;
-                center + radius * egui::vec2(a.cos(), a.sin())
-            })
-            .collect()
-    };
-    let start = -std::f32::consts::FRAC_PI_2;
-    let full = std::f32::consts::TAU;
-    painter.add(egui::Shape::line(
-        arc(start, start + full),
-        Stroke::new(10.0, p.tint(p.text, p.card, 0.08)),
-    ));
-    let f = fraction.clamp(0.0, 1.0);
-    if f > 0.0 {
-        painter.add(egui::Shape::line(
-            arc(start, start + full * f),
-            Stroke::new(10.0, color),
-        ));
-    }
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        value,
-        egui::FontId::proportional(19.0),
-        p.text,
-    );
-    painter.text(
-        egui::pos2(center.x, rect.bottom() - 8.0),
-        egui::Align2::CENTER_CENTER,
-        caption,
-        egui::FontId::proportional(12.0),
-        p.muted,
-    );
 }
 
 /// An underlined tab, used for drawer and page tabs.

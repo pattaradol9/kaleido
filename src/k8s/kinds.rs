@@ -10,6 +10,7 @@ pub enum Page {
     /// A resource list for the kind with this [`super::conn::kind_key`].
     Kind(String),
     PortForwards,
+    Traffic,
     HelmCharts,
     HelmReleases,
 }
@@ -91,6 +92,7 @@ pub fn sidebar() -> Vec<Section> {
                 Kind("Ingress Classes", "IngressClass.networking.k8s.io"),
                 Kind("Network Policies", "NetworkPolicy.networking.k8s.io"),
                 P("Port Forwarding", Page::PortForwards),
+                P("Traffic", Page::Traffic),
             ],
         },
         Section {

@@ -90,6 +90,7 @@ pub fn show(
             Page::WorkloadsOverview => super::overview::workloads(ui, view, &conn, p, actions),
             Page::Kind(key) => super::list::show(ui, view, &conn, &key, p, actions),
             Page::PortForwards => super::overview::forwards(ui, &view.entry.id, forwards, p, actions),
+            Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
         });
@@ -555,6 +556,7 @@ fn page_location(page: &Page) -> (String, String) {
         Page::ClusterOverview => fixed("Cluster", "Overview"),
         Page::WorkloadsOverview => fixed("Workloads", "Overview"),
         Page::PortForwards => fixed("Network", "Port Forwarding"),
+        Page::Traffic => fixed("Network", "Traffic"),
         Page::HelmCharts => fixed("Helm", "Charts"),
         Page::HelmReleases => fixed("Helm", "Releases"),
         Page::Kind(key) => (kinds::section_of(page).to_string(), kinds::title_for(key)),
@@ -612,14 +614,17 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                     {
                         actions.push(Action::OpenTerminal);
                     }
-                    let searchable = matches!(view.page, Page::Kind(_) | Page::HelmReleases | Page::HelmCharts);
+                    let searchable = matches!(
+                        view.page,
+                        Page::Kind(_) | Page::HelmReleases | Page::HelmCharts | Page::Traffic
+                    );
                     if searchable {
                         let width = if narrow { 150.0 } else { 240.0 };
                         super::search_field(ui, &mut view.search, "Filter by name or label", width, p);
                     }
                     let namespaced = match &view.page {
                         Page::Kind(key) => conn.resource(key).is_some_and(|r| r.namespaced),
-                        Page::WorkloadsOverview | Page::HelmReleases => true,
+                        Page::WorkloadsOverview | Page::HelmReleases | Page::Traffic => true,
                         _ => false,
                     };
                     if namespaced {

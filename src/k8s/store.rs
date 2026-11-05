@@ -92,6 +92,16 @@ fn key(obj: &DynamicObject) -> Key {
     )
 }
 
+/// How long to wait for more changes before redrawing for one.
+const REPAINT_DELAY: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Drops what the app never shows, which is a large part of what the API sends: the field
+/// ownership records.
+fn slim(mut obj: DynamicObject) -> DynamicObject {
+    obj.metadata.managed_fields = None;
+    obj
+}
+
 async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::Context) {
     let mut stream = watcher(api, watcher::Config::default()).default_backoff().boxed();
     // Objects of an in-progress relist; swapped in at InitDone so the view never sees half a list.
@@ -102,7 +112,7 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
         match event {
             Ok(watcher::Event::Init) => pending.clear(),
             Ok(watcher::Event::InitApply(obj)) => {
-                pending.insert(key(&obj), Arc::new(obj));
+                pending.insert(key(&obj), Arc::new(slim(obj)));
                 continue;
             }
             Ok(watcher::Event::InitDone) => {
@@ -110,7 +120,7 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
                 snap.state = StoreState::Ready;
             }
             Ok(watcher::Event::Apply(obj)) => {
-                snap.items.insert(key(&obj), Arc::new(obj));
+                snap.items.insert(key(&obj), Arc::new(slim(obj)));
                 snap.state = StoreState::Ready;
             }
             Ok(watcher::Event::Delete(obj)) => {
@@ -122,7 +132,8 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
         }
         snap.revision += 1;
         drop(snap);
-        ctx.request_repaint();
+        // A busy cluster sends many events a second; one repaint covers a burst of them.
+        ctx.request_repaint_after(REPAINT_DELAY);
     }
 }
 
@@ -132,5 +143,29 @@ fn describe_error(err: &watcher::Error) -> String {
         format!("Access denied: {text}")
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slim_drops_field_ownership_and_keeps_the_rest() {
+        let obj: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {
+                "name": "c", "namespace": "n", "labels": {"a": "b"},
+                "managedFields": [{"manager": "kubectl", "operation": "Apply", "fieldsV1": {"f:data": {}}}]
+            },
+            "data": {"k": "v"}
+        }))
+        .unwrap();
+        assert!(obj.metadata.managed_fields.is_some());
+        let slim = slim(obj);
+        assert!(slim.metadata.managed_fields.is_none());
+        assert_eq!(slim.metadata.name.as_deref(), Some("c"));
+        assert_eq!(slim.metadata.labels.as_ref().map(|l| l.len()), Some(1));
+        assert_eq!(slim.data["data"]["k"], "v");
     }
 }

@@ -15,6 +15,7 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Actions | Edit YAML (replace guarded by resourceVersion), create from templates or multi-document YAML, delete, scale, rollout restart, cordon, uncordon and drain, CronJob trigger and suspend. Destructive actions ask for confirmation. |
 | Dock | Pod shell (bash, falling back to sh), local terminal with `KUBECONFIG` set to the cluster's context, pod logs (follow, timestamps, previous container, search, wrap, save; 500-line tail as in Lens) and YAML editors as tabs. |
 | Port forwarding | Pod and service ports (services resolve `targetPort` to a ready pod), with a list page, open in browser and stop. |
+| Traffic | Network > Traffic installs a small agent on every node, from the app, and shows the HTTP, gRPC, database (Redis, PostgreSQL, MySQL) and DNS traffic between pods live: who called whom (pods and services by name), status, latency, headers and bodies, with filters, a service map, per-pod capture and pcap export. Uninstalling deletes one namespace. See [Traffic capture](#traffic-capture). |
 | Helm | Releases: values (edit and upgrade), history and rollback, notes, manifest, uninstall. Charts: repo add and remove, search, README, versions, install. Works with Helm 3 and 4. |
 | Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events. |
 | Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Font size (9 to 20 pt, 12 by default) scales text and controls together: pick it in Preferences or press Ctrl/Cmd and + or -, and 0 to reset. Pick one from the gallery in Preferences (its Resource usage page graphs the app's own memory and CPU and counts what it holds for your clusters), or type "theme" in the command palette, which previews each theme as you move through the list. |
@@ -43,11 +44,87 @@ needed inside the terminal. The window reopens where and how large it was left, 
 fontconfig (or in the system and user font folders on Windows and macOS) is used as a fallback, so
 shell prompts with powerline glyphs render in the terminal.
 
+## Traffic capture
+
+The page lives under Network > Traffic. A desktop app can't see packets inside the cluster, so Kaleido
+ships its own agent (`crates/agent`, a static Rust binary in a 1 MB image) and installs it for you.
+
+- **Map** (the Map tab) draws the same traffic as a service map: a box per workload (a Deployment or
+  StatefulSet, not each pod; a service is drawn as the workload behind it), and a line for the requests
+  one sent another, thicker for more of them and coloured by how many failed. Hover a line for its
+  count, errors, average and p95 latency; click it to list just those requests, or click a box to focus
+  on it. DNS lookups are left out unless you tick "Include DNS lookups". It is built in the app from the
+  rows already captured, so it needs nothing more from the agent.
+- **Install** creates the `kaleido-observe` namespace and a DaemonSet that runs on every Linux node. It
+  uses the node's network (`hostNetwork`) with only the `NET_RAW` capability, a read-only filesystem,
+  and no service account token. The namespace is labelled `pod-security.kubernetes.io/enforce:
+  privileged`, which host networking requires. **Uninstall** deletes that namespace and nothing else.
+- **Capture** only runs while you have the page's capture switched on. The app reaches each agent through
+  a port-forward, so nothing is exposed on the network and your kubeconfig's permissions apply. When the
+  last client hangs up, the agent stops reading packets.
+- **What it reads:** HTTP/1.x and cleartext HTTP/2 (so gRPC too, with its service, method and
+  `grpc-status`), each request paired with its response; **database commands** for Redis, PostgreSQL and
+  MySQL/MariaDB, each with its result and timing; and DNS lookups. It reads the node's pod-facing
+  interfaces (`veth*`, `cali*`, `lxc*`, `eni*` and so on). Authorization, Cookie and similar header values
+  are replaced with `[redacted]` unless you turn that off when installing. HTTP bodies are cut at 16 KiB.
+  For databases the same switch decides whether literals stay in the statement: with it on, SQL shows
+  `WHERE name = ?` and Redis shows only the command and key (`SET session:1 ?`); `AUTH` arguments and
+  database passwords are never shown either way.
+- **Scope:** pods and workloads (Deployment, StatefulSet, DaemonSet) have a **Capture traffic** action in
+  their menu and drawer. It opens the Traffic page limited to that pod, or to that workload and the
+  services in front of it, and the agents filter at the source, so a scoped capture sends very little.
+  The addresses are fixed when the capture starts, so a pod that restarts needs a new capture.
+- **pcap:** the `pcap` button records the raw packets the agents see to a file you can open in Wireshark
+  (link type raw IP; packets from all nodes go into the one file). It follows the scope, and a packet seen
+  on two interfaces of a node appears twice, as it would in a capture on the node itself. Unlike the
+  events, the packets are not redacted.
+- **TLS (opt in):** tick "Also read TLS traffic" when installing. The agent then hooks OpenSSL's
+  `SSL_write` and `SSL_read` with eBPF (an uprobe program in `crates/agent/bpf`, loaded with `aya`), so it
+  reads requests and queries before they are encrypted and after they are decrypted, inside the
+  processes that make them. It finds `libssl` in every container on the node (and binaries that carry
+  OpenSSL, like Node) and hooks each once. Such rows show `https://` and "TLS, read inside the process".
+  It costs privileges, which is why it is off by default: the agents get the host's PID namespace and the
+  `BPF`, `PERFMON`, `SYS_PTRACE` and `SYS_ADMIN` capabilities (attaching a probe to a file in another
+  container needed `SYS_ADMIN` on the kernels tried), with seccomp unconfined. It needs Linux 5.8+.
+  Programs that don't use OpenSSL stay encrypted: Go (`crypto/tls`), Java, and Envoy (BoringSSL); for
+  Istio use the sidecar option below. Only IPv4 connections are followed, and
+  a single `SSL_write`/`SSL_read` call keeps its first 16 KiB, the rest is skipped (HTTP bodies are cut
+  at 16 KiB anyway).
+- **Service mesh (opt in, Istio):** tick "Also read inside pods with an Istio sidecar". With Istio, an
+  application talks to its own Envoy over the pod's loopback in plaintext, and only Envoy to Envoy is
+  mTLS, so the node's interfaces (and the OpenSSL hooks, since Envoy uses BoringSSL) never see the
+  content. The agent instead steps into the network namespace of every pod that runs `envoy`
+  (`setns`, one reader thread per pod, only the loopback) and reads the plaintext there:
+  - the application's **outgoing** calls, on their way to the sidecar. The kernel rewrites the reply's
+    source back to what the application dialled, so the agent pairs the reply with its request and
+    reports the real destination (the service), not `127.0.0.1:15001`;
+  - the sidecar's **incoming** calls to the application. The caller is named by the service account
+    in the `x-forwarded-client-cert` header the sidecar adds, which resolves to a workload when only
+    one workload runs as that account.
+  A call between two meshed workloads is seen from both pods, so by default only the callee's view is
+  listed ("Both sidecar views" shows the two). Needs the host's PID namespace and `SYS_ADMIN` and
+  `SYS_PTRACE`. It covers HTTP, gRPC and the database protocols in IPv4; an outgoing non-HTTP call
+  shows what the application dialled only once a reply has been seen. Linkerd and Istio ambient mode
+  are not covered.
+- **Not yet:** other database protocols, and TLS from programs that don't use OpenSSL and aren't behind
+  an Istio sidecar (Go, Java). Connections already
+  open when the capture started are picked up at their next new connection; for HTTP/2, PostgreSQL and
+  MySQL that means one seen from its first bytes, because header compression, framing and login can't be
+  decoded halfway. A PostgreSQL or MySQL connection that upgrades to TLS is dropped (unless TLS decryption
+  reads it), as is MySQL with compression.
+- **Image:** `ghcr.io/pattaradol9/kaleido-agent:<version>`, where the version is `AGENT_VERSION` in
+  `crates/proto`. Push a tag such as `agent-v0.1.0` (or run the `agent` workflow) to build and publish
+  it, then make the package public once so clusters can pull it without a secret. Clusters without
+  internet can mirror it and set the image in Preferences > Traffic. To build it locally:
+  `docker build -f crates/agent/Dockerfile -t kaleido-agent .`
+- `crates/proto` is the wire format (one JSON object per line over the port-forward) shared by the
+  agent and the app. Bump `AGENT_VERSION` only together with a new agent image.
+
 ## Checks
 
 ```bash
-cargo test                                         # pod status, quantities, JSONPath, helm parsing, palette,
-                                                   # and the UI tests below
+cargo test --workspace                             # pod status, quantities, JSONPath, helm parsing, palette,
+                                                   # the traffic agent, and the UI tests below
 cargo test --test ui                               # UI on the demo cluster: screenshots at 1024, 1440 and
                                                    # 1920 wide, plus clicks, typing and window resizing
 UPDATE_SNAPSHOTS=1 cargo test --test ui            # accept new screenshots after an intended change
@@ -55,6 +132,10 @@ cargo run --example pods -- <context>              # print pod status lines to d
 cargo run --example smoke -- <context>             # read-only end-to-end check of the cluster layer
 cargo run --example smoke -- <context> --write     # also create/scale/edit/exec/port-forward/delete
                                                    # in a kaleido-smoke namespace: disposable clusters only
+cargo run --example traffic -- <context> --write  # install the traffic agent, capture real requests between
+                                                   # two pods, uninstall: disposable clusters only
+                                                   # (add --tls for OpenSSL decryption, or --istio on a
+                                                   # cluster with Istio for the sidecar capture)
 cargo run --example glyphs                         # list UI glyphs egui's fonts cannot draw
 ```
 
@@ -88,6 +169,9 @@ Windows executables.
 
 - `src/k8s/`: cluster connection and discovery (`conn`), watch-backed stores (`store`), the navigation
   model (`kinds`), table columns (`columns`), write operations (`ops`), logs, port forwarding and Helm.
+- `src/k8s/observe.rs`, `src/ui/network.rs` and `src/ui/service_map.rs`: installing the traffic agent, the
+  Traffic page, and the service map (graph building, layout and drawing).
+  `crates/agent` is the agent itself and `crates/proto` the wire format it shares with the app.
 - `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
 - `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
   command palette and preferences. `src/ui/mod.rs` holds the shared widgets and the spacing,

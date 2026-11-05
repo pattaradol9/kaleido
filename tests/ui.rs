@@ -141,6 +141,36 @@ fn drawer_shows_every_action_as_an_icon() {
     );
 }
 
+/// A workload that reads config maps and secrets gets a tab for each, and one that reads none does not.
+#[test]
+fn workload_drawer_has_config_map_and_secret_tabs_when_used() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+    assert!(h.query_all_by_label("ConfigMaps (2)").next().is_some());
+    assert!(h.query_all_by_label("Secrets (2)").next().is_some());
+
+    h.get_by_label("ConfigMaps (2)").click();
+    settle(&mut h);
+    for name in ["api-gateway-config", "storefront-env"] {
+        assert!(h.query_all_by_label(name).next().is_some(), "no config map {name}");
+    }
+    h.snapshot("deployment_config_maps_tab");
+
+    h.get_by_label("Secrets (2)").click();
+    settle(&mut h);
+    for name in ["api-tls", "registry-pull"] {
+        assert!(h.query_all_by_label(name).next().is_some(), "no secret {name}");
+    }
+    assert!(h.query_all_by_label("Show").next().is_some(), "values start hidden");
+    h.snapshot("deployment_secrets_tab");
+
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "storefront");
+    assert!(h.query_all_by_label_contains("ConfigMaps (").next().is_none());
+    assert!(h.query_all_by_label_contains("Secrets (").next().is_none());
+}
+
 at_sizes!(configure, |h| {
     go(&mut h, Page::Kind("Deployment.apps".into()));
     open_details(&mut h, "Deployment.apps", "api-gateway");
@@ -750,4 +780,249 @@ fn preferences_about_checks_for_updates() {
     h.state_mut().update = State::UpToDate;
     settle(&mut h);
     assert!(h.query_all_by_label("Check again").next().is_some());
+}
+
+at_sizes!(traffic, |h| {
+    go(&mut h, Page::Traffic);
+});
+
+#[test]
+fn traffic_detail_shows_headers_and_body() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    // The newest exchange in the demo capture is a PUT with a JSON body both ways.
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.network.select_first();
+    // The drawer slides in over a few frames.
+    for _ in 0..30 {
+        h.step();
+    }
+    h.snapshot("traffic_detail");
+    for label in ["Request", "Latency", "Authorization"] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "the detail drawer has no {label:?}"
+        );
+    }
+}
+
+fn traffic_rows(h: &Harness<'_, App>) -> usize {
+    h.state()
+        .clusters
+        .get(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .network
+        .rows_shown()
+}
+
+#[test]
+fn traffic_filters_narrow_the_rows() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    let all = traffic_rows(&h);
+    assert!(all >= 8, "the demo cluster has captured traffic: {all}");
+
+    // Errors only keeps the 5xx, the 404 and the NXDOMAIN lookup.
+    h.get_by_label("Errors only").click();
+    settle(&mut h);
+    let errors = traffic_rows(&h);
+    assert!(errors > 0 && errors < all, "{errors} of {all}");
+
+    h.get_by_label("Errors only").click();
+    settle(&mut h);
+    assert_eq!(traffic_rows(&h), all);
+
+    // The page search matches paths.
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.search = "/v1/cart".into();
+    settle(&mut h);
+    let cart = traffic_rows(&h);
+    assert!(cart > 0 && cart < all, "{cart} of {all}");
+}
+
+#[test]
+fn traffic_lists_database_queries_with_their_statements() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    for text in ["SELECT id, total FROM orders", "INSERT INTO orders"] {
+        assert!(
+            h.query_all_by_label_contains(text).next().is_some(),
+            "no row for {text:?}"
+        );
+    }
+    // The search matches the protocol and the database's name: the three queries and nothing else.
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.search = "postgres".into();
+    settle(&mut h);
+    assert_eq!(traffic_rows(&h), 3);
+
+    // A failed statement counts as an error.
+    h.get_by_label("Errors only").click();
+    settle(&mut h);
+    assert_eq!(traffic_rows(&h), 1);
+}
+
+#[test]
+fn traffic_lists_grpc_calls_by_service_and_method() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    assert!(
+        h.query_all_by_label_contains("shop.checkout.v1.Checkout/PlaceOrder")
+            .next()
+            .is_some(),
+        "the gRPC call is listed under its service and method"
+    );
+    // gRPC failures count as errors even though the HTTP status is 200.
+    let all = traffic_rows(&h);
+    h.get_by_label("Errors only").click();
+    settle(&mut h);
+    assert!(
+        h.query_all_by_label_contains("shop.checkout.v1.Checkout/GetQuote")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("shop.checkout.v1.Checkout/PlaceOrder")
+            .next()
+            .is_none()
+    );
+    assert!(traffic_rows(&h) < all);
+}
+
+#[test]
+fn traffic_map_draws_workloads_and_their_calls() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .network
+        .show_map();
+    settle(&mut h);
+    let size = |h: &Harness<'_, App>| {
+        h.state()
+            .clusters
+            .get(kaleido::demo::CLUSTER_ID)
+            .expect("demo view")
+            .network
+            .map_size()
+            .expect("the map was built")
+    };
+    // storefront and api-gateway (also reached through its service), checkout, and the database
+    // checkout queries.
+    let (nodes, edges) = size(&h);
+    assert_eq!(
+        (nodes, edges),
+        (4, 3),
+        "pods and services collapse into their workloads"
+    );
+    h.snapshot("traffic_map");
+
+    // DNS lookups add the cluster's DNS and a line from each caller.
+    h.get_by_label("Include DNS lookups").click();
+    settle(&mut h);
+    let (with_dns_nodes, with_dns_edges) = size(&h);
+    assert!(
+        with_dns_nodes > nodes && with_dns_edges > edges,
+        "{with_dns_nodes} boxes, {with_dns_edges} lines"
+    );
+}
+
+#[test]
+fn traffic_names_the_caller_of_a_call_that_came_through_a_sidecar() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    // The sidecar hands the call to the gateway from 127.0.0.6; the service account its
+    // certificate names (storefront) says who it was.
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.search = "limit=50".into();
+    settle(&mut h);
+    assert_eq!(traffic_rows(&h), 1);
+    assert!(
+        h.query_all_by_label_contains("127.0.0.6").next().is_none(),
+        "the sidecar's address isn't shown as the caller"
+    );
+    // And on the map it is one line from storefront, not from an address nobody knows.
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.search.clear();
+    view.network.show_map();
+    settle(&mut h);
+    let view = h.state().clusters.get(kaleido::demo::CLUSTER_ID).expect("demo view");
+    let (nodes, _) = view.network.map_size().expect("the map was built");
+    assert_eq!(
+        nodes, 4,
+        "storefront, api-gateway, checkout and the database: no 127.0.0.6 box"
+    );
+}
+
+#[test]
+fn traffic_offers_to_install_the_agent() {
+    use kaleido::k8s::observe::Status;
+    use kaleido::ui::network::NetworkState;
+    let mut h = harness(1440.0, 900.0);
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.network = NetworkState::fixed(Status::absent(), None);
+    go(&mut h, Page::Traffic);
+    for label in [
+        "Capture network traffic",
+        "Install agent",
+        "Also read TLS traffic (OpenSSL), with extra privileges",
+        "Also read inside pods with an Istio sidecar, with extra privileges",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "the install card has no {label:?}"
+        );
+    }
+    h.snapshot("traffic_install");
+}
+
+#[test]
+fn traffic_waits_for_a_capture_to_start() {
+    use kaleido::k8s::observe::Status;
+    use kaleido::ui::network::NetworkState;
+    let mut h = harness(1440.0, 900.0);
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    let status = Status {
+        installed: true,
+        desired: 3,
+        ready: 3,
+        image: kaleido_observe_proto::default_image(),
+        tls: false,
+        mesh: false,
+    };
+    view.network = NetworkState::fixed(status, None);
+    go(&mut h, Page::Traffic);
+    assert!(h.query_all_by_label_contains("Start capture").next().is_some());
+    assert!(h.query_all_by_label_contains("Uninstall").next().is_some());
+    h.snapshot("traffic_idle");
 }

@@ -1,0 +1,5 @@
+# Packages prebuilt static binaries; `dist/linux/<arch>/kaleido-agent` is filled in by CI.
+FROM scratch
+ARG TARGETARCH
+COPY dist/linux/${TARGETARCH}/kaleido-agent /kaleido-agent
+ENTRYPOINT ["/kaleido-agent"]

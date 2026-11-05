@@ -14,6 +14,7 @@ use crate::app::{Action, ClusterView, ObjRef};
 use crate::k8s::columns;
 use crate::k8s::conn::Connection;
 use crate::k8s::portforward::{Forward, Target};
+use crate::k8s::refs::{self, Reference};
 use crate::k8s::util::{self, Health, arr_at, str_at, varr, vi64, vstr};
 use crate::theme::Palette;
 
@@ -23,6 +24,10 @@ pub enum Tab {
     Overview,
     /// The form for workloads; see [`super::configure`].
     Configure,
+    /// The config maps a workload's pods read; shown only when there are some.
+    ConfigMaps,
+    /// The secrets a workload's pods read; shown only when there are some.
+    Secrets,
     Yaml,
 }
 
@@ -108,7 +113,11 @@ pub fn shell(ctx: &egui::Context, area: egui::Rect, id: egui::Id, p: &Palette, a
         .data_mut(|d| d.get_persisted::<f32>(width_id))
         .unwrap_or((area.width() * 0.5).clamp(480.0, 720.0))
         .clamp(MIN_WIDTH, max);
-    let rect = egui::Rect::from_min_max(egui::pos2(area.right() - width, area.top()), area.max);
+    let slide = slide_in(ctx, id);
+    // Slides in from the window's right edge: the panel and its shadow start entirely off screen.
+    let offset = (1.0 - slide) * (width + SHADOW_REACH);
+    let rect = egui::Rect::from_min_max(egui::pos2(area.right() - width, area.top()), area.max)
+        .translate(egui::vec2(offset, 0.0));
 
     egui::Area::new(id)
         .order(egui::Order::Middle)
@@ -152,6 +161,29 @@ pub fn shell(ctx: &egui::Context, area: egui::Rect, id: egui::Id, p: &Palette, a
         });
 }
 
+/// How far the drawer's shadow reaches to its left.
+const SHADOW_REACH: f32 = 32.0;
+
+/// How long a drawer takes to slide in.
+const SLIDE_SECS: f32 = 0.24;
+
+/// How far a drawer has slid in, from 0 (off screen) to 1 (in place). The slide starts the frame
+/// after the drawer was not drawn, and does not replay while it stays open.
+fn slide_in(ctx: &egui::Context, id: egui::Id) -> f32 {
+    let seen = id.with("last-frame");
+    let frame = ctx.cumulative_frame_nr();
+    let was_open = ctx
+        .data(|d| d.get_temp::<u64>(seen))
+        .is_some_and(|last| frame.saturating_sub(last) <= 1);
+    ctx.data_mut(|d| d.insert_temp(seen, frame));
+    let anim = id.with("slide");
+    if !was_open {
+        // Start again from the closed position.
+        ctx.animate_bool_with_time_and_easing(anim, false, 0.0, egui::emath::easing::cubic_in_out);
+    }
+    ctx.animate_bool_with_time_and_easing(anim, true, SLIDE_SECS, egui::emath::easing::cubic_in_out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn contents(
     ui: &mut egui::Ui,
@@ -164,7 +196,12 @@ fn contents(
     actions: &mut Vec<Action>,
 ) {
     let configurable = super::configure::supports(conn, &target.key);
-    if !configurable && view.details_view.tab == Tab::Configure {
+    let refs = obj.as_deref().map(refs::references).unwrap_or_default();
+    let tab = view.details_view.tab;
+    if (!configurable && tab == Tab::Configure)
+        || (refs.config_maps.is_empty() && tab == Tab::ConfigMaps)
+        || (refs.secrets.is_empty() && tab == Tab::Secrets)
+    {
         view.details_view.tab = Tab::Overview;
     }
     header(
@@ -192,9 +229,17 @@ fn contents(
     ui.horizontal(|ui| {
         ui.add_space(PAD - space::S);
         ui.spacing_mut().item_spacing.x = 0.0;
-        let mut tabs = vec![(Tab::Overview, "Overview")];
+        let mut tabs: Vec<(Tab, &str)> = vec![(Tab::Overview, "Overview")];
         if configurable {
             tabs.push((Tab::Configure, "Configure"));
+        }
+        let config_maps = format!("ConfigMaps ({})", refs.config_maps.len());
+        let secrets = format!("Secrets ({})", refs.secrets.len());
+        if !refs.config_maps.is_empty() {
+            tabs.push((Tab::ConfigMaps, &config_maps));
+        }
+        if !refs.secrets.is_empty() {
+            tabs.push((Tab::Secrets, &secrets));
         }
         tabs.push((Tab::Yaml, "YAML"));
         for (tab, label) in tabs {
@@ -253,6 +298,8 @@ fn contents(
                     events(ui, conn, &obj, p);
                 }
                 Tab::Configure => {}
+                Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
+                Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
                 Tab::Yaml => {
                     let mut yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| &i.resource));
                     ui.add(
@@ -1761,11 +1808,22 @@ fn secret(ui: &mut egui::Ui, view: &mut ClusterView, obj: &DynamicObject, p: &Pa
         return;
     };
     section(ui, &format!("Data  ·  {}", data.len()), p);
-    let revealed = &mut view.details_view.revealed;
+    secret_data(ui, &mut view.details_view.revealed, "", data, p);
+}
+
+/// A secret's keys, each hidden until its Show button is pressed. `scope` keeps the keys of one
+/// secret apart from another's in the set of shown values.
+fn secret_data(
+    ui: &mut egui::Ui,
+    revealed: &mut BTreeSet<String>,
+    scope: &str,
+    data: &serde_json::Map<String, Value>,
+    p: &Palette,
+) {
     let items: Vec<(String, Option<String>)> = data
         .iter()
         .map(|(k, v)| {
-            let shown = revealed.contains(k).then(|| {
+            let shown = revealed.contains(&format!("{scope}{k}")).then(|| {
                 base64::engine::general_purpose::STANDARD
                     .decode(v.as_str().unwrap_or_default())
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -1775,15 +1833,121 @@ fn secret(ui: &mut egui::Ui, view: &mut ClusterView, obj: &DynamicObject, p: &Pa
         })
         .collect();
     data_card(ui, p, items.into_iter(), |ui, key| {
-        let shown = revealed.contains(key);
+        let id = format!("{scope}{key}");
+        let shown = revealed.contains(&id);
         if super::small_button(ui, if shown { "Hide" } else { "Show" }, p).clicked() {
             if shown {
-                revealed.remove(key);
+                revealed.remove(&id);
             } else {
-                revealed.insert(key.to_string());
+                revealed.insert(id);
             }
         }
     });
+}
+
+/// The config maps a workload reads, each with how it is used and what it holds.
+fn used_config_maps(
+    ui: &mut egui::Ui,
+    conn: &Connection,
+    obj: &DynamicObject,
+    refs: &[Reference],
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    for r in refs {
+        used_object(ui, conn, "ConfigMap", obj, r, p, actions, |ui, found| {
+            let data = util::get(found, "/data").and_then(Value::as_object);
+            let binary = util::get(found, "/binaryData")
+                .and_then(Value::as_object)
+                .map_or(0, |m| m.len());
+            match data {
+                Some(data) if !data.is_empty() => data_card(
+                    ui,
+                    p,
+                    data.iter()
+                        .map(|(k, v)| (k.clone(), Some(v.as_str().unwrap_or_default().to_string()))),
+                    |_, _| {},
+                ),
+                _ => {
+                    ui.label(RichText::new("No text data").color(p.muted));
+                }
+            }
+            if binary > 0 {
+                ui.add_space(space::XS);
+                ui.label(
+                    RichText::new(format!("and {binary} binary value(s)"))
+                        .color(p.muted)
+                        .size(12.0),
+                );
+            }
+        });
+    }
+}
+
+/// The secrets a workload reads. Values stay hidden until shown, one by one.
+fn used_secrets(
+    ui: &mut egui::Ui,
+    view: &mut ClusterView,
+    conn: &Connection,
+    obj: &DynamicObject,
+    refs: &[Reference],
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let revealed = &mut view.details_view.revealed;
+    for r in refs {
+        let scope = format!("{}/", r.name);
+        used_object(ui, conn, "Secret", obj, r, p, actions, |ui, found| {
+            match util::get(found, "/data").and_then(Value::as_object) {
+                Some(data) if !data.is_empty() => secret_data(ui, revealed, &scope, data, p),
+                _ => {
+                    ui.label(RichText::new("No data").color(p.muted));
+                }
+            }
+        });
+    }
+}
+
+/// One referenced object: its name (a link to open it), how the workload uses it, then `body`
+/// with the object itself, or a note when it is missing.
+#[allow(clippy::too_many_arguments)]
+fn used_object(
+    ui: &mut egui::Ui,
+    conn: &Connection,
+    key: &str,
+    owner: &DynamicObject,
+    r: &Reference,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+    body: impl FnOnce(&mut egui::Ui, &DynamicObject),
+) {
+    let namespace = util::namespace(owner);
+    ui.add_space(space::L);
+    let heading = RichText::new(&r.name).monospace().strong().color(p.accent);
+    if ui
+        .add(egui::Label::new(heading).sense(egui::Sense::click()).truncate())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        actions.push(Action::Select(ObjRef::new(key, namespace, &r.name)));
+    }
+    chips(ui, r.uses.iter().map(String::as_str), p.muted);
+    ui.add_space(space::S);
+    let store = conn.store(key);
+    match store.as_ref().and_then(|s| s.get(namespace, &r.name)) {
+        Some(found) => body(ui, &found),
+        None => {
+            let loading = store
+                .as_ref()
+                .is_some_and(|s| s.read().state == crate::k8s::store::StoreState::Loading);
+            let note = if loading {
+                "Loading…".to_string()
+            } else {
+                format!("Not found in {namespace}")
+            };
+            ui.label(RichText::new(note).color(if loading { p.muted } else { p.warning }));
+        }
+    }
 }
 
 /// An Ingress's backend as `service:port`, or the resource it points at.
@@ -2143,5 +2307,70 @@ fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette
                 ui.add(egui::Label::new(str_at(e, "/message")).wrap());
             });
         ui.add_space(space::XS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one frame `dt` seconds after the previous one, and reads the slide if the drawer is open.
+    struct Frames {
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    impl Frames {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, open: bool) -> Option<f32> {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let mut slide = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                if open {
+                    slide = Some(slide_in(ui.ctx(), egui::Id::new("drawer")));
+                }
+            });
+            output.textures_delta.clear();
+            slide
+        }
+    }
+
+    #[test]
+    fn the_drawer_slides_in_from_off_screen_and_then_stays() {
+        let mut f = Frames::new();
+        let first = f.frame(true).unwrap();
+        assert!(first < 0.05, "starts off screen, was {first}");
+        let mut last = first;
+        for _ in 0..10 {
+            let now = f.frame(true).unwrap();
+            assert!(now >= last, "never moves back");
+            last = now;
+        }
+        assert_eq!(last, 1.0, "ends in place");
+        assert_eq!(f.frame(true), Some(1.0), "does not replay while open");
+    }
+
+    #[test]
+    fn it_slides_in_again_after_being_closed() {
+        let mut f = Frames::new();
+        for _ in 0..10 {
+            f.frame(true);
+        }
+        assert_eq!(f.frame(true), Some(1.0));
+        f.frame(false);
+        f.frame(false);
+        assert!(f.frame(true).unwrap() < 0.05);
+        let mid = f.frame(true).unwrap();
+        assert!(mid > 0.0 && mid < 1.0, "part way after one frame, was {mid}");
     }
 }

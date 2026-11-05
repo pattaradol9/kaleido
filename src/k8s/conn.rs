@@ -1,6 +1,6 @@
 //! A connected cluster: API client, discovered resource kinds, live stores and metrics.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -49,12 +49,25 @@ pub struct Usage {
     pub memory: f64,
 }
 
+/// Samples of cluster-wide usage kept for the overview graphs.
+pub const METRICS_HISTORY: usize = 120;
+
+/// Every how many polls the figures of all pods are fetched along with the nodes'.
+const POD_METRICS_EVERY: u64 = 4;
+
+/// How often metrics-server is asked for fresh figures.
+pub const METRICS_INTERVAL: Duration = Duration::from_secs(15);
+
 #[derive(Default)]
 pub struct Metrics {
+    /// Usage summed over all nodes at each poll, oldest first, one every [`METRICS_INTERVAL`].
+    pub history: VecDeque<Usage>,
     pub available: Option<bool>,
     pub pods: HashMap<(String, String), Usage>,
     pub nodes: HashMap<String, Usage>,
     pub updated: Option<jiff::Timestamp>,
+    /// Bumped on every poll, so views can tell when their figures are out of date.
+    pub revision: u64,
 }
 
 pub struct Connection {
@@ -211,7 +224,7 @@ impl Connection {
             .unwrap_or_default()
     }
 
-    /// Starts polling metrics-server every 30 seconds, if not already running.
+    /// Starts polling metrics-server every [`METRICS_INTERVAL`], if not already running.
     pub fn ensure_metrics(&self) {
         let mut task = self.metrics_task.lock().unwrap();
         if task.is_some() || self.offline {
@@ -233,17 +246,27 @@ impl Connection {
                 metrics.write().unwrap().available = Some(false);
                 return;
             };
+            let mut round = 0u64;
             loop {
-                let pods = Api::<DynamicObject>::all_with(client.clone(), &pod_res)
-                    .list(&ListParams::default())
-                    .await;
+                // Node figures are small and feed the graphs, so they come every round. The list of
+                // every pod's figures can be large, and is only needed for rankings and the pod
+                // columns, so it comes a quarter as often.
+                let pods = if round.is_multiple_of(POD_METRICS_EVERY) {
+                    Some(
+                        Api::<DynamicObject>::all_with(client.clone(), &pod_res)
+                            .list(&ListParams::default())
+                            .await,
+                    )
+                } else {
+                    None
+                };
                 let nodes = Api::<DynamicObject>::all_with(client.clone(), &node_res)
                     .list(&ListParams::default())
                     .await;
                 {
                     let mut m = metrics.write().unwrap();
-                    m.available = Some(pods.is_ok() || nodes.is_ok());
-                    if let Ok(list) = pods {
+                    m.available = Some(pods.as_ref().is_none_or(|p| p.is_ok()) || nodes.is_ok());
+                    if let Some(Ok(list)) = pods {
                         m.pods = list
                             .items
                             .iter()
@@ -272,10 +295,22 @@ impl Connection {
                             })
                             .collect();
                     }
+                    if !m.nodes.is_empty() {
+                        let total = m.nodes.values().fold(Usage::default(), |acc, u| Usage {
+                            cpu: acc.cpu + u.cpu,
+                            memory: acc.memory + u.memory,
+                        });
+                        if m.history.len() == METRICS_HISTORY {
+                            m.history.pop_front();
+                        }
+                        m.history.push_back(total);
+                    }
                     m.updated = Some(jiff::Timestamp::now());
+                    m.revision += 1;
                 }
                 ctx.request_repaint();
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                round += 1;
+                tokio::time::sleep(METRICS_INTERVAL).await;
             }
         }));
     }

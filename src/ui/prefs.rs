@@ -15,6 +15,7 @@ enum Section {
     Terminal,
     Logs,
     Helm,
+    Traffic,
     Kubeconfig,
     Clusters,
     Resources,
@@ -22,11 +23,12 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 9] = [
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
         Section::Helm,
+        Section::Traffic,
         Section::Kubeconfig,
         Section::Clusters,
         Section::Resources,
@@ -39,6 +41,7 @@ impl Section {
             Section::Terminal => "Terminal",
             Section::Logs => "Logs",
             Section::Helm => "Helm",
+            Section::Traffic => "Traffic",
             Section::Kubeconfig => "Kubeconfig sources",
             Section::Clusters => "Cluster names",
             Section::Resources => "Resource usage",
@@ -54,6 +57,7 @@ impl Section {
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
             Section::Helm => "The helm program Kaleido runs for chart and release actions.",
+            Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
             Section::Clusters => "Names shown in place of the context name. Clear a name to go back to the context.",
             Section::Resources => {
@@ -117,6 +121,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::Terminal => changed |= terminal(ui, app, &p),
                     Section::Logs => changed |= logs(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
+                    Section::Traffic => changed |= traffic(ui, app, &p),
                     Section::Kubeconfig => changed |= kubeconfig(ui, app, actions, &p),
                     Section::Clusters => changed |= clusters(ui, app, &p),
                     Section::Resources => resources(ui, app, &p),
@@ -345,6 +350,23 @@ fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         changed |= setting(ui, p, "Helm binary", "A name on PATH, or a full path", |ui| {
             super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", CONTROL_WIDTH).changed()
         });
+    });
+    changed
+}
+
+fn traffic(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let mut changed = false;
+    group(ui, p, "", |ui| {
+        changed |= setting(
+            ui,
+            p,
+            "Agent image",
+            "Where clusters pull the agent from. Leave empty for the image that matches this version of Kaleido, or point it at your own registry for clusters without internet access.",
+            |ui| {
+                let hint = kaleido_observe_proto::default_image();
+                super::text_field(ui, &mut app.settings.observe_image, &hint, CONTROL_WIDTH).changed()
+            },
+        );
     });
     changed
 }

@@ -35,6 +35,396 @@ pub fn connection(ctx: egui::Context) -> Result<Connection> {
     Connection::offline(entry(), "v1.31.4", resources(), objects, metrics(), ctx)
 }
 
+/// The Traffic page's state on the demo cluster: the agent installed on every node and a capture
+/// already running, with exchanges between the demo's own pods and services.
+pub fn network() -> crate::ui::network::NetworkState {
+    use kaleido_observe_proto::{Body, DnsExchange, Endpoint, HttpExchange, Mesh, QueryExchange};
+
+    use crate::k8s::observe::{Capture, Feed, NodeState, Status, Traffic};
+
+    let objects = objects_json();
+    let pod_ip = |prefix: &str| -> String {
+        objects
+            .iter()
+            .filter(|o| o["kind"] == "Pod" && o["metadata"]["name"].as_str().is_some_and(|n| n.starts_with(prefix)))
+            .find_map(|o| o["status"]["podIP"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "10.42.0.1".into())
+    };
+    let service_ip = |name: &str| -> String {
+        objects
+            .iter()
+            .filter(|o| o["kind"] == "Service" && o["metadata"]["name"] == name)
+            .find_map(|o| o["spec"]["clusterIP"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "10.43.0.1".into())
+    };
+    let service_name = |ip: &str| -> String {
+        objects
+            .iter()
+            .filter(|o| o["kind"] == "Service" && o["spec"]["clusterIP"] == ip)
+            .find_map(|o| o["metadata"]["name"].as_str().map(str::to_string))
+            .unwrap_or_else(|| ip.to_string())
+    };
+    let at = |ip: String, port: u16| Endpoint { ip, port };
+    let body = |text: &str| Body {
+        size: text.len() as u64,
+        text: text.to_string(),
+        truncated: false,
+    };
+    let headers = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    };
+    let t0 = (NOW_SECOND as u64) * 1000 - 60_000;
+    let mut id = 0u64;
+    let mut http = |offset_ms: u64,
+                    from: (&str, u16),
+                    to: (String, u16),
+                    method: &str,
+                    path: &str,
+                    status: u16,
+                    reason: &str,
+                    latency_us: u64,
+                    req: &str,
+                    resp: &str| {
+        id += 1;
+        let host = format!("{}:{}", service_name(&to.0), to.1);
+        Traffic::Http(HttpExchange {
+            id,
+            node: NODES[(id as usize) % NODES.len()].into(),
+            time_ms: t0 + offset_ms,
+            latency_us,
+            client: at(pod_ip(from.0), from.1),
+            server: at(to.0, to.1),
+            method: method.into(),
+            path: path.into(),
+            version: "HTTP/1.1".into(),
+            request_headers: headers(&[
+                ("Host", host.as_str()),
+                ("User-Agent", "storefront/5.2.1"),
+                ("Accept", "application/json"),
+                ("Authorization", "[redacted]"),
+            ]),
+            request_body: if req.is_empty() { Body::default() } else { body(req) },
+            status,
+            reason: reason.into(),
+            response_headers: headers(&[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &resp.len().to_string()),
+            ]),
+            response_body: body(resp),
+            grpc_status: None,
+            tls: false,
+            mesh: None,
+        })
+    };
+    // A gRPC call is HTTP/2 underneath: binary messages, with the outcome in the trailers.
+    fn grpc(mut t: Traffic, status: u32) -> Traffic {
+        if let Traffic::Http(h) = &mut t {
+            h.version = "HTTP/2".into();
+            h.request_headers.retain(|(k, _)| k != "Accept");
+            h.request_headers
+                .push(("content-type".into(), "application/grpc".into()));
+            h.response_headers = vec![
+                ("content-type".into(), "application/grpc".into()),
+                ("grpc-status".into(), status.to_string()),
+            ];
+            h.grpc_status = Some(status);
+            h.request_body = Body {
+                size: 28,
+                ..Default::default()
+            };
+            h.response_body = Body {
+                size: if status == 0 { 52 } else { 0 },
+                ..Default::default()
+            };
+        }
+        t
+    }
+    let api = (service_ip("api-gateway"), 8080);
+    let checkout = (service_ip("checkout"), 8080);
+    let rows = vec![
+        http(
+            0,
+            ("storefront", 41222),
+            api.clone(),
+            "GET",
+            "/v1/products?limit=20",
+            200,
+            "OK",
+            8_400,
+            "",
+            r#"{"items":[{"id":"sku-1","name":"Kettle","price":29.9},{"id":"sku-2","name":"Mug","price":8.5}],"next":null}"#,
+        ),
+        http(
+            380,
+            ("storefront", 41230),
+            api.clone(),
+            "GET",
+            "/v1/cart",
+            200,
+            "OK",
+            3_100,
+            "",
+            r#"{"items":[],"total":0}"#,
+        ),
+        http(
+            910,
+            ("storefront", 41244),
+            api.clone(),
+            "POST",
+            "/v1/cart/items",
+            201,
+            "Created",
+            12_700,
+            r#"{"sku":"sku-1","qty":1}"#,
+            r#"{"id":"item-91","sku":"sku-1","qty":1}"#,
+        ),
+        http(
+            1_450,
+            ("api-gateway", 52110),
+            checkout.clone(),
+            "POST",
+            "/internal/orders",
+            502,
+            "Bad Gateway",
+            30_000_000,
+            r#"{"cart":"c-4421"}"#,
+            r#"{"error":"upstream timed out"}"#,
+        ),
+        http(
+            2_100,
+            ("storefront", 41260),
+            api.clone(),
+            "GET",
+            "/v1/products/sku-404",
+            404,
+            "Not Found",
+            2_200,
+            "",
+            r#"{"error":"no such product"}"#,
+        ),
+        http(
+            2_800,
+            ("api-gateway", 52118),
+            checkout.clone(),
+            "GET",
+            "/healthz",
+            200,
+            "OK",
+            640,
+            "",
+            "ok",
+        ),
+        http(
+            3_500,
+            ("storefront", 41271),
+            api.clone(),
+            "PUT",
+            "/v1/cart/items/item-91",
+            200,
+            "OK",
+            9_900,
+            r#"{"qty":2}"#,
+            r#"{"id":"item-91","qty":2}"#,
+        ),
+        grpc(
+            http(
+                1_900,
+                ("api-gateway", 52130),
+                checkout.clone(),
+                "POST",
+                "/shop.checkout.v1.Checkout/PlaceOrder",
+                200,
+                "",
+                18_400,
+                "",
+                "",
+            ),
+            0,
+        ),
+        grpc(
+            http(
+                2_450,
+                ("api-gateway", 52131),
+                checkout.clone(),
+                "POST",
+                "/shop.checkout.v1.Checkout/GetQuote",
+                200,
+                "",
+                60_300,
+                "",
+                "",
+            ),
+            14,
+        ),
+    ];
+    // The gateway has a mesh sidecar: a call to it is read where the sidecar hands it to the
+    // application, and one it makes is read where it leaves the application for the sidecar.
+    let mut mesh_rows = vec![
+        http(
+            3_900,
+            ("storefront", 41300),
+            api.clone(),
+            "GET",
+            "/v1/products?limit=50",
+            200,
+            "OK",
+            7_300,
+            "",
+            r#"{"items":[],"next":null}"#,
+        ),
+        http(
+            4_100,
+            ("api-gateway", 52150),
+            checkout.clone(),
+            "GET",
+            "/internal/quote?sku=sku-1",
+            200,
+            "OK",
+            11_900,
+            "",
+            r#"{"price":29.9}"#,
+        ),
+    ];
+    if let Traffic::Http(h) = &mut mesh_rows[0] {
+        h.client = at("127.0.0.6".into(), 52_001);
+        h.server = at(pod_ip("api-gateway"), 8080);
+        h.mesh = Some(Mesh {
+            leg: "in".into(),
+            peer: Some("web/storefront".into()),
+        });
+    }
+    if let Traffic::Http(h) = &mut mesh_rows[1] {
+        h.mesh = Some(Mesh {
+            leg: "out".into(),
+            peer: Some("checkout.payments".into()),
+        });
+    }
+    let mut rows = rows;
+    rows.extend(mesh_rows);
+    // Calls between the services are over TLS, which the agents read inside the processes.
+    for row in &mut rows {
+        if let Traffic::Http(h) = row
+            && h.path.starts_with("/internal")
+        {
+            h.tls = true;
+        }
+    }
+    let mut dns = |offset_ms: u64, from: &str, name: &str, answers: &[&str], rcode: &str, latency_us: u64| {
+        id += 1;
+        Traffic::Dns(DnsExchange {
+            id,
+            node: NODES[(id as usize) % NODES.len()].into(),
+            time_ms: t0 + offset_ms,
+            latency_us,
+            client: at(pod_ip(from), 50_000 + id as u16),
+            server: at("10.43.0.10".into(), 53),
+            name: name.into(),
+            qtype: "A".into(),
+            rcode: Some(rcode.into()),
+            answers: answers.iter().map(|a| a.to_string()).collect(),
+        })
+    };
+    let lookups = vec![
+        dns(
+            120,
+            "storefront",
+            "api-gateway.web.svc.cluster.local",
+            &["10.43.41.80"],
+            "NOERROR",
+            900,
+        ),
+        dns(
+            1_380,
+            "api-gateway",
+            "checkout.payments.svc.cluster.local",
+            &["10.43.17.80"],
+            "NOERROR",
+            1_100,
+        ),
+        dns(
+            3_000,
+            "api-gateway",
+            "payments-db.payments.svc.cluster.local",
+            &[],
+            "NXDOMAIN",
+            1_800,
+        ),
+    ];
+    let postgres = (service_ip("postgres"), 5432);
+    let mut sql = |offset_ms: u64, from: &str, statement: &str, ok: bool, result: &str, latency_us: u64| {
+        id += 1;
+        Traffic::Query(QueryExchange {
+            id,
+            node: NODES[(id as usize) % NODES.len()].into(),
+            time_ms: t0 + offset_ms,
+            latency_us,
+            client: at(pod_ip(from), 47_000 + id as u16),
+            server: at(postgres.0.clone(), postgres.1),
+            protocol: "postgres".into(),
+            operation: statement.split_whitespace().next().unwrap_or("").to_uppercase(),
+            statement: statement.into(),
+            ok,
+            result: result.into(),
+            user: Some("checkout".into()),
+            database: Some("orders".into()),
+            tls: false,
+            mesh: None,
+        })
+    };
+    let queries = vec![
+        sql(
+            1_500,
+            "checkout",
+            "SELECT id, total FROM orders WHERE customer_id = ?",
+            true,
+            "SELECT 4",
+            2_300,
+        ),
+        sql(
+            1_620,
+            "checkout",
+            "INSERT INTO orders (customer_id, total) VALUES (?, ?)",
+            true,
+            "INSERT 0 1",
+            5_100,
+        ),
+        sql(
+            1_700,
+            "checkout",
+            "UPDATE inventory SET stock = stock - ? WHERE sku = ?",
+            false,
+            "23514 new row violates check constraint \"stock_nonneg\"",
+            1_900,
+        ),
+    ];
+    let mut all: Vec<Traffic> = rows.into_iter().chain(lookups).chain(queries).collect();
+    all.sort_by_key(|t| t.time_ms());
+    let mut feed = Feed::default();
+    for t in all {
+        feed.push(t);
+    }
+    for node in NODES {
+        feed.nodes.insert(node.to_string(), NodeState::Capturing);
+        feed.notes.insert(
+            (node.to_string(), "TLS decryption".into()),
+            "TLS decryption: hooked 2 OpenSSL libraries".into(),
+        );
+        feed.notes.insert(
+            (node.to_string(), "Sidecars".into()),
+            "Sidecars: reading inside 2 pods with a sidecar".into(),
+        );
+    }
+    let status = Status {
+        installed: true,
+        desired: NODES.len() as i32,
+        ready: NODES.len() as i32,
+        image: kaleido_observe_proto::default_image(),
+        tls: true,
+        mesh: true,
+    };
+    crate::ui::network::NetworkState::demo(Capture::fixed(feed), status)
+}
+
 /// (group, version, kind, plural, namespaced) for every kind the demo cluster serves.
 const KINDS: &[(&str, &str, &str, &str, bool)] = &[
     ("", "v1", "Pod", "pods", true),
@@ -399,7 +789,23 @@ fn objects_json() -> Vec<Value> {
             }
             c
         };
-        let template = json!({"metadata": {"labels": labels}, "spec": {"containers": [container(w.image)]}});
+        let mut template = json!({"metadata": {"labels": labels}, "spec": {"containers": [container(w.image)]}});
+        if w.name == "api-gateway" {
+            // Reads a config map and two secrets, so the drawer shows those tabs.
+            let spec = &mut template["spec"];
+            spec["imagePullSecrets"] = json!([{"name": "registry-pull"}]);
+            spec["volumes"] = json!([
+                {"name": "config", "configMap": {"name": "api-gateway-config"}},
+                {"name": "tls", "secret": {"secretName": "api-tls"}},
+            ]);
+            spec["containers"][0]["env"] = json!([
+                {"name": "LOCALE", "valueFrom": {"configMapKeyRef": {"name": "storefront-env", "key": "LOCALE"}}},
+            ]);
+            spec["containers"][0]["volumeMounts"] = json!([
+                {"name": "config", "mountPath": "/etc/gateway", "readOnly": true},
+                {"name": "tls", "mountPath": "/etc/tls", "readOnly": true},
+            ]);
+        }
         let available = if w.ready == w.replicas { "True" } else { "False" };
         let (owner_kind, owner_name) = match w.kind {
             "Deployment" => {
@@ -782,7 +1188,12 @@ fn pod(
             "started": ready, "state": cstate,
         }],
     });
-    spec["serviceAccountName"] = json!("default");
+    // The two services that call each other through the mesh run as accounts of their own.
+    let account = ["storefront", "api-gateway"]
+        .into_iter()
+        .find(|w| name.starts_with(w))
+        .unwrap_or("default");
+    spec["serviceAccountName"] = json!(account);
     // The gateway runs with a mesh sidecar, so the demo has pods with several containers.
     if name.starts_with("api-gateway") && matches!(state, PodState::Running) {
         let proxy = json!({"name": "istio-proxy", "image": "docker.io/istio/proxyv2:1.24.0"});
@@ -826,6 +1237,20 @@ fn metrics() -> Metrics {
                 memory: (9 + 4 * i) as f64 * 1024.0 * 1024.0 * 1024.0,
             },
         );
+    }
+    // Half an hour of history that ends at today's totals, so the graphs have something to show.
+    let (cpu, memory) = m
+        .nodes
+        .values()
+        .fold((0.0, 0.0), |(c, mem), u| (c + u.cpu, mem + u.memory));
+    for i in 0..crate::k8s::conn::METRICS_HISTORY {
+        let t = i as f64;
+        let wave = 0.85 + 0.12 * (t / 7.0).sin() + 0.05 * (t / 2.3).cos();
+        let drift = 0.9 + 0.1 * t / crate::k8s::conn::METRICS_HISTORY as f64;
+        m.history.push_back(Usage {
+            cpu: cpu * wave * drift,
+            memory: memory * (0.93 + 0.07 * t / crate::k8s::conn::METRICS_HISTORY as f64 + 0.01 * (t / 5.0).sin()),
+        });
     }
     for obj in objects_json()
         .iter()

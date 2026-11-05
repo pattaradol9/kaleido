@@ -32,6 +32,8 @@ pub struct Settings {
     pub shell: String,
     /// Path to the helm binary; empty means `helm` from `PATH`.
     pub helm_path: String,
+    /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
+    pub observe_image: String,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
     pub read_only: bool,
@@ -74,6 +76,7 @@ impl Default for Settings {
             log_font_size: 12.5,
             shell: String::new(),
             helm_path: String::new(),
+            observe_image: String::new(),
             read_only: false,
         }
     }
@@ -144,6 +147,14 @@ impl Settings {
             "helm"
         } else {
             &self.helm_path
+        }
+    }
+
+    pub fn observe_image(&self) -> String {
+        if self.observe_image.trim().is_empty() {
+            kaleido_observe_proto::default_image()
+        } else {
+            self.observe_image.trim().to_string()
         }
     }
 

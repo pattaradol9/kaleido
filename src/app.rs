@@ -106,6 +106,8 @@ pub enum Action {
         port: u16,
     },
     StopForward(usize),
+    /// Opens the Traffic page limited to a pod or workload and starts capturing.
+    CaptureTraffic(crate::k8s::observe::Scope),
     OpenUrl(String),
     Connect(String),
     Disconnect(String),
@@ -180,6 +182,9 @@ pub struct ClusterView {
     /// Text in the sidebar's "Find a resource" field.
     pub nav_filter: String,
     pub helm: ui::helm::HelmState,
+    pub network: ui::network::NetworkState,
+    /// The cluster overview's figures, rebuilt only when the cluster's data changes.
+    pub overview: Option<ui::overview::Summary>,
 }
 
 impl ClusterView {
@@ -201,6 +206,8 @@ impl ClusterView {
             collapsed: BTreeSet::new(),
             nav_filter: String::new(),
             helm: Default::default(),
+            network: Default::default(),
+            overview: None,
         }
     }
 
@@ -370,7 +377,8 @@ impl App {
         theme::apply_scale(ctx, settings.ui_scale());
         let entry = crate::demo::entry();
         let conn = Arc::new(crate::demo::connection(ctx.clone())?);
-        let view = ClusterView::new(entry.clone(), ConnState::Ready(conn), BTreeSet::new());
+        let mut view = ClusterView::new(entry.clone(), ConnState::Ready(conn), BTreeSet::new());
+        view.network = crate::demo::network();
         Ok(Self {
             palette: theme::theme(&settings.theme).palette,
             settings,
@@ -690,6 +698,16 @@ impl App {
                     let previous = view.set_page(page);
                     view.back.push(previous);
                     view.forward.clear();
+                }
+            }
+            Action::CaptureTraffic(scope) => {
+                if let Some(view) = self.active_view() {
+                    if view.page != Page::Traffic {
+                        let previous = view.set_page(Page::Traffic);
+                        view.back.push(previous);
+                        view.forward.clear();
+                    }
+                    view.network.capture_scope(scope);
                 }
             }
             Action::Back => {
@@ -1242,7 +1260,7 @@ struct Startup {
 }
 
 /// `kaleido [CONTEXT] [--page PAGE] [--select [NAMESPACE/]NAME]`, where PAGE is a kind key such as
-/// `Pod` or `Deployment.apps`, or one of `overview`, `workloads`, `port-forwards`, `helm-charts`,
+/// `Pod` or `Deployment.apps`, or one of `overview`, `workloads`, `port-forwards`, `traffic`, `helm-charts`,
 /// `helm-releases`. `--select` opens that object's details on the page's kind.
 fn startup_args() -> Option<Startup> {
     let mut args = std::env::args().skip(1);
@@ -1257,6 +1275,7 @@ fn startup_args() -> Option<Startup> {
                 "overview" => Page::ClusterOverview,
                 "workloads" => Page::WorkloadsOverview,
                 "port-forwards" => Page::PortForwards,
+                "traffic" => Page::Traffic,
                 "helm-charts" => Page::HelmCharts,
                 "helm-releases" => Page::HelmReleases,
                 _ => Page::Kind(p),
@@ -1415,7 +1434,12 @@ impl App {
         if changed {
             self.settings.save();
         }
-        // Ages and live status tick even without watch events.
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Ages and live status tick even without watch events: each second while the window is in
+        // use, rarely while it is in the background, and not at all while it is hidden (the tray
+        // poll above is the only wake-up then).
+        if !self.hidden {
+            let focused = ctx.input(|i| i.focused);
+            ctx.request_repaint_after(Duration::from_secs(if focused { 1 } else { 15 }));
+        }
     }
 }

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::k8s::conn::Connection;
 
-const SCROLLBACK: usize = 10_000;
+const SCROLLBACK: usize = 5_000;
 
 enum Resizer {
     Pty(Box<dyn MasterPty + Send>),

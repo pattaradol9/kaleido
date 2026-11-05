@@ -1,10 +1,16 @@
 [package]
 name = "kaleido"
-version = "1.0.11"
+version = "1.0.23"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
 
+# The in-cluster traffic agent and the wire format shared with the app. A plain `cargo build` at
+# the root still builds only the app; the agent ships as a container image (see crates/agent).
+[workspace]
+members = ["crates/proto", "crates/agent"]
+
 [dependencies]
+kaleido-observe-proto = { path = "crates/proto" }
 anyhow = "1.0.104"
 base64 = "0.23.1"
 dirs = "7.0.0"
@@ -44,6 +50,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSOperation", "NSString", "block2"] }
 
 [dev-dependencies]
+kaleido-observe-proto = { path = "crates/proto" }
 egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }
 
 [build-dependencies]

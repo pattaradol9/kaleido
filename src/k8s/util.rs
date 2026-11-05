@@ -60,6 +60,11 @@ pub fn now() -> jiff::Timestamp {
     FROZEN_NOW.get().copied().unwrap_or_else(jiff::Timestamp::now)
 }
 
+/// Whether [`freeze_time`] stopped the clock, as in demo mode.
+pub fn is_frozen() -> bool {
+    FROZEN_NOW.get().is_some()
+}
+
 /// Stops [`now`] at `at` for the rest of the process. Demo mode does this so its made-up cluster
 /// shows the same ages and dates on every run.
 pub fn freeze_time(at: jiff::Timestamp) {
