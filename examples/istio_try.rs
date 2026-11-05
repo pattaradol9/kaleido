@@ -137,6 +137,10 @@ async fn main() -> Result<()> {
     cfg.version = args.get(3).cloned().unwrap_or_default();
     cfg.revision = istio::revision_name(&cfg.version);
     cfg.retire_old = !args.iter().any(|a| a == "--keep-old");
+    cfg.make_default = args.iter().any(|a| a == "--make-default");
+    if let Some(revision) = option(&args, "--revision") {
+        cfg.revision = revision;
+    }
     if let Some(tag) = option(&args, "--tag") {
         cfg.tag = tag;
     }

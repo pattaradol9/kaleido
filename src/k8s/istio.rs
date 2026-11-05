@@ -30,6 +30,12 @@ pub const TAG_LABEL: &str = "istio.io/tag";
 /// The revision name of a control plane that was installed without one.
 pub const DEFAULT_REVISION: &str = "default";
 
+/// The `revision` value the Istio charts take for a control plane: none for one installed without a
+/// revision, whose service is `istiod`, not `istiod-default`.
+pub fn chart_revision(revision: &str) -> &str {
+    if revision == DEFAULT_REVISION { "" } else { revision }
+}
+
 /// What the install config file is called in a displayed command.
 pub const INSTALL_CONFIG: &str = "<install config>";
 
@@ -311,9 +317,8 @@ pub struct PlanInput {
     pub base: Option<ReleaseRef>,
     pub istiod: Option<ReleaseRef>,
     pub gateways: Vec<ReleaseRef>,
-    /// The old control plane's releases to remove after the move (canary only).
+    /// The old control plane's release to remove after the move (canary only).
     pub old_istiod: Option<ReleaseRef>,
-    pub old_gateways: Vec<ReleaseRef>,
     /// `-f file` / `--set k=v` the mesh was installed with, which `istioctl` needs again.
     pub istioctl_args: Vec<String>,
     /// Also make the new revision the default.
@@ -337,7 +342,6 @@ impl Default for PlanInput {
             istiod: None,
             gateways: Vec::new(),
             old_istiod: None,
-            old_gateways: Vec::new(),
             istioctl_args: Vec::new(),
             make_default: false,
         }
@@ -451,9 +455,12 @@ impl Action {
                 all.push("-y".into());
                 shell_line("istioctl", &all)
             }
-            Action::HelmTag { tag, revision, version } => format!(
-                "helm template istiod {REPO_NAME}/istiod --version {version} -s templates/revision-tags-mwc.yaml --set revisionTags={{{tag}}} --set revision={revision} -n {SYSTEM_NAMESPACE} | kubectl apply -f -"
-            ),
+            Action::HelmTag { tag, revision, version } => {
+                let revision = chart_revision(revision);
+                format!(
+                    "helm template istiod {REPO_NAME}/istiod --version {version} -s templates/revision-tags-mwc.yaml --set revisionTags={{{tag}}} --set revision={revision} -n {SYSTEM_NAMESPACE} | kubectl apply -f -"
+                )
+            }
             Action::Relabel { namespaces, target } => per_namespace(namespaces, limit, |ns| {
                 format!("kubectl label namespace {ns} {INJECTION_LABEL}- {REVISION_LABEL}={target} --overwrite")
             }),
@@ -656,22 +663,6 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
                     values_from: input.istiod.clone(),
                 },
             ));
-            for gateway in &input.gateways {
-                steps.push(step(
-                    &format!("Install gateway {} for revision {revision}", gateway.name),
-                    "A gateway of the new revision, to test beside the current one.",
-                    Action::HelmInstall {
-                        release: ReleaseRef {
-                            name: format!("{}-{revision}", gateway.name),
-                            namespace: gateway.namespace.clone(),
-                        },
-                        chart: chart("gateway"),
-                        version: version.clone(),
-                        set: vec![format!("revision={revision}")],
-                        values_from: Some(gateway.clone()),
-                    },
-                ));
-            }
             if !input.tag.is_empty() {
                 steps.push(step(
                     &format!("Point tag {} at {revision}", input.tag),
@@ -733,43 +724,61 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
         ));
     }
     restart_and_verify(input, &mut steps);
-    if input.make_default {
-        steps.push(make_default(input.driver, &revision, &version, input.base.as_ref()));
+    if input.driver == Driver::Helm {
+        for gateway in &input.gateways {
+            steps.push(destructive(
+                &format!("Move gateway {} to {revision}", gateway.name),
+                "A gateway is injected by an istiod as well. Upgrading its release with the new revision makes the new control plane inject it, and keeps its name, labels and Service, so Gateways and routes carry on working.",
+                Action::HelmUpgrade {
+                    release: gateway.clone(),
+                    chart: chart("gateway"),
+                    version: version.clone(),
+                    set: vec![format!("revision={revision}")],
+                },
+            ));
+        }
     }
     if let Some(old) = input.old_revision.as_deref().filter(|o| *o != revision) {
         steps.extend(retire(input, old));
     }
+    // After the old control plane is gone: while both exist, two of them would inject the
+    // namespaces on `istio-injection=enabled`.
+    if input.make_default {
+        steps.extend(make_default(input.driver, &revision, &version, input.base.as_ref()));
+    }
     steps
 }
 
-fn make_default(driver: Driver, revision: &str, version: &str, base: Option<&ReleaseRef>) -> Step {
+fn make_default(driver: Driver, revision: &str, version: &str, base: Option<&ReleaseRef>) -> Vec<Step> {
     let why = "Namespaces labelled istio-injection=enabled are injected by the default revision.";
-    match (driver, base) {
-        (Driver::Helm, Some(base)) => step(
-            &format!("Make {revision} the default revision"),
+    let title = format!("Make {revision} the default revision");
+    match driver {
+        Driver::Helm => {
+            let mut steps = Vec::new();
+            if let Some(base) = base {
+                steps.push(step(
+                    &format!("{title}: validation"),
+                    "The base chart's defaultRevision sets which control plane validates Istio resources.",
+                    Action::HelmUpgrade {
+                        release: base.clone(),
+                        chart: chart("base"),
+                        version: version.to_string(),
+                        set: vec![format!("defaultRevision={revision}")],
+                    },
+                ));
+            }
+            steps.push(step(
+                &format!("{title}: injection"),
+                why,
+                move_tag_action(driver, DEFAULT_REVISION, revision, version),
+            ));
+            steps
+        }
+        Driver::Istioctl => vec![step(
+            &title,
             why,
-            Action::HelmUpgrade {
-                release: base.clone(),
-                chart: chart("base"),
-                version: version.to_string(),
-                set: vec![format!("defaultRevision={revision}")],
-            },
-        ),
-        _ => step(
-            &format!("Make {revision} the default revision"),
-            why,
-            Action::Cli(
-                Tool::Istioctl,
-                vec![
-                    "tag".into(),
-                    "set".into(),
-                    "default".into(),
-                    "--revision".into(),
-                    revision.into(),
-                    "--overwrite".into(),
-                ],
-            ),
-        ),
+            move_tag_action(driver, DEFAULT_REVISION, revision, version),
+        )],
     }
 }
 
@@ -787,13 +796,6 @@ fn retire_steps(input: &PlanInput, old: &str) -> Vec<Step> {
     match input.driver {
         Driver::Helm => {
             let mut steps = Vec::new();
-            for gateway in &input.old_gateways {
-                steps.push(destructive(
-                    &format!("Remove old gateway {}", gateway.name),
-                    why,
-                    Action::Cli(Tool::Helm, uninstall_args(gateway)),
-                ));
-            }
             if let Some(istiod) = &input.old_istiod {
                 steps.push(destructive(
                     &format!("Remove the old control plane ({old})"),
@@ -882,16 +884,23 @@ pub fn plan_abort(input: &PlanInput, back_to: &str) -> Vec<Step> {
         ));
     }
     restart_and_verify(input, &mut steps);
+    if input.driver == Driver::Helm {
+        for gateway in &input.gateways {
+            steps.push(destructive(
+                &format!("Move gateway {} back to {back_to}", gateway.name),
+                "Its release goes back to being injected by the old control plane.",
+                Action::HelmUpgrade {
+                    release: gateway.clone(),
+                    chart: chart("gateway"),
+                    version: input.target_version.clone(),
+                    set: vec![format!("revision={}", chart_revision(back_to))],
+                },
+            ));
+        }
+    }
     let removals_from = steps.len();
     match input.driver {
         Driver::Helm => {
-            for gateway in &input.gateways {
-                steps.push(destructive(
-                    &format!("Remove canary gateway {}", gateway.name),
-                    "Gateways of the canary revision are no longer needed.",
-                    Action::Cli(Tool::Helm, uninstall_args(gateway)),
-                ));
-            }
             if let Some(istiod) = &input.istiod {
                 steps.push(destructive(
                     &format!("Remove the canary control plane ({revision})"),
@@ -1232,6 +1241,11 @@ impl Config {
                         issues.extend(named("Tag", &self.tag));
                     }
                 }
+                if self.mode == Mode::Canary && self.make_default && !self.retire_old && self.from == DEFAULT_REVISION {
+                    issues.push(warn(
+                        "Both control planes would inject namespaces on istio-injection=enabled. Remove the old one too, or leave the default alone.",
+                    ));
+                }
                 let input = PlanInput {
                     strategy,
                     driver: self.driver,
@@ -1261,9 +1275,12 @@ impl Config {
                     },
                     base: mesh.base.clone(),
                     istiod: from.release.clone(),
-                    gateways: mesh.gateways.clone(),
+                    gateways: if self.mode == Mode::Canary {
+                        mesh.gateways_on(&self.from)
+                    } else {
+                        mesh.gateways.clone()
+                    },
                     old_istiod: from.release.clone(),
-                    old_gateways: mesh.gateways.clone(),
                     istioctl_args: split_args(&self.istioctl_args),
                     make_default: self.mode == Mode::Canary && self.make_default,
                 };
@@ -1293,7 +1310,6 @@ impl Config {
                     issues.push(error("Choose the revision to return to"));
                     return Vec::new();
                 }
-                let suffix = format!("-{}", self.revision);
                 let canary_release = release_of(&self.revision);
                 if helm && canary_release.is_none() {
                     issues.push(error(format!(
@@ -1310,12 +1326,7 @@ impl Config {
                     move_tags: self.move_tags.clone(),
                     target_version: mesh.plane(&self.from).map(|p| p.version.clone()).unwrap_or_default(),
                     istiod: canary_release,
-                    gateways: mesh
-                        .gateways
-                        .iter()
-                        .filter(|g| g.name.ends_with(&suffix))
-                        .cloned()
-                        .collect(),
+                    gateways: mesh.gateways_on(&self.revision),
                     ..PlanInput::default()
                 };
                 plan_abort(&input, &self.from)
@@ -1364,6 +1375,20 @@ impl Mesh {
         } else {
             Driver::Istioctl
         }
+    }
+
+    /// The gateway releases whose pods are injected by `revision`, read from the pods' own revision.
+    pub fn gateways_on(&self, revision: &str) -> Vec<ReleaseRef> {
+        self.gateways
+            .iter()
+            .filter(|g| {
+                let prefix = format!("{}-", g.name);
+                self.proxies
+                    .iter()
+                    .any(|p| p.namespace == g.namespace && p.pod.starts_with(&prefix) && p.revision == revision)
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn plane(&self, revision: &str) -> Option<&ControlPlane> {
@@ -1768,7 +1793,10 @@ pub async fn run_step(
                     format!("{REPO_NAME}/istiod"),
                     version,
                     "templates/revision-tags-mwc.yaml".into(),
-                    vec![format!("revisionTags={{{tag}}}"), format!("revision={revision}")],
+                    vec![
+                        format!("revisionTags={{{tag}}}"),
+                        format!("revision={}", chart_revision(&revision)),
+                    ],
                 )
                 .await?;
             Ok(ops::apply_yaml(conn, yaml, SYSTEM_NAMESPACE.into()).await?.join("\n"))
@@ -1821,7 +1849,6 @@ mod tests {
             istiod: Some(release("istiod", "istio-system")),
             gateways: vec![release("istio-ingress", "istio-ingress")],
             old_istiod: Some(release("istiod", "istio-system")),
-            old_gateways: vec![release("istio-ingress", "istio-ingress")],
             ..PlanInput::default()
         }
     }
@@ -1994,12 +2021,11 @@ mod tests {
                 "istioctl x precheck",
                 "helm upgrade istio-base istio-release/base -n istio-system --version 1.31.3 -f '<current values>'",
                 "helm install istiod-1-31-3 istio-release/istiod -n istio-system --version 1.31.3 --set revision=1-31-3",
-                "helm install istio-ingress-1-31-3 istio-release/gateway -n istio-ingress --version 1.31.3 --set revision=1-31-3",
                 "helm template istiod istio-release/istiod --version 1.31.3 -s templates/revision-tags-mwc.yaml --set revisionTags={prod-canary} --set revision=1-31-3 -n istio-system | kubectl apply -f -",
                 "kubectl label namespace shop istio-injection- istio.io/rev=prod-canary --overwrite",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
-                "helm uninstall istio-ingress -n istio-ingress",
+                "helm upgrade istio-ingress istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>' --set revision=1-31-3",
                 "helm uninstall istiod -n istio-system",
             ]
         );
@@ -2036,8 +2062,8 @@ mod tests {
                 "kubectl label namespace shop istio-injection- istio.io/rev=prod-canary --overwrite",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
-                "istioctl tag set default --revision 1-31-3 --overwrite",
                 "istioctl uninstall --revision 1-30-1 -y",
+                "istioctl tag set default --revision 1-31-3 --overwrite",
             ]
         );
     }
@@ -2094,7 +2120,7 @@ mod tests {
                 "kubectl label namespace shop istio-injection- istio.io/rev=default --overwrite",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
-                "helm uninstall istio-ingress-1-31-3 -n istio-ingress",
+                "helm upgrade istio-ingress-1-31-3 istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>' --set revision=",
                 "helm uninstall istiod-1-31-3 -n istio-system",
             ]
         );
@@ -2397,7 +2423,7 @@ mod tests {
     }
 
     #[test]
-    fn aborting_only_removes_what_the_canary_installed() {
+    fn aborting_moves_back_only_the_gateways_the_canary_injects() {
         let mut mesh = helm_mesh();
         mesh.planes.push(ControlPlane {
             revision: "1-31-3".into(),
@@ -2407,9 +2433,20 @@ mod tests {
             replicas: 2,
             release: Some(release("istiod-1-31-3", "istio-system")),
         });
+        // Two gateways: one injected by the canary, one still by the old control plane.
         mesh.gateways = vec![
             release("istio-ingress", "istio-ingress"),
-            release("istio-ingress-1-31-3", "istio-ingress"),
+            release("istio-egress", "istio-ingress"),
+        ];
+        let proxy = |pod: &str, revision: &str| Proxy {
+            namespace: "istio-ingress".into(),
+            pod: pod.into(),
+            version: "1.31.3".into(),
+            revision: revision.into(),
+        };
+        mesh.proxies = vec![
+            proxy("istio-ingress-6d8f", "1-31-3"),
+            proxy("istio-egress-77aa", "default"),
         ];
         let cfg = Config {
             mode: Mode::Abort,
@@ -2420,17 +2457,15 @@ mod tests {
         };
         let planned = cfg.plan(&mesh);
         let commands: Vec<String> = planned.steps.iter().map(|s| s.action.command()).collect();
-        assert!(commands.contains(&"helm uninstall istio-ingress-1-31-3 -n istio-ingress".to_string()));
-        assert!(commands.contains(&"helm uninstall istiod-1-31-3 -n istio-system".to_string()));
-        assert!(!commands.contains(&"helm uninstall istio-ingress -n istio-ingress".to_string()));
+        assert!(commands.iter().any(
+            |c| c.starts_with("helm upgrade istio-ingress istio-release/gateway") && c.ends_with("--set revision=")
+        ));
         assert!(
-            planned
-                .steps
-                .iter()
-                .rev()
-                .take(2)
-                .all(|s| s.retires.as_deref() == Some("1-31-3"))
+            !commands.iter().any(|c| c.contains("istio-egress")),
+            "that gateway was never moved"
         );
+        assert_eq!(commands.last().unwrap(), "helm uninstall istiod-1-31-3 -n istio-system");
+        assert_eq!(planned.steps.last().unwrap().retires.as_deref(), Some("1-31-3"));
         let same = Config {
             from: "1-31-3".into(),
             ..cfg
@@ -2653,6 +2688,86 @@ mod tests {
             ..cfg.clone()
         };
         assert!(relabels(&default).is_empty(), "the new default injects them already");
+    }
+
+    #[test]
+    fn a_tag_on_the_default_control_plane_has_no_chart_revision() {
+        // `--set revision=default` renders a webhook for a service called istiod-default.
+        let to_default = Action::HelmTag {
+            tag: "stable".into(),
+            revision: "default".into(),
+            version: "1.30.3".into(),
+        };
+        assert!(
+            to_default.command().contains("--set revision= -n"),
+            "{}",
+            to_default.command()
+        );
+        let to_rev = Action::HelmTag {
+            tag: "stable".into(),
+            revision: "1-31-3".into(),
+            version: "1.31.3".into(),
+        };
+        assert!(to_rev.command().contains("--set revision=1-31-3 -n"));
+        assert_eq!(chart_revision("default"), "");
+        assert_eq!(chart_revision("1-31-3"), "1-31-3");
+    }
+
+    #[test]
+    fn making_the_default_with_helm_validates_and_injects_after_the_old_one_is_gone() {
+        let input = PlanInput {
+            make_default: true,
+            ..helm_input(Strategy::Canary)
+        };
+        let commands = commands(&plan(&input));
+        let at = |needle: &str| commands.iter().position(|c| c.contains(needle)).unwrap_or(usize::MAX);
+        assert!(at("uninstall istiod") < at("defaultRevision=1-31-3"));
+        assert!(at("defaultRevision=1-31-3") < at("revisionTags={default}"));
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.contains("revisionTags={default} --set revision=1-31-3"))
+        );
+    }
+
+    #[test]
+    fn a_gateway_belongs_to_the_revision_that_injects_its_pods() {
+        let proxy = |pod: &str, version: &str, revision: &str| Proxy {
+            namespace: "gw".into(),
+            pod: pod.into(),
+            version: version.into(),
+            revision: revision.into(),
+        };
+        let mesh = Mesh {
+            gateways: vec![release("ingress", "gw")],
+            proxies: vec![
+                proxy("ingress-5d4f", "1.30.3", "default"),
+                proxy("ingress-extra-1", "1.31.3", "1-31-3"),
+            ],
+            ..Mesh::default()
+        };
+        // A pod belongs to a release by its name prefix. That is enough for pods named after their
+        // release, but a longer release name sharing the prefix would be mistaken for it.
+        assert_eq!(mesh.gateways_on("default").len(), 1);
+        assert!(mesh.gateways_on("1-30-1").is_empty());
+    }
+
+    #[test]
+    fn making_default_while_keeping_the_old_control_plane_is_flagged() {
+        let mesh = helm_mesh();
+        let cfg = Config {
+            version: "1.31.3".into(),
+            revision: "1-31-3".into(),
+            make_default: true,
+            retire_old: false,
+            ..Config::new(&mesh)
+        };
+        assert!(
+            cfg.plan(&mesh)
+                .issues
+                .iter()
+                .any(|i| i.message.contains("Both control planes"))
+        );
     }
 
     #[test]
