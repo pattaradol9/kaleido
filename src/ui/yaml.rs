@@ -518,6 +518,10 @@ fn apply_block(ctx: &egui::Context, id: egui::Id, text: &mut String, start: usiz
 /// chars that now cover those lines.
 fn block(text: &str, start: usize, end: usize, kind: Block) -> (String, usize, usize) {
     let chars: Vec<char> = text.chars().collect();
+    // egui keeps the selection in its own memory, so it can outlive a text that was replaced by a
+    // shorter one (a reload, a reset). Clamp it rather than index past the end.
+    let end = end.min(chars.len());
+    let start = start.min(end);
     // A selection that ends at the start of a line leaves that line out.
     let end = if end > start && chars[end - 1] == '\n' {
         end - 1
@@ -544,16 +548,19 @@ fn block(text: &str, start: usize, end: usize, kind: Block) -> (String, usize, u
             })
             .collect(),
         Block::Comment => {
+            // Indentation counts ASCII spaces and tabs only, so the byte offsets below always fall
+            // on a char boundary (a line may start with a wide space such as U+3000).
+            let indent_of = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
             let content = || lines.iter().filter(|l| !l.trim().is_empty());
-            let commented = content().all(|l| l.trim_start().starts_with('#'));
-            let min = content().map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+            let commented = content().all(|l| l[indent_of(l)..].starts_with('#'));
+            let min = content().map(|l| indent_of(l)).min().unwrap_or(0);
             lines
                 .iter()
                 .map(|l| {
                     if l.trim().is_empty() {
                         return l.clone();
                     }
-                    let indent = l.len() - l.trim_start().len();
+                    let indent = indent_of(l);
                     if commented {
                         let rest = &l[indent..];
                         let stripped = rest
@@ -798,6 +805,21 @@ mod tests {
         assert_eq!(out, "  # a: 1\n  # b: 2");
         let (back, ..) = block(&out, 0, out.chars().count(), Block::Comment);
         assert_eq!(back, "  a: 1\n  b: 2");
+    }
+
+    #[test]
+    fn commenting_lines_that_start_with_a_wide_space_does_not_panic() {
+        let text = "  a: 1\n\u{3000}b: 2";
+        let (out, ..) = block(text, 0, text.chars().count(), Block::Comment);
+        assert_eq!(out, "#   a: 1\n# \u{3000}b: 2");
+    }
+
+    #[test]
+    fn a_selection_left_over_from_a_longer_text_is_clamped() {
+        for kind in [Block::Indent, Block::Outdent, Block::Comment] {
+            let (out, from, to) = block("a: 1", 40, 90, kind);
+            assert!(from <= to && to <= out.chars().count(), "{kind:?}");
+        }
     }
 
     #[test]

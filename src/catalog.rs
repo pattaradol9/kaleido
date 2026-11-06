@@ -101,10 +101,15 @@ pub fn save_pasted(dir: &Path, text: &str) -> Result<PathBuf> {
     for suffix in 0u64.. {
         let path = dir.join(format!("pasted-{stamp}-{suffix}.yaml"));
         // Exclusive creation protects previous imports, including simultaneous pastes.
-        match private_file(&path, true) {
+        match private_file(&path) {
             Ok(mut file) => {
                 use std::io::Write;
-                file.write_all(text.as_bytes())?;
+                if let Err(err) = file.write_all(text.as_bytes()) {
+                    // A half-written file would show up in the catalog as a broken kubeconfig.
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err.into());
+                }
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -115,31 +120,51 @@ pub fn save_pasted(dir: &Path, text: &str) -> Result<PathBuf> {
 }
 
 /// Writes a file readable only by the current user, since kubeconfigs hold credentials.
+///
+/// The bytes go to a new file next to `path` that is then renamed over it, so a reader never sees
+/// the file half written. That matters for the terminals' context override files: a `kubectl` that
+/// read an empty one would fall back to the kubeconfig's own `current-context`, another cluster.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let mut file = private_file(path, false)?;
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    Ok(())
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} is not a file path", path.display()))?
+        .to_string_lossy();
+    for attempt in 0u32.. {
+        let tmp = dir.join(format!(".{name}.{}-{attempt}.tmp", std::process::id()));
+        let mut file = match private_file(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => continue,
+            Err(err) => return Err(err).with_context(|| format!("creating {}", tmp.display())),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| {
+            drop(file);
+            std::fs::rename(&tmp, path)
+        });
+        if let Err(err) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("writing {}", path.display()));
+        }
+        return Ok(());
+    }
+    unreachable!("exhausted temporary file names")
 }
 
-fn private_file(path: &Path, exclusive: bool) -> std::io::Result<std::fs::File> {
+/// Creates `path`, which must not exist yet, readable only by the current user. Never opening an
+/// existing file also means never following a link someone left at that path.
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(!exclusive).create_new(exclusive);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // OpenOptions::mode only applies to new files. Tighten an existing file before
-        // writing credentials too.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
+    options.open(path)
 }
 
 /// A `KUBECONFIG` value that selects `entry`'s context for kubectl and helm run in a terminal.
@@ -177,10 +202,14 @@ fn context_file(context: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A fresh folder per call. The clock alone isn't enough: on macOS it ticks in microseconds,
+    /// and tests running in parallel would share (and delete) each other's folder.
     fn temp_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "kaleido-catalog-{}-{}",
+            "kaleido-catalog-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             jiff::Timestamp::now().as_nanosecond()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -209,6 +238,36 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_private(&path, b"new").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rewriting_replaces_the_file_whole_and_leaves_no_temporary_behind() {
+        let dir = temp_dir();
+        let path = dir.join("override.yaml");
+        for body in ["current-context: \"a\"\n", "current-context: \"b\"\n"] {
+            write_private(&path, body.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["override.yaml"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rewriting_never_writes_through_a_link_at_the_path() {
+        let dir = temp_dir();
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "keep me").unwrap();
+        let path = dir.join("override.yaml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        write_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -138,9 +138,7 @@ pub async fn trigger_cronjob(conn: Arc<Connection>, namespace: String, name: Str
     let cronjobs = api(&conn, "CronJob.batch", &namespace)?;
     let cj = cronjobs.get(&name).await?;
     let template = cj.data.pointer("/spec/jobTemplate").cloned().unwrap_or(json!({}));
-    let stamp = jiff::Timestamp::now().as_second() % 100_000;
-    let base: String = name.chars().take(52).collect();
-    let job_name = format!("{base}-manual-{stamp}");
+    let job_name = manual_job_name(&name, jiff::Timestamp::now().as_second() % 100_000);
     let mut annotations = template.pointer("/metadata/annotations").cloned().unwrap_or(json!({}));
     annotations["cronjob.kubernetes.io/instantiate"] = json!("manual");
     let job = json!({
@@ -167,6 +165,15 @@ pub async fn trigger_cronjob(conn: Arc<Connection>, namespace: String, name: Str
         .create(&PostParams::default(), &job)
         .await?;
     Ok(job_name)
+}
+
+/// `<cronjob>-manual-<stamp>`, cut to the 63 characters a Job name may have: the Job controller
+/// copies the name into a label value, so a longer one is rejected. A CronJob name can be 52 long.
+fn manual_job_name(cronjob: &str, stamp: i64) -> String {
+    let suffix = format!("-manual-{stamp}");
+    let base: String = cronjob.chars().take(63usize.saturating_sub(suffix.len())).collect();
+    // A cut can leave a `.` just before the suffix's `-`, which a DNS name doesn't allow.
+    format!("{}{suffix}", base.trim_end_matches(['-', '.']))
 }
 
 fn key_of(obj: &DynamicObject) -> Result<String> {
@@ -256,4 +263,24 @@ pub async fn apply_yaml(conn: Arc<Connection>, text: String, default_namespace: 
         applied.push(format!("{}/{name}", info.resource.kind));
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_job_name_fits_a_label_value() {
+        assert_eq!(manual_job_name("backup", 4242), "backup-manual-4242");
+        let longest = "a".repeat(52);
+        let name = manual_job_name(&longest, 99_999);
+        assert_eq!(name.len(), 63);
+        assert!(name.ends_with("-manual-99999"));
+        // Cut after 50 chars, right after the dot.
+        let dotted = format!("{}.bc", "a".repeat(49));
+        assert_eq!(
+            manual_job_name(&dotted, 99_999),
+            format!("{}-manual-99999", "a".repeat(49))
+        );
+    }
 }

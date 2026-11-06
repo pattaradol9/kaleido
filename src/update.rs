@@ -145,8 +145,15 @@ fn parse(text: &str) -> Result<Release> {
 /// never leaves a file that looks complete.
 fn fetch(asset: &Asset, dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
-    let path = dir.join(&asset.name);
-    let part = dir.join(format!("{}.part", asset.name));
+    // The name comes from the network: keep only its last component, so it can't point outside
+    // the Downloads folder.
+    let name = Path::new(&asset.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .with_context(|| format!("the release asset name {:?} isn't a file name", asset.name))?;
+    let path = dir.join(name);
+    let part = dir.join(format!("{name}.part"));
     let mut response = ureq::get(&asset.url)
         .header("User-Agent", USER_AGENT)
         .call()
