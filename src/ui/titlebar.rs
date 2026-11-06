@@ -176,7 +176,9 @@ fn traffic_lights(ui: &mut egui::Ui, maximized: bool, actions: &mut Vec<Action>)
         .map(|(_, tip)| {
             let (_, response) = ui.allocate_exact_size(size, Sense::click());
             ui.add_space(LIGHT_GAP - ui.spacing().item_spacing.x);
-            response.on_hover_text(*tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+            response
+                .on_hover_text(*tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
         })
         .collect();
     let group_hovered = responses.iter().any(|r| r.hovered());

@@ -1014,7 +1014,10 @@ mod tests {
         apply(&ctx, &THEMES[0]);
         let scroll = ctx.global_style().spacing.scroll;
         assert!(scroll.floating, "scroll bars float over the content");
-        assert_eq!(scroll.floating_width, scroll.bar_width, "hovering must not widen the bar");
+        assert_eq!(
+            scroll.floating_width, scroll.bar_width,
+            "hovering must not widen the bar"
+        );
         assert_eq!(scroll.bar_width, SCROLL_BAR_WIDTH);
     }
 

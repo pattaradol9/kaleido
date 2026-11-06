@@ -839,7 +839,10 @@ fn display_scale(ui: &mut egui::Ui, value: &mut Option<f32>, auto: f32, p: &Pale
     };
     ui.push_id("prefs-display-scale", |ui| {
         super::select(ui, &shown, 120.0, p, |ui| {
-            if ui.selectable_label(value.is_none(), format!("Auto ({})", percent(auto))).clicked() {
+            if ui
+                .selectable_label(value.is_none(), format!("Auto ({})", percent(auto)))
+                .clicked()
+            {
                 *value = None;
                 changed = true;
                 ui.close();

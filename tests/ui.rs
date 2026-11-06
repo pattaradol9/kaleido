@@ -407,7 +407,10 @@ fn the_display_scale_can_be_picked_or_typed() {
     settle(&mut h);
     // Without a monitor to measure, Auto is the designed size; the box beside it shows the same.
     assert!(h.query_by_label("Display scale").is_some());
-    assert!(h.query_by_label("Auto (100%)").is_some(), "the list should lead with Auto");
+    assert!(
+        h.query_by_label("Auto (100%)").is_some(),
+        "the list should lead with Auto"
+    );
     assert!(
         h.query_all_by_label_contains("100%").count() >= 2,
         "the box should show the scale in percent besides the list"
@@ -418,7 +421,10 @@ fn the_display_scale_can_be_picked_or_typed() {
     let expected = h.state().settings.ui_scale() * 1.5;
     assert!((h.state().scale() - expected).abs() < 1e-6);
     settle(&mut h);
-    assert!(h.query_by_label("150%").is_some(), "the list should show the chosen scale");
+    assert!(
+        h.query_by_label("150%").is_some(),
+        "the list should show the chosen scale"
+    );
 }
 
 #[test]
@@ -1101,20 +1107,41 @@ fn the_window_resizes_from_every_edge_and_corner() {
         (egui::pos2(mx, hgt - edge + 1.0), egui::vec2(0.0, 20.0), Dir::South),
         (egui::pos2(edge - 1.0, my), egui::vec2(-20.0, 0.0), Dir::West),
         (egui::pos2(w - edge + 1.0, my), egui::vec2(20.0, 0.0), Dir::East),
-        (egui::pos2(corner - 2.0, corner - 2.0), egui::vec2(-20.0, -20.0), Dir::NorthWest),
-        (egui::pos2(corner - 2.0, hgt - corner + 2.0), egui::vec2(-20.0, 20.0), Dir::SouthWest),
-        (egui::pos2(w - corner + 2.0, hgt - corner + 2.0), egui::vec2(20.0, 20.0), Dir::SouthEast),
+        (
+            egui::pos2(corner - 2.0, corner - 2.0),
+            egui::vec2(-20.0, -20.0),
+            Dir::NorthWest,
+        ),
+        (
+            egui::pos2(corner - 2.0, hgt - corner + 2.0),
+            egui::vec2(-20.0, 20.0),
+            Dir::SouthWest,
+        ),
+        (
+            egui::pos2(w - corner + 2.0, hgt - corner + 2.0),
+            egui::vec2(20.0, 20.0),
+            Dir::SouthEast,
+        ),
     ];
     // The window controls fill the top-right corner; elsewhere that corner resizes as well.
     if cfg!(target_os = "macos") {
         let ne = egui::pos2(w - corner + 2.0, corner - 2.0);
-        assert_eq!(resize_started(&mut h, ne, ne + egui::vec2(20.0, -20.0)), Some(Dir::NorthEast));
+        assert_eq!(
+            resize_started(&mut h, ne, ne + egui::vec2(20.0, -20.0)),
+            Some(Dir::NorthEast)
+        );
     } else {
         let corner_of_close = egui::pos2(w - 2.0, 2.0);
-        assert_eq!(resize_started(&mut h, corner_of_close, corner_of_close + egui::vec2(10.0, -10.0)), None);
+        assert_eq!(
+            resize_started(&mut h, corner_of_close, corner_of_close + egui::vec2(10.0, -10.0)),
+            None
+        );
         // The right strip starts below the bar, and the top strip stops before the controls.
         let below_bar = egui::pos2(w - 2.0, 40.0);
-        assert_eq!(resize_started(&mut h, below_bar, below_bar + egui::vec2(20.0, 0.0)), Some(Dir::East));
+        assert_eq!(
+            resize_started(&mut h, below_bar, below_bar + egui::vec2(20.0, 0.0)),
+            Some(Dir::East)
+        );
         let left_of_controls = egui::pos2(w - 3.0 * 46.0 - 20.0, 2.0);
         assert_eq!(
             resize_started(&mut h, left_of_controls, left_of_controls + egui::vec2(0.0, -20.0)),
@@ -1122,7 +1149,11 @@ fn the_window_resizes_from_every_edge_and_corner() {
         );
     }
     for (from, drag, want) in cases {
-        assert_eq!(resize_started(&mut h, from, from + drag), Some(want), "pressing at {from:?}");
+        assert_eq!(
+            resize_started(&mut h, from, from + drag),
+            Some(want),
+            "pressing at {from:?}"
+        );
     }
     // The titlebar's buttons keep their clicks: a drag zone above a button would take them. The
     // left end of the bar starts beyond the corner zone; the window controls fill the right end.
@@ -1164,7 +1195,11 @@ fn titlebar_buttons_show_a_pointing_hand() {
     // Each of the three window controls, flush against the right edge.
     for centre in [23.0, 69.0, 115.0] {
         let cursor = cursor_at(&mut h, egui::pos2(w - centre, 16.0));
-        assert_eq!(cursor, egui::CursorIcon::PointingHand, "{centre} points from the right edge");
+        assert_eq!(
+            cursor,
+            egui::CursorIcon::PointingHand,
+            "{centre} points from the right edge"
+        );
     }
     // The bar itself, between the buttons, is only a place to drag.
     assert_eq!(cursor_at(&mut h, egui::pos2(w / 2.0, 16.0)), egui::CursorIcon::Default);
@@ -1218,18 +1253,31 @@ fn a_column_border_follows_the_pointer_and_the_rest_stay_put() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Deployment.apps".into()));
     let before = column_borders(&mut h);
-    assert!(before.len() >= 4, "expected a border between neighbouring columns, got {before:?}");
+    assert!(
+        before.len() >= 4,
+        "expected a border between neighbouring columns, got {before:?}"
+    );
     // The border between two fixed columns (Pods | Replicas here).
     let k = 1;
     for dx in [-20.0, 30.0] {
         let before = column_borders(&mut h);
-        drag_from_to(&mut h, egui::pos2(before[k], HEADER_Y), egui::pos2(before[k] + dx, HEADER_Y));
+        drag_from_to(
+            &mut h,
+            egui::pos2(before[k], HEADER_Y),
+            egui::pos2(before[k] + dx, HEADER_Y),
+        );
         let after = column_borders(&mut h);
         assert_eq!(after.len(), before.len());
-        assert!((after[k] - (before[k] + dx)).abs() <= 2.0, "the border should follow: {before:?} -> {after:?}");
+        assert!(
+            (after[k] - (before[k] + dx)).abs() <= 2.0,
+            "the border should follow: {before:?} -> {after:?}"
+        );
         for (i, (b, a)) in before.iter().zip(&after).enumerate() {
             if i != k {
-                assert!((a - b).abs() <= 2.0, "border {i} must not move: {before:?} -> {after:?}");
+                assert!(
+                    (a - b).abs() <= 2.0,
+                    "border {i} must not move: {before:?} -> {after:?}"
+                );
             }
         }
     }
@@ -1253,11 +1301,18 @@ fn column_borders_can_only_be_grabbed_in_the_header() {
         );
     }
     // And dragging from a row there leaves every border where it was.
-    drag_from_to(&mut h, egui::pos2(x, HEADER_Y + 40.0), egui::pos2(x - 40.0, HEADER_Y + 40.0));
+    drag_from_to(
+        &mut h,
+        egui::pos2(x, HEADER_Y + 40.0),
+        egui::pos2(x - 40.0, HEADER_Y + 40.0),
+    );
     let after = column_borders(&mut h);
     assert_eq!(after.len(), borders.len());
     for (a, b) in after.iter().zip(&borders) {
-        assert!((a - b).abs() <= 2.0, "a drag in a row must not resize: {borders:?} -> {after:?}");
+        assert!(
+            (a - b).abs() <= 2.0,
+            "a drag in a row must not resize: {borders:?} -> {after:?}"
+        );
     }
 }
 
@@ -1269,10 +1324,17 @@ fn dragging_a_border_to_the_extreme_stops_at_the_neighbours_least_width() {
     let k = 1;
     for dx in [4000.0, -4000.0] {
         let now = column_borders(&mut h);
-        drag_from_to(&mut h, egui::pos2(now[k], HEADER_Y), egui::pos2((now[k] + dx).clamp(1.0, 1430.0), HEADER_Y));
+        drag_from_to(
+            &mut h,
+            egui::pos2(now[k], HEADER_Y),
+            egui::pos2((now[k] + dx).clamp(1.0, 1430.0), HEADER_Y),
+        );
         let after = column_borders(&mut h);
         assert_eq!(after.len(), before.len(), "no border may be lost: {after:?}");
-        assert!(after.windows(2).all(|w| w[1] - w[0] > 12.0), "columns must not collapse: {after:?}");
+        assert!(
+            after.windows(2).all(|w| w[1] - w[0] > 12.0),
+            "columns must not collapse: {after:?}"
+        );
     }
 }
 
@@ -1281,9 +1343,16 @@ fn a_double_click_on_a_border_restores_the_default_widths() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Deployment.apps".into()));
     let original = column_borders(&mut h);
-    drag_from_to(&mut h, egui::pos2(original[1], HEADER_Y), egui::pos2(original[1] - 25.0, HEADER_Y));
+    drag_from_to(
+        &mut h,
+        egui::pos2(original[1], HEADER_Y),
+        egui::pos2(original[1] - 25.0, HEADER_Y),
+    );
     let moved = column_borders(&mut h);
-    assert!((moved[1] - original[1] + 25.0).abs() <= 2.0, "{original:?} -> {moved:?}");
+    assert!(
+        (moved[1] - original[1] + 25.0).abs() <= 2.0,
+        "{original:?} -> {moved:?}"
+    );
     let at = egui::pos2(moved[1], HEADER_Y);
     h.event(egui::Event::PointerMoved(at));
     h.step();
@@ -1301,7 +1370,10 @@ fn a_double_click_on_a_border_restores_the_default_widths() {
     h.step();
     let restored = column_borders(&mut h);
     for (r, o) in restored.iter().zip(&original) {
-        assert!((r - o).abs() <= 2.0, "borders should be back: {original:?} -> {restored:?}");
+        assert!(
+            (r - o).abs() <= 2.0,
+            "borders should be back: {original:?} -> {restored:?}"
+        );
     }
 }
 

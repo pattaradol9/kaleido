@@ -31,7 +31,14 @@ impl Reassembler {
             }
             out.extend_from_slice(&payload[skip..]);
         } else {
-            if self.pending_bytes + payload.len() > MAX_PENDING {
+            let previous_len = self.pending.get(&seq).map_or(0, Vec::len);
+            // A retransmission may be shorter (different segmentation). Keep the longest
+            // copy, and count only new bytes against the limit before deciding to resync.
+            if previous_len >= payload.len() {
+                return out;
+            }
+            let pending_bytes = self.pending_bytes - previous_len + payload.len();
+            if pending_bytes > MAX_PENDING {
                 // Give up on the gap and carry on from here.
                 self.pending.clear();
                 self.pending_bytes = 0;
@@ -39,9 +46,8 @@ impl Reassembler {
                 out.extend_from_slice(payload);
                 return self.advance(out);
             }
-            if self.pending.insert(seq, payload.to_vec()).is_none() {
-                self.pending_bytes += payload.len();
-            }
+            self.pending.insert(seq, payload.to_vec());
+            self.pending_bytes = pending_bytes;
             return out;
         }
         self.advance(out)
@@ -120,5 +126,39 @@ mod tests {
         assert!(r.push(10, false, &big).is_empty());
         assert_eq!(r.push(10_000_000, false, b"zz"), b"zz");
         assert_eq!(r.push(10_000_002, false, b"!"), b"!");
+    }
+
+    #[test]
+    fn a_shorter_retransmission_keeps_the_pending_tail() {
+        let mut r = Reassembler::default();
+        assert_eq!(r.push(100, false, b"abc"), b"abc");
+        assert!(r.push(106, false, b"ghijkl").is_empty());
+        assert!(r.push(106, false, b"ghi").is_empty());
+        assert_eq!(r.push(103, false, b"def"), b"defghijkl");
+        assert_eq!(r.pending_bytes, 0);
+    }
+
+    #[test]
+    fn a_longer_retransmission_updates_the_pending_byte_count() {
+        let mut r = Reassembler::default();
+        r.push(100, false, b"abc");
+        r.push(106, false, b"ghi");
+        r.push(106, false, b"ghijkl");
+        assert_eq!(r.pending_bytes, 6);
+        assert_eq!(r.push(103, false, b"def"), b"defghijkl");
+        assert_eq!(r.pending_bytes, 0);
+    }
+
+    #[test]
+    fn retransmitting_a_full_pending_buffer_does_not_resync() {
+        let mut r = Reassembler::default();
+        r.push(0, false, b"a");
+        let big = vec![7; MAX_PENDING];
+        assert!(r.push(2, false, &big).is_empty());
+        assert!(r.push(2, false, &big).is_empty());
+        let out = r.push(1, false, b"b");
+        assert_eq!(out.len(), MAX_PENDING + 1);
+        assert_eq!(out[0], b'b');
+        assert_eq!(&out[1..], big);
     }
 }

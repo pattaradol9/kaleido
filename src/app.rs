@@ -1384,7 +1384,11 @@ impl App {
         };
         let factor = crate::display::factor(os_size);
         if (factor - self.display_factor).abs() > f32::EPSILON {
-            tracing::info!("monitor of {} x {} points: interface scaled by {factor}", os_size.x, os_size.y);
+            tracing::info!(
+                "monitor of {} x {} points: interface scaled by {factor}",
+                os_size.x,
+                os_size.y
+            );
             self.display_factor = factor;
         }
         theme::apply_scale(ctx, self.scale());

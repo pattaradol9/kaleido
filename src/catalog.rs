@@ -98,24 +98,48 @@ pub fn save_pasted(dir: &Path, text: &str) -> Result<PathBuf> {
     let dir = dir.join("kubeconfigs");
     std::fs::create_dir_all(&dir)?;
     let stamp = jiff::Timestamp::now().as_second();
-    let path = dir.join(format!("pasted-{stamp}.yaml"));
-    write_private(&path, text.as_bytes())?;
-    Ok(path)
+    for suffix in 0u64.. {
+        let path = dir.join(format!("pasted-{stamp}-{suffix}.yaml"));
+        // Exclusive creation protects previous imports, including simultaneous pastes.
+        match private_file(&path, true) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("exhausted kubeconfig file names")
 }
 
 /// Writes a file readable only by the current user, since kubeconfigs hold credentials.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    let mut file = private_file(path, false)?;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn private_file(path: &Path, exclusive: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create(!exclusive).create_new(exclusive);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // OpenOptions::mode only applies to new files. Tighten an existing file before
+        // writing credentials too.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// A `KUBECONFIG` value that selects `entry`'s context for kubectl and helm run in a terminal.
@@ -152,6 +176,42 @@ fn context_file(context: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kaleido-catalog-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rapid_pastes_keep_each_import() {
+        let dir = temp_dir();
+        let text = "apiVersion: v1\nkind: Config\ncontexts:\n- name: test\n  context: {cluster: test}\n";
+        let paths: BTreeSet<_> = (0..20).map(|_| save_pasted(&dir, text).unwrap()).collect();
+        assert_eq!(paths.len(), 20);
+        for path in paths {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rewriting_credentials_restricts_existing_permissions_and_truncates() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join("config");
+        std::fs::write(&path, "old credentials").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn context_files_stay_apart() {

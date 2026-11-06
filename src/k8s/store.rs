@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use eframe::egui;
 use futures::StreamExt;
 use kube::api::{ApiResource, DynamicObject};
-use kube::runtime::{WatchStreamExt, watcher};
+use kube::runtime::watcher;
 use kube::{Api, Client};
 use tokio::task::JoinHandle;
 
@@ -103,37 +103,58 @@ fn slim(mut obj: DynamicObject) -> DynamicObject {
 }
 
 async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::Context) {
-    let mut stream = watcher(api, watcher::Config::default()).default_backoff().boxed();
+    let mut stream = watcher(api.clone(), watcher::Config::default()).boxed();
     // Objects of an in-progress relist; swapped in at InitDone so the view never sees half a list.
     let mut pending: BTreeMap<Key, Arc<DynamicObject>> = BTreeMap::new();
+    let mut retry_delay = std::time::Duration::from_secs(1);
+    let mut last_error: Option<std::time::Instant> = None;
 
     while let Some(event) = stream.next().await {
-        let mut snap = inner.write().unwrap();
-        match event {
-            Ok(watcher::Event::Init) => pending.clear(),
-            Ok(watcher::Event::InitApply(obj)) => {
-                pending.insert(key(&obj), Arc::new(slim(obj)));
-                continue;
+        let failed = event.is_err();
+        {
+            let mut snap = inner.write().unwrap();
+            match event {
+                Ok(watcher::Event::Init) => pending.clear(),
+                Ok(watcher::Event::InitApply(obj)) => {
+                    pending.insert(key(&obj), Arc::new(slim(obj)));
+                    continue;
+                }
+                Ok(watcher::Event::InitDone) => {
+                    snap.items = std::mem::take(&mut pending);
+                    snap.state = StoreState::Ready;
+                }
+                Ok(watcher::Event::Apply(obj)) => {
+                    snap.items.insert(key(&obj), Arc::new(slim(obj)));
+                    snap.state = StoreState::Ready;
+                }
+                Ok(watcher::Event::Delete(obj)) => {
+                    snap.items.remove(&key(&obj));
+                    snap.state = StoreState::Ready;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Kubernetes watch interrupted; retrying with a fresh list");
+                    snap.state = StoreState::Error(describe_error(&err));
+                }
             }
-            Ok(watcher::Event::InitDone) => {
-                snap.items = std::mem::take(&mut pending);
-                snap.state = StoreState::Ready;
-            }
-            Ok(watcher::Event::Apply(obj)) => {
-                snap.items.insert(key(&obj), Arc::new(slim(obj)));
-                snap.state = StoreState::Ready;
-            }
-            Ok(watcher::Event::Delete(obj)) => {
-                snap.items.remove(&key(&obj));
-            }
-            Err(err) => {
-                snap.state = StoreState::Error(describe_error(&err));
-            }
+            snap.revision += 1;
         }
-        snap.revision += 1;
-        drop(snap);
         // A busy cluster sends many events a second; one repaint covers a burst of them.
         ctx.request_repaint_after(REPAINT_DELAY);
+        if failed {
+            // Resuming a watch can be silent (bookmarks are hidden by kube-runtime), so
+            // waiting for Apply to clear the error can leave a healthy idle cluster red
+            // forever. Start a new list/watch to verify recovery and refresh the snapshot.
+            // Keep the previous items until InitDone, and back off repeated failures.
+            if last_error.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+                retry_delay = std::time::Duration::from_secs(1);
+            }
+            last_error = Some(std::time::Instant::now());
+            pending.clear();
+            drop(stream);
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
+            stream = watcher(api.clone(), watcher::Config::default()).boxed();
+        }
     }
 }
 
@@ -149,6 +170,86 @@ fn describe_error(err: &watcher::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_broken_watch_relists_and_recovers_without_object_changes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::try_from(kube::Config::new(
+            format!("http://{}", listener.local_addr().unwrap()).parse().unwrap(),
+        ))
+        .unwrap();
+        let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut bytes).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                if step % 2 == 0 {
+                    assert!(!request.contains("watch=true"), "recovery must relist: {request}");
+                    let items = if step == 0 {
+                        r#"[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"old","resourceVersion":"10"}}]"#
+                    } else {
+                        "[]"
+                    };
+                    let body = format!(
+                        r#"{{"apiVersion":"v1","kind":"ConfigMapList","metadata":{{"resourceVersion":"20"}},"items":{items}}}"#
+                    );
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                } else {
+                    assert!(request.contains("watch=true"));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+                    if step == 1 {
+                        // End the body mid-chunk, as a proxy or broken connection can do.
+                        socket.write_all(b"10\r\n{").await.unwrap();
+                    } else {
+                        recovered_tx.send(()).unwrap();
+                        let _ = release_rx.await;
+                        return;
+                    }
+                }
+            }
+        });
+        let store = Store::start(
+            client,
+            ApiResource::erase::<k8s_openapi::api::core::v1::ConfigMap>(&()),
+            egui::Context::default(),
+        );
+        timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let snapshot = store.read();
+                    if matches!(snapshot.state, StoreState::Error(_)) {
+                        assert_eq!(snapshot.items.len(), 1, "keep the last snapshot while disconnected");
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(10), recovered_rx).await.unwrap().unwrap();
+        // The second watch stays silent: only the successful relist can clear the error.
+        {
+            let snapshot = store.read();
+            assert_eq!(snapshot.state, StoreState::Ready);
+            assert!(snapshot.items.is_empty(), "recovery must also remove stale objects");
+        }
+        drop(store);
+        let _ = release_tx.send(());
+        server.await.unwrap();
+    }
 
     #[test]
     fn slim_drops_field_ownership_and_keeps_the_rest() {

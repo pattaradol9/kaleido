@@ -4,6 +4,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use futures::FutureExt;
 
 /// The eventual result of a future spawned on the tokio runtime.
 pub struct Task<T> {
@@ -20,7 +21,11 @@ impl<T: Send + 'static> Task<T> {
         let out = slot.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let result = future.await;
+            // A panic must complete the slot too, otherwise the UI spins forever.
+            let result = std::panic::AssertUnwindSafe(future)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("background task panicked")));
             *out.lock().unwrap() = Some(result);
             ctx.request_repaint();
         });
@@ -38,4 +43,39 @@ pub fn poll<T: Send + 'static>(task: &mut Option<Task<T>>) -> Option<anyhow::Res
     let result = task.as_ref()?.take()?;
     *task = None;
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn finish<T: Send + 'static>(task: Task<T>) -> anyhow::Result<T> {
+        let mut task = Some(task);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(result) = poll(&mut task) {
+                    break result;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task must finish");
+        assert!(task.is_none());
+        result
+    }
+
+    #[tokio::test]
+    async fn completion_and_errors_clear_the_task() {
+        let ctx = egui::Context::default();
+        assert_eq!(finish(Task::spawn(&ctx, async { Ok(42) })).await.unwrap(), 42);
+        let result = finish(Task::<()>::spawn(&ctx, async { anyhow::bail!("failed") })).await;
+        assert_eq!(result.unwrap_err().to_string(), "failed");
+    }
+
+    #[tokio::test]
+    async fn a_panic_returns_an_error_instead_of_leaving_the_task_pending() {
+        let task = Task::<()>::spawn(&egui::Context::default(), async { panic!("test panic") });
+        assert_eq!(finish(task).await.unwrap_err().to_string(), "background task panicked");
+    }
 }

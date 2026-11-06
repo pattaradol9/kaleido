@@ -232,7 +232,10 @@ pub fn show(
                 }
                 StoreState::Error(err) => {
                     super::dot(ui, p.error);
-                    ui.add(egui::Label::new(RichText::new(err).color(p.error)).truncate());
+                    ui.add(egui::Label::new(RichText::new("Updates interrupted; retrying…").color(p.error)).truncate())
+                        .on_hover_text(format!(
+                            "{err}\nShowing the last received data. Retrying automatically."
+                        ));
                 }
                 StoreState::Ready => {
                     super::dot(ui, p.ok);
@@ -597,7 +600,11 @@ pub fn show(
                 } else {
                     // At rest only a short tick in the header marks the border.
                     let (mid, half) = (band.center().y, size::TABLE_HEADER * 0.28);
-                    handle_painter.vline(x, (mid - half)..=(mid + half), Stroke::new(1.0, p.muted.gamma_multiply(0.35)));
+                    handle_painter.vline(
+                        x,
+                        (mid - half)..=(mid + half),
+                        Stroke::new(1.0, p.muted.gamma_multiply(0.35)),
+                    );
                 }
             }
             if changed {

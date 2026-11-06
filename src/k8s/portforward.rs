@@ -8,7 +8,7 @@ use k8s_openapi::api::core::v1::{Pod, Service};
 use kube::Api;
 use kube::api::ListParams;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::conn::Connection;
 
@@ -109,9 +109,21 @@ async fn accept_loop(
     connections: Arc<Mutex<u64>>,
     ctx: egui::Context,
 ) {
+    // The set owns every accepted connection: stopping the listener aborts the transfers too.
+    // Reap completed tasks as we go so a long-lived forward does not accumulate handles.
+    let mut transfers = JoinSet::new();
     loop {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            continue;
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = transfers.join_next(), if !transfers.is_empty() => continue,
+        };
+        let (mut socket, _) = match accepted {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                *state.lock().unwrap() = ForwardState::Error(err.to_string());
+                ctx.request_repaint();
+                return;
+            }
         };
         *connections.lock().unwrap() += 1;
         let (conn, namespace, name, state, ctx) = (
@@ -121,7 +133,7 @@ async fn accept_loop(
             state.clone(),
             ctx.clone(),
         );
-        tokio::spawn(async move {
+        transfers.spawn(async move {
             let result = async {
                 let (pod, port) = resolve(&conn, target, &namespace, &name, remote_port).await?;
                 let pods: Api<Pod> = Api::namespaced(conn.client.clone(), &namespace);
@@ -199,4 +211,52 @@ async fn resolve(conn: &Connection, target: Target, namespace: &str, name: &str,
             .with_context(|| format!("no container port named {named}"))?,
     };
     Ok((pod.metadata.name.clone().unwrap_or_default(), target_port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+    use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn stopping_a_forward_closes_connections_waiting_on_the_api() {
+        let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = egui::Context::default();
+        let mut conn = Connection::offline(
+            crate::demo::entry(),
+            "test",
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            ctx.clone(),
+        )
+        .unwrap();
+        conn.client = kube::Client::try_from(kube::Config::new(
+            format!("http://{}", api.local_addr().unwrap()).parse().unwrap(),
+        ))
+        .unwrap();
+        let forward = Forward::start(Arc::new(conn), Target::Pod, "test".into(), "pod".into(), 80, 0, ctx)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", forward.local_port)).await.unwrap();
+        let (mut upstream, _) = timeout(Duration::from_secs(5), api.accept()).await.unwrap().unwrap();
+        let mut bytes = [0; 1024];
+        assert!(
+            timeout(Duration::from_secs(5), upstream.read(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap()
+                > 0
+        );
+        drop(forward);
+        assert_eq!(
+            timeout(Duration::from_secs(5), client.read(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
 }
