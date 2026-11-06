@@ -15,6 +15,7 @@ use crate::k8s::kinds::Page;
 use crate::k8s::portforward::{Forward, ForwardState, Target};
 use crate::k8s::util::{self, Health};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 fn in_namespaces(view: &ClusterView, obj: &DynamicObject) -> bool {
     view.namespaces.is_empty() || view.namespaces.contains(util::namespace(obj))
@@ -330,7 +331,8 @@ pub fn cluster(
     });
 }
 
-/// A stat tile: small caption, big value, a coloured accent edge, and `extra` drawn underneath.
+/// A stat tile: a status dot with a small caption, a big value, a note, and `extra` underneath.
+/// The dot carries the colour, so the tile itself stays as calm as the other cards.
 #[allow(clippy::too_many_arguments)]
 fn stat(
     ui: &mut egui::Ui,
@@ -341,30 +343,33 @@ fn stat(
     p: &Palette,
     extra: impl FnOnce(&mut egui::Ui),
 ) {
-    let r = card(ui, p, |ui| {
+    card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.set_min_height(STAT_HEIGHT);
-        ui.label(
-            RichText::new(label.to_uppercase())
-                .size(11.0)
-                .strong()
-                .extra_letter_spacing(0.6)
-                .color(p.muted),
-        );
-        ui.add_space(space::XXS);
-        ui.label(RichText::new(value).size(28.0).strong().color(p.text));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(dot.center(), 6.0, color.gamma_multiply(0.22));
+            ui.painter().circle_filled(dot.center(), 3.5, color);
+            ui.label(
+                RichText::new(label.to_uppercase())
+                    .size(11.0)
+                    .semibold()
+                    .extra_letter_spacing(0.6)
+                    .color(p.muted),
+            );
+        });
+        ui.add_space(space::XS);
+        ui.label(RichText::new(value).size(28.0).semibold().color(p.text));
         ui.label(RichText::new(caption).size(12.0).color(p.muted));
         ui.add_space(space::S);
         extra(ui);
-        ui.min_rect()
     });
-    let edge = egui::Rect::from_min_size(r.min - egui::vec2(16.0, 16.0), egui::vec2(3.0, r.height() + 32.0));
-    ui.painter()
-        .rect_filled(edge.shrink2(egui::vec2(0.0, 12.0)), 2.0, color);
 }
 
 /// Height every stat tile has at least, so a row of them lines up.
-const STAT_HEIGHT: f32 = 100.0;
+const STAT_HEIGHT: f32 = 112.0;
 
 /// Colour for a share of capacity that is being used: calm until it gets tight.
 fn pressure(fraction: f32, calm: egui::Color32, p: &Palette) -> egui::Color32 {
@@ -385,7 +390,7 @@ fn resource_card(ui: &mut egui::Ui, r: &Resource, p: &Palette) {
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(r.title).size(16.0).strong());
+            ui.label(RichText::new(r.title).size(16.0).semibold());
             ui.label(RichText::new(&r.subtitle).color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match r.used {
                 Some(used) => {
@@ -393,7 +398,7 @@ fn resource_card(ui: &mut egui::Ui, r: &Resource, p: &Palette) {
                     ui.label(
                         RichText::new(format!("{:.0}%", share(used) * 100.0))
                             .size(22.0)
-                            .strong(),
+                            .semibold(),
                     );
                 }
                 None => {
@@ -470,7 +475,7 @@ fn node_card(ui: &mut egui::Ui, nodes: &[NodeUsage], p: &Palette, actions: &mut 
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Nodes").size(15.0).strong());
+            ui.label(RichText::new("Nodes").size(15.0).semibold());
             ui.label(RichText::new("busiest first").color(p.muted));
         });
         ui.add_space(space::S);
@@ -542,7 +547,7 @@ fn node_bar(ui: &mut egui::Ui, share: Option<f32>, width: f32, p: &Palette) {
 fn busiest_pods_card(ui: &mut egui::Ui, cpu: &[PodUsage], memory: &[PodUsage], p: &Palette, actions: &mut Vec<Action>) {
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Busiest pods").size(15.0).strong());
+        ui.label(RichText::new("Busiest pods").size(15.0).semibold());
         ui.add_space(space::M);
         let lists: [(RankedList, &[PodUsage]); 2] = [
             (("CPU", |u| u.cpu, cores), cpu),
@@ -550,7 +555,7 @@ fn busiest_pods_card(ui: &mut egui::Ui, cpu: &[PodUsage], memory: &[PodUsage], p
         ];
         ui.columns(2, |cols| {
             for (col, ((title, value, format), pods)) in cols.iter_mut().zip(lists) {
-                col.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(p.muted));
+                col.label(RichText::new(title.to_uppercase()).size(11.0).semibold().color(p.muted));
                 col.add_space(space::XS);
                 let top = pods.first().map_or(0.0, value);
                 for pod in pods {
@@ -618,7 +623,7 @@ fn warnings(ui: &mut egui::Ui, rows: &[WarningRow], p: &Palette, actions: &mut V
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Warnings").strong().size(15.0));
+            ui.label(RichText::new("Warnings").semibold().size(15.0));
             ui.label(RichText::new(rows.len().to_string()).color(if rows.is_empty() { p.ok } else { p.warning }));
         });
         ui.add_space(space::S);
@@ -692,7 +697,7 @@ pub fn workloads(
                         card(ui, p, |ui| {
                             ui.set_min_size(egui::vec2(222.0, 110.0));
                             let title_text = RichText::new(format!("{title} ({})", items.len()))
-                                .strong()
+                                .semibold()
                                 .size(15.0)
                                 .color(p.accent);
                             if ui
@@ -741,7 +746,7 @@ pub fn workloads(
         events.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Events").strong().size(15.0));
+            ui.label(RichText::new("Events").semibold().size(15.0));
             ui.add_space(space::S);
             if events.is_empty() {
                 ui.label(RichText::new("No recent events").color(p.muted));

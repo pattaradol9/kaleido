@@ -11,6 +11,7 @@ use super::configure::{is_cpu, is_memory, is_quota};
 use super::glyph::Icon;
 use super::{size, space};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 #[derive(Clone, Copy)]
 pub enum Ty {
@@ -1015,7 +1016,7 @@ pub fn show(ui: &mut egui::Ui, schema: &Schema, key: &str, doc: &mut Value, was:
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = space::M;
                         ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                            ui.add(egui::Label::new(RichText::new(title).semibold()).truncate());
                             if *grow {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if super::icon_button(ui, Icon::Close, "Remove", p).clicked() {

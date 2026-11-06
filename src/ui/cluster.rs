@@ -12,6 +12,7 @@ use crate::k8s::kinds::{self, CRD_KEY, CUSTOM, Entry, Page};
 use crate::k8s::portforward::Forward;
 use crate::k8s::util;
 use crate::settings::Settings;
+use crate::theme::Weight as _;
 use crate::theme::{self, Palette};
 
 pub fn show(
@@ -33,7 +34,7 @@ pub fn show(
                 ui.label(
                     RichText::new(format!("Connecting to {}", view.entry.context))
                         .size(17.0)
-                        .strong(),
+                        .semibold(),
                 );
                 ui.add_space(space::XS);
                 ui.label(RichText::new(&view.entry.server).color(p.muted));
@@ -43,7 +44,7 @@ pub fn show(
         ConnState::Failed(err) => {
             let err = err.clone();
             centered_card(root, p, |ui| {
-                ui.label(RichText::new("Couldn't connect").size(18.0).strong().color(p.error));
+                ui.label(RichText::new("Couldn't connect").size(18.0).semibold().color(p.error));
                 ui.add_space(space::XS);
                 ui.label(RichText::new(&view.entry.context).color(p.muted));
                 ui.add_space(space::M);
@@ -118,8 +119,16 @@ fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::U
 fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[Forward]) {
     egui::Panel::bottom("status-bar")
         .exact_size(size::STATUS_BAR)
-        .frame(egui::Frame::new().fill(p.hotbar).inner_margin(margin_xy(space::L, 0.0)))
+        .frame(
+            egui::Frame::new()
+                .fill(p.sidebar)
+                .inner_margin(margin_xy(space::L, 0.0)),
+        )
         .show(root, |ui| {
+            // A hairline on top, as between the other panels, rather than a darker band.
+            let top = ui.max_rect().top();
+            let span = ui.max_rect().x_range().expand(space::L);
+            ui.painter().hline(span, top, Stroke::new(1.0, p.border));
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 let item = |text: String| RichText::new(text).color(p.muted).size(11.5);
@@ -290,7 +299,7 @@ fn cluster_header(ui: &mut egui::Ui, view: &ClusterView, conn: &Connection, sett
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XXS;
             ui.add_space(space::XXS);
-            ui.add(egui::Label::new(RichText::new(&name).strong().size(14.0).color(p.text)).truncate());
+            ui.add(egui::Label::new(RichText::new(&name).semibold().size(14.0).color(p.text)).truncate());
             ui.label(
                 RichText::new(format!("Kubernetes {}", conn.server_version))
                     .size(11.5)
@@ -484,13 +493,9 @@ impl<'a> NavRow<'a> {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, self.label));
         let painter = ui.painter();
         let hovered = response.hovered();
+        // The current page is a soft accent pill; there is no edge bar, the pill alone marks it.
         if self.selected {
-            painter.rect_filled(rect, super::radius::M, p.tint(p.accent, p.sidebar, 0.16));
-            let bar = egui::Rect::from_min_size(
-                rect.left_top() + egui::vec2(0.0, 7.0),
-                egui::vec2(3.0, rect.height() - 14.0),
-            );
-            painter.rect_filled(bar, 1.5, p.accent);
+            painter.rect_filled(rect, super::radius::M, p.tint(p.accent, p.sidebar, 0.15));
         } else if hovered {
             painter.rect_filled(rect, super::radius::M, p.tint(p.text, p.sidebar, 0.05));
         }
@@ -512,7 +517,12 @@ impl<'a> NavRow<'a> {
         } else {
             p.muted
         };
-        let font = egui::FontId::proportional(if self.depth == 0 { 13.5 } else { 13.0 });
+        let family = if self.selected {
+            theme::medium()
+        } else {
+            egui::FontFamily::Proportional
+        };
+        let font = egui::FontId::new(if self.depth == 0 { 13.5 } else { 13.0 }, family);
         let right_reserve = 40.0;
         let galley = painter.layout(self.label.to_string(), font, color, f32::INFINITY);
         let clip = egui::Rect::from_min_max(
@@ -596,7 +606,7 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                         p.muted.gamma_multiply(0.6),
                     );
                 }
-                ui.label(RichText::new(title).size(17.0).strong().color(p.text));
+                ui.label(RichText::new(title).size(17.0).semibold().color(p.text));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
@@ -651,7 +661,7 @@ pub fn paint_avatar(painter: &egui::Painter, rect: egui::Rect, name: &str) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         theme::initials(name),
-        egui::FontId::proportional(size * 0.4),
+        egui::FontId::new(size * 0.38, theme::semibold()),
         egui::Color32::WHITE,
     );
 }

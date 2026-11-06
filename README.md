@@ -41,7 +41,10 @@ settings are never saved.
 
 Requirements: `helm` on `PATH` (or set its path in Preferences) for the Helm pages. The Istio upgrade wizard also needs `istioctl` (Preferences > Helm) for its pre-check and for meshes installed with it; an install or upgrade must use the `istioctl` of the version you are moving to. `kubectl` is only
 needed inside the terminal. The window reopens where and how large it was left, or maximized, and is moved back onto a visible monitor if the one it was on is gone (kept in `app.ron` next to `settings.json`; `--demo` remembers nothing). Settings, including the theme, live in `~/.config/kaleido/settings.json`
-(`~/Library/Application Support/kaleido` on macOS, `%APPDATA%\kaleido` on Windows). A Nerd Font found through
+(`~/Library/Application Support/kaleido` on macOS, `%APPDATA%\kaleido` on Windows). The interface is set in
+[Inter](https://github.com/rsms/inter), bundled in `assets/fonts` under the SIL Open Font License
+(`assets/fonts/Inter-OFL.txt`); being a variable font, the one file gives the regular, medium and semibold
+weights. A Nerd Font found through
 fontconfig (or in the system and user font folders on Windows and macOS) is used as a fallback, so
 shell prompts with powerline glyphs render in the terminal.
 

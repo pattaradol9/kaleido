@@ -27,6 +27,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Stroke};
 pub use glyph::Icon;
 
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 /// Spacing scale in logical points. Margins, gaps and padding all come from this scale, so
 /// screens line up with each other; avoid one-off numbers.
@@ -41,11 +42,16 @@ pub mod space {
     pub const XXL: f32 = 32.0;
 }
 
-/// Corner radii.
+/// Corner radii. Generous, so controls and cards read as soft shapes rather than boxes.
 pub mod radius {
-    pub const S: u8 = 4;
-    pub const M: u8 = 6;
-    pub const L: u8 = 10;
+    /// Tags, chips and small marks.
+    pub const S: u8 = 6;
+    /// Buttons, fields, rows and menu items.
+    pub const M: u8 = 8;
+    /// Cards and menus.
+    pub const L: u8 = 12;
+    /// Windows and dialogs.
+    pub const XL: u8 = 14;
 }
 
 /// Fixed heights of bars, controls and rows.
@@ -150,7 +156,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     };
     ui.painter().rect(
         rect,
-        4.0,
+        radius::S,
         fill,
         Stroke::new(1.0, color.gamma_multiply(0.4)),
         egui::StrokeKind::Inside,
@@ -197,7 +203,7 @@ pub fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
     ui.label(
         RichText::new(title.to_uppercase())
             .size(11.0)
-            .strong()
+            .semibold()
             .extra_letter_spacing(0.6)
             .color(p.muted),
     );
@@ -304,17 +310,12 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CARD_RADIUS)
         .inner_margin(margin(space::L))
-        .shadow(egui::Shadow {
-            offset: [0, 2],
-            blur: 8,
-            spread: 0,
-            color: Color32::from_black_alpha(28),
-        })
+        .shadow(p.card_shadow())
 }
 
 /// A status pill: tinted background, coloured dot and text.
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui::Response {
-    let font = egui::FontId::proportional(12.0);
+    let font = egui::FontId::new(12.0, crate::theme::medium());
     let max_text = (ui.available_width() - 26.0).max(24.0);
     let mut shown: String = text.to_string();
     let mut galley = ui.painter().layout_no_wrap(shown.clone(), font.clone(), color);
@@ -351,7 +352,7 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui:
 pub fn tag(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), color);
+        .layout_no_wrap(text.to_string(), egui::FontId::new(11.5, crate::theme::medium()), color);
     let size = egui::vec2(galley.size().x + 2.0 * space::S, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, radius::S, p.tint(color, p.card, 0.14));
@@ -404,7 +405,7 @@ pub fn data_table(
                         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.border));
                         ui.label(
                             RichText::new(title.to_uppercase())
-                                .strong()
+                                .semibold()
                                 .size(11.0)
                                 .extra_letter_spacing(0.4)
                                 .color(p.muted),
@@ -443,9 +444,14 @@ pub fn link(ui: &mut egui::Ui, text: &str, p: &Palette) -> bool {
 /// An underlined tab, used for drawer and page tabs.
 pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
     let color = if selected { p.text } else { p.muted };
+    let family = if selected {
+        crate::theme::medium()
+    } else {
+        egui::FontFamily::Proportional
+    };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), egui::FontId::proportional(13.5), color);
+        .layout_no_wrap(label.to_string(), egui::FontId::new(13.5, family), color);
     let size = egui::vec2(galley.size().x + 20.0, 30.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
@@ -611,7 +617,7 @@ pub fn more_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(MORE_BUTTON, egui::Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     if response.hovered() || open {
-        ui.painter().rect_filled(rect, 6.0, p.hover());
+        ui.painter().rect_filled(rect, radius::M, p.hover());
     }
     let color = if response.hovered() || open { p.text } else { p.muted };
     for dx in [-5.0, 0.0, 5.0] {
@@ -706,14 +712,18 @@ impl egui::Widget for Button<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let p = self.p;
         let (height, pad, font) = if self.small {
-            (size::CONTROL_S, space::M, egui::FontId::proportional(12.5))
+            (
+                size::CONTROL_S,
+                space::M,
+                egui::FontId::new(12.5, crate::theme::medium()),
+            )
         } else {
-            (size::CONTROL, space::M, egui::FontId::proportional(13.5))
+            (size::CONTROL, space::M, egui::FontId::new(13.0, crate::theme::medium()))
         };
         let (base, border, text) = match self.variant {
             Variant::Secondary => (p.tint(p.text, p.panel, 0.06), p.border, p.text),
-            Variant::Primary => (p.accent, Color32::TRANSPARENT, p.on_accent),
-            Variant::Danger => (p.error, Color32::TRANSPARENT, Color32::WHITE),
+            Variant::Primary => (p.solid(p.accent, p.on_accent), Color32::TRANSPARENT, p.on_accent),
+            Variant::Danger => (p.solid(p.error, Color32::WHITE), Color32::TRANSPARENT, Color32::WHITE),
         };
         let galley = ui.painter().layout_no_wrap(self.label.clone(), font, text);
         let chevron = if self.chevron { CHEVRON.x + space::S } else { 0.0 };
@@ -1023,7 +1033,7 @@ pub fn dialog_frame(p: &Palette) -> egui::Frame {
 
 /// A dialog's title, with an optional muted line under it.
 pub fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str, p: &Palette) {
-    ui.label(RichText::new(title).size(17.0).strong().color(p.text));
+    ui.label(RichText::new(title).size(17.0).semibold().color(p.text));
     if !subtitle.is_empty() {
         ui.add_space(space::S);
         ui.add(egui::Label::new(RichText::new(subtitle).color(p.muted)).wrap());

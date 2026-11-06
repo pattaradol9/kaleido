@@ -398,6 +398,7 @@ impl App {
         };
         theme::apply(ctx, theme::theme(&settings.theme));
         theme::apply_scale(ctx, settings.ui_scale());
+        theme::install_fonts(ctx);
         let entry = crate::demo::entry();
         let conn = Arc::new(crate::demo::connection(ctx.clone())?);
         let mut view = ClusterView::new(entry.clone(), ConnState::Ready(conn), BTreeSet::new());

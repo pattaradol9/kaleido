@@ -20,6 +20,7 @@ use crate::k8s::util;
 use crate::settings::Settings;
 use crate::task::{self, Task};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 /// How often the agent's rollout is checked while it isn't fully ready.
 const STATUS_POLL: Duration = Duration::from_secs(2);
@@ -583,7 +584,7 @@ fn install_card(
         super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
             ui.set_width(560.0);
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                ui.label(RichText::new("Capture network traffic").size(20.0).strong());
+                ui.label(RichText::new("Capture network traffic").size(20.0).semibold());
                 ui.add_space(space::S);
                 ui.add(
                     egui::Label::new(
@@ -1116,15 +1117,15 @@ fn detail(ui: &mut egui::Ui, t: &Traffic, resolver: Option<&Resolver>, side: &mu
         match t {
             Traffic::Http(h) => {
                 super::tag(ui, method_label(h), p.accent, p);
-                ui.add(egui::Label::new(RichText::new(&h.path).strong().size(15.0)).truncate());
+                ui.add(egui::Label::new(RichText::new(&h.path).semibold().size(15.0)).truncate());
             }
             Traffic::Dns(d) => {
                 super::tag(ui, "DNS", p.warning, p);
-                ui.add(egui::Label::new(RichText::new(&d.name).strong().size(15.0)).truncate());
+                ui.add(egui::Label::new(RichText::new(&d.name).semibold().size(15.0)).truncate());
             }
             Traffic::Query(q) => {
                 super::tag(ui, &q.operation, DB_COLOR, p);
-                ui.add(egui::Label::new(RichText::new(one_line(&q.statement)).strong().size(15.0)).truncate());
+                ui.add(egui::Label::new(RichText::new(one_line(&q.statement)).semibold().size(15.0)).truncate());
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

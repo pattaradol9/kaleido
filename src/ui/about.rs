@@ -6,6 +6,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 use super::{dialog_footer, link, primary_button, space, tool_button};
 use crate::app::Action;
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 use crate::update::{self, Release, State};
 
 /// Draws the About dialog's contents. Returns true when it should close.
@@ -15,7 +16,7 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, state: &mut State, actions: &mut Vec
     ui.vertical_centered(|ui| {
         ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(72.0, 72.0)));
         ui.add_space(space::M);
-        ui.label(RichText::new("Kaleido").size(22.0).strong().color(p.text));
+        ui.label(RichText::new("Kaleido").size(22.0).semibold().color(p.text));
         ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(p.muted));
         ui.add_space(space::S);
         ui.label(RichText::new(env!("CARGO_PKG_DESCRIPTION")).color(p.text));
@@ -54,7 +55,7 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
             busy(ui, "Checking for updates…", p);
         }
         State::UpToDate => {
-            ui.label(RichText::new("You're up to date").strong().color(p.ok));
+            ui.label(RichText::new("You're up to date").semibold().color(p.ok));
             ui.add_space(space::S);
             if tool_button(ui, "Check again", p).clicked() {
                 next = Some(State::check(ui.ctx()));
@@ -63,7 +64,7 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
         State::Available(release) => {
             ui.label(
                 RichText::new(format!("Version {} is available", release.version))
-                    .strong()
+                    .semibold()
                     .color(p.accent),
             );
             notes(ui, release, p);
@@ -88,7 +89,7 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
         }
         State::Downloaded(path) => {
             let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
-            ui.label(RichText::new("Downloaded").strong().color(p.ok));
+            ui.label(RichText::new("Downloaded").semibold().color(p.ok));
             ui.add_space(space::XS);
             ui.add(egui::Label::new(RichText::new(format!("Saved to {}", path.display())).color(p.muted)).wrap());
             ui.add_space(space::XS);

@@ -8,6 +8,7 @@ use crate::catalog;
 use crate::settings::Settings;
 use crate::theme;
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -88,7 +89,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 .inner_margin(margin_xy(space::M, space::XL)),
         )
         .show(root, |ui| {
-            ui.label(RichText::new("Preferences").strong().size(16.0));
+            ui.label(RichText::new("Preferences").semibold().size(16.0));
             ui.add_space(space::M);
             ui.spacing_mut().item_spacing.y = space::XXS;
             for item in Section::ALL {
@@ -114,7 +115,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         )
         .show(root, |ui| {
             super::scroll_to_edge(ui, space::XXL, |ui| {
-                ui.heading(RichText::new(section.title()).strong());
+                ui.heading(RichText::new(section.title()).semibold());
                 ui.add_space(space::XXS);
                 ui.label(RichText::new(section.about()).color(p.muted));
                 ui.add_space(space::XL);
@@ -149,29 +150,28 @@ fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    // The same soft accent pill as the cluster sidebar's current page.
     let fill = if selected {
-        p.tint(p.accent, p.sidebar, 0.16)
+        p.tint(p.accent, p.sidebar, 0.15)
     } else if response.hovered() {
-        p.tint(p.text, p.sidebar, 0.06)
+        p.tint(p.text, p.sidebar, 0.05)
     } else {
         egui::Color32::TRANSPARENT
     };
     let color = if selected { p.text } else { p.muted };
     let color = if response.hovered() { p.text } else { color };
+    let family = if selected {
+        crate::theme::medium()
+    } else {
+        egui::FontFamily::Proportional
+    };
     let painter = ui.painter();
     painter.rect_filled(rect, radius::M, fill);
-    if selected {
-        let bar = egui::Rect::from_min_size(
-            rect.left_top() + egui::vec2(0.0, space::S),
-            egui::vec2(2.0, rect.height() - 2.0 * space::S),
-        );
-        painter.rect_filled(bar, 1.0, p.accent);
-    }
     painter.text(
         egui::pos2(rect.left() + space::M, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.5),
+        egui::FontId::new(13.5, family),
         color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -180,7 +180,7 @@ fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui
 /// A titled group of settings: a small heading above one card whose rows are split by hairlines.
 fn group(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     if !title.is_empty() {
-        ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(p.muted));
+        ui.label(RichText::new(title.to_uppercase()).size(11.0).semibold().color(p.muted));
         ui.add_space(space::S);
     }
     super::card_rows(ui, p, add);
@@ -202,7 +202,7 @@ fn setting(
             if hint.is_empty() {
                 lead(ui);
             }
-            ui.label(RichText::new(label).strong());
+            ui.label(RichText::new(label).semibold());
             if !hint.is_empty() {
                 ui.label(RichText::new(hint).size(12.0).color(p.muted));
             }
@@ -300,7 +300,7 @@ fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
             },
         );
     });
-    ui.label(RichText::new("THEME").size(11.0).strong().color(p.muted));
+    ui.label(RichText::new("THEME").size(11.0).semibold().color(p.muted));
     ui.add_space(space::S);
     let current = theme::theme(&app.settings.theme).id;
     // As many columns as fit, widened to fill the row.
@@ -505,7 +505,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
             ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(56.0, 56.0)));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
-                ui.label(RichText::new("Kaleido").size(20.0).strong());
+                ui.label(RichText::new("Kaleido").size(20.0).semibold());
                 ui.label(RichText::new(env!("CARGO_PKG_DESCRIPTION")).color(p.muted));
                 if super::link(ui, "Source on GitHub", p) {
                     actions.push(Action::OpenUrl(format!("https://github.com/{}", crate::update::REPO)));
@@ -561,7 +561,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                     if busy {
                         ui.spinner();
                     }
-                    ui.label(RichText::new(title).strong().color(color));
+                    ui.label(RichText::new(title).semibold().color(color));
                 });
                 if !hint.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&hint).size(12.0).color(p.muted)).wrap());
@@ -737,9 +737,9 @@ fn tile(
         .inner_margin(margin(space::L))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(p.muted));
+            ui.label(RichText::new(title.to_uppercase()).size(11.0).semibold().color(p.muted));
             ui.add_space(space::XS);
-            ui.label(RichText::new(value).size(24.0).strong());
+            ui.label(RichText::new(value).size(24.0).semibold());
             ui.label(RichText::new(hint).size(12.0).color(p.muted));
             ui.add_space(space::M);
             graph(ui, p, history, floor, label);

@@ -15,6 +15,7 @@ use crate::settings::Settings;
 use crate::task::{self, Task};
 use crate::term::TermSession;
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 use crate::ui::terminal::{self, TermView};
 use crate::ui::yaml;
 
@@ -591,7 +592,7 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f3
 
 fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Palette) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(e.obj.label()).strong());
+        ui.label(RichText::new(e.obj.label()).semibold());
         let dirty = e.text != e.original;
         if dirty {
             ui.label(RichText::new("• modified").color(p.pending));

@@ -49,8 +49,10 @@ fn main() -> Result<()> {
         options,
         Box::new(move |cc| {
             if demo {
+                let app = app::App::demo(&cc.egui_ctx)?;
+                // After the demo's own fonts, which leave the system's out for the UI tests.
                 kaleido::theme::install_fallback_fonts(&cc.egui_ctx);
-                return Ok(Box::new(app::App::demo(&cc.egui_ctx)?));
+                return Ok(Box::new(app));
             }
             tray::wake_on_events(&cc.egui_ctx);
             #[cfg(target_os = "macos")]

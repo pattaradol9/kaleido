@@ -7,6 +7,7 @@ use super::{margin_xy, radius, space};
 use crate::app::{Action, App, ConnState, Screen};
 use crate::catalog::ClusterEntry;
 use crate::settings::CatalogLayout;
+use crate::theme::Weight as _;
 use crate::theme::{self, Palette};
 
 #[derive(Default)]
@@ -225,7 +226,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = space::XXS;
-                    ui.label(RichText::new("Catalog").size(24.0).strong());
+                    ui.label(RichText::new("Catalog").size(24.0).semibold());
                     let n = app.catalog.clusters.len();
                     let connected = app.clusters.len();
                     ui.label(
@@ -390,7 +391,7 @@ fn compact_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
                     cluster_avatar(ui, app, &c.id, &name, 36.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = space::XS;
-                        ui.add(egui::Label::new(RichText::new(&name).strong()).truncate());
+                        ui.add(egui::Label::new(RichText::new(&name).semibold()).truncate());
                         match status {
                             Some((color, text)) => super::pill(ui, text, color, p),
                             None => super::pill(ui, "disconnected", p.muted, p),
@@ -513,7 +514,7 @@ fn card_body(
         cluster_avatar(ui, app, &c.id, name, 42.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XXS;
-            ui.add(egui::Label::new(RichText::new(name).strong().size(14.5)).truncate());
+            ui.add(egui::Label::new(RichText::new(name).semibold().size(14.5)).truncate());
             ui.add(egui::Label::new(RichText::new(&c.server).color(p.muted).size(12.0)).truncate());
         });
     });
@@ -586,7 +587,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
             ui.horizontal(|ui| {
                 cluster_avatar(ui, app, &id, &name, 64.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&name).strong().size(15.0));
+                    ui.label(RichText::new(&name).semibold().size(15.0));
                     ui.label(
                         RichText::new("Shown in the catalog and on the hotbar.")
                             .size(12.0)
@@ -638,7 +639,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
 }
 
 fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
-    ui.label(RichText::new(text).size(11.0).strong().color(p.muted));
+    ui.label(RichText::new(text).size(11.0).semibold().color(p.muted));
     ui.add_space(space::XS);
 }
 
