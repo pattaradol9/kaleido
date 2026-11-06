@@ -94,7 +94,10 @@ pub enum Action {
     },
     OpenTerminal,
     Edit(ObjRef),
+    /// Opens the Create tab: manifests written as YAML in the dock.
     Create,
+    /// Opens the smart form, which builds the manifest from a few fields.
+    CreateWithForm,
     Confirm {
         title: String,
         message: String,
@@ -187,6 +190,8 @@ pub struct ClusterView {
     pub network: ui::network::NetworkState,
     /// The cluster overview's figures, rebuilt only when the cluster's data changes.
     pub overview: Option<ui::overview::Summary>,
+    /// The Create menu's smart form, kept while closed so reopening it resumes the draft.
+    pub smart_form: Option<ui::create::SmartForm>,
 }
 
 impl ClusterView {
@@ -213,6 +218,7 @@ impl ClusterView {
             istio: Default::default(),
             network: Default::default(),
             overview: None,
+            smart_form: None,
         }
     }
 
@@ -831,6 +837,13 @@ impl App {
                 if let Some(view) = self.active_view() {
                     let ns = view.target_namespace();
                     view.dock.open_tab(DockKind::create(ns));
+                }
+            }
+            Action::CreateWithForm => {
+                if let Some(view) = self.active_view()
+                    && view.conn().is_some()
+                {
+                    ui::create::open(view);
                 }
             }
             Action::Confirm { title, message, op } => self.dialog = Some(Dialog::Confirm { title, message, op }),

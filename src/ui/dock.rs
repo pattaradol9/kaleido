@@ -174,6 +174,11 @@ impl DockKind {
 
     pub fn create(namespace: String) -> Self {
         let text = TEMPLATES[0].1.replace("{ns}", &namespace);
+        Self::create_with(namespace, text)
+    }
+
+    /// The Create tab with `text` in the editor, such as a manifest from the smart form.
+    pub fn create_with(namespace: String, text: String) -> Self {
         Self::Create(Box::new(CreateTab {
             namespace,
             text,

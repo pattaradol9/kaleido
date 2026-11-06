@@ -1632,3 +1632,128 @@ fn the_drawer_shadow_stays_off_the_top_and_status_bars() {
         }
     }
 }
+
+// The Create menu and its smart form.
+
+fn smart_form<'a>(h: &'a Harness<'_, App>) -> &'a kaleido::ui::create::SmartForm {
+    h.state().clusters[kaleido::demo::CLUSTER_ID]
+        .smart_form
+        .as_ref()
+        .expect("the smart form is open")
+}
+
+fn smart_form_mut<'a>(h: &'a mut Harness<'_, App>) -> &'a mut kaleido::ui::create::SmartForm {
+    demo_view_mut(h).smart_form.as_mut().expect("the smart form is open")
+}
+
+fn open_smart_form(h: &mut Harness<'_, App>) {
+    h.get_by_label("Create").click();
+    settle(h);
+    h.get_by_label("Smart form").click();
+    settle(h);
+    assert!(smart_form(h).open, "Smart form must open the form");
+}
+
+fn field<'a>(h: &'a Harness<'_, App>, placeholder: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by(|node| node.placeholder() == Some(placeholder))
+}
+
+#[test]
+fn create_menu_offers_a_form_or_yaml() {
+    let _runtime = runtime().enter();
+    let mut h = harness(1440.0, 900.0);
+    h.get_by_label("Create").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Smart form").is_some());
+    h.snapshot("create_menu");
+    h.get_by_label("YAML editor").click();
+    settle(&mut h);
+    let view = &h.state().clusters[kaleido::demo::CLUSTER_ID];
+    assert!(view.smart_form.is_none());
+    assert_eq!(
+        view.dock.tabs.last().map(|t| t.title.as_str()),
+        Some("Create resource"),
+        "YAML editor opens the Create tab in the dock"
+    );
+}
+
+#[test]
+fn smart_form_starts_on_the_kind_of_the_page() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Service".into()));
+    open_smart_form(&mut h);
+    assert_eq!(smart_form(&h).draft.kind, kaleido::ui::create::FormKind::Service);
+}
+
+#[test]
+fn smart_form_suggests_images_running_in_the_cluster() {
+    let mut h = harness(1440.0, 900.0);
+    open_smart_form(&mut h);
+    smart_form_mut(&mut h).draft.namespace = "web".into();
+    // The name field has the caret when the form opens.
+    field(&h, "e.g. web").type_text("shop");
+    settle(&mut h);
+    field(&h, "e.g. nginx:1.27").click();
+    settle(&mut h);
+    field(&h, "e.g. nginx:1.27").type_text("acme/st");
+    settle(&mut h);
+    assert!(
+        h.query_by_label("ghcr.io/acme/storefront:5.2.1").is_some(),
+        "the image in use should be offered"
+    );
+    h.snapshot("smart_form_suggestions");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let draft = &smart_form(&h).draft;
+    assert_eq!(draft.workload.image, "ghcr.io/acme/storefront:5.2.1");
+    assert!(draft.manifest().contains("image: ghcr.io/acme/storefront:5.2.1"));
+    h.snapshot("smart_form");
+}
+
+#[test]
+fn smart_form_points_a_service_at_a_workload() {
+    let mut h = harness(1024.0, 640.0);
+    open_smart_form(&mut h);
+    smart_form_mut(&mut h).draft.namespace = "web".into();
+    h.get_by_label("Service").click();
+    settle(&mut h);
+    field(&h, "a workload").click();
+    settle(&mut h);
+    // A click on the field lists everything; a click on a suggestion takes it.
+    h.get_by_label("storefront").click();
+    settle(&mut h);
+    let draft = &smart_form(&h).draft;
+    assert_eq!(draft.service.target, "storefront");
+    assert_eq!(draft.name, "storefront", "an empty name takes the workload's");
+    let yaml = draft.manifest();
+    assert!(yaml.contains("selector:\n    app: storefront\n"), "{yaml}");
+    assert!(yaml.contains("port: 3000\n    targetPort: 3000\n"), "{yaml}");
+    h.snapshot("smart_form_service");
+}
+
+#[test]
+fn smart_form_hands_the_manifest_to_the_yaml_editor() {
+    let _runtime = runtime().enter();
+    let mut h = harness(1440.0, 900.0);
+    open_smart_form(&mut h);
+    let form = smart_form_mut(&mut h);
+    form.draft.name = "shop".into();
+    form.draft.workload.image = "nginx:stable".into();
+    let manifest = form.draft.manifest();
+    settle(&mut h);
+    h.get_by_label("Edit as YAML").click();
+    settle(&mut h);
+    let view = &h.state().clusters[kaleido::demo::CLUSTER_ID];
+    assert!(!view.smart_form.as_ref().unwrap().open, "the form steps aside");
+    let editor = h
+        .get_by(|node| node.role() == Role::MultilineTextInput)
+        .value()
+        .unwrap_or_default();
+    assert_eq!(editor, manifest);
+    // Opening the form again brings the draft back. (The Create tab has a Create button of its
+    // own now, so the form is opened directly.)
+    kaleido::ui::create::open(demo_view_mut(&mut h));
+    settle(&mut h);
+    assert!(smart_form(&h).open);
+    assert_eq!(smart_form(&h).draft.name, "shop");
+}

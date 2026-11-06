@@ -99,6 +99,7 @@ pub fn show(
     if view.details.is_some() {
         super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
     }
+    super::create::show(root.ctx(), view, &conn, p, actions);
 }
 
 fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
@@ -610,14 +611,7 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
-                    let create = if narrow { "" } else { "Create" };
-                    if ui
-                        .add(super::Button::new(create, p).primary().icon(super::Icon::Plus))
-                        .on_hover_text("Create resources from YAML")
-                        .clicked()
-                    {
-                        actions.push(Action::Create);
-                    }
+                    create_menu(ui, narrow, p, actions);
                     let term = if narrow { "" } else { "Terminal" };
                     if ui
                         .add(super::Button::new(term, p).icon(super::Icon::Terminal))
@@ -645,6 +639,78 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                 });
             });
         });
+}
+
+/// The top bar's Create button, which opens a menu of the two ways to make a resource.
+fn create_menu(ui: &mut egui::Ui, narrow: bool, p: &Palette, actions: &mut Vec<Action>) {
+    let label = if narrow { "" } else { "Create" };
+    let button = ui.add(
+        super::Button::new(label, p)
+            .primary()
+            .icon(super::Icon::Plus)
+            .chevron()
+            .name("Create"),
+    );
+    egui::Popup::menu(&button)
+        .align(egui::RectAlign::BOTTOM_END)
+        .width(CREATE_MENU_WIDTH)
+        .show(|ui| {
+            let margin = ui.spacing().menu_margin;
+            ui.set_width(CREATE_MENU_WIDTH - f32::from(margin.left) - f32::from(margin.right));
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            let form = create_choice(
+                ui,
+                super::Icon::Sliders,
+                "Smart form",
+                "Fields that suggest what the cluster has",
+                p,
+            );
+            if form.clicked() {
+                actions.push(Action::CreateWithForm);
+                ui.close();
+            }
+            let yaml = create_choice(
+                ui,
+                super::Icon::Terminal,
+                "YAML editor",
+                "Write the YAML yourself in the bottom panel",
+                p,
+            );
+            if yaml.clicked() {
+                actions.push(Action::Create);
+                ui.close();
+            }
+        });
+}
+
+const CREATE_MENU_WIDTH: f32 = 290.0;
+
+/// A menu row with an icon, a title and a line on what it does.
+fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = response.hovered();
+        if hovered {
+            painter.rect_filled(rect, super::radius::M, p.hover());
+        }
+        let color = if hovered { p.accent } else { p.muted };
+        icon.paint(painter, egui::pos2(rect.left() + 18.0, rect.center().y), super::glyph::SIZE, color);
+        let left = rect.left() + 38.0;
+        painter.text(
+            egui::pos2(left, rect.center().y - 1.0),
+            egui::Align2::LEFT_BOTTOM,
+            title,
+            egui::FontId::new(13.0, theme::medium()),
+            p.text,
+        );
+        let mut job = egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - left - space::S);
+        let galley = painter.layout_job(job);
+        painter.galley(egui::pos2(left, rect.center().y + 2.0), galley, p.muted);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {

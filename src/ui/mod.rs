@@ -6,6 +6,7 @@ pub mod charts;
 pub mod cluster;
 pub mod config_form;
 pub mod configure;
+pub mod create;
 pub mod details;
 pub mod dock;
 pub mod glyph;

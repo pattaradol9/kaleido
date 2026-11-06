@@ -673,8 +673,8 @@ fn classify(value: &str) -> Token {
     }
 }
 
-/// The editor's text with YAML colours, for the text edit's layouter.
-fn highlighted(ui: &egui::Ui, text: &str, wrap: f32, p: &Palette) -> std::sync::Arc<Galley> {
+/// The editor's text with YAML colours, for the text edit's layouter and read-only previews.
+pub(super) fn highlighted(ui: &egui::Ui, text: &str, wrap: f32, p: &Palette) -> std::sync::Arc<Galley> {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
