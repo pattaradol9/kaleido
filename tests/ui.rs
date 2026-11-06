@@ -1476,3 +1476,159 @@ fn istio_upgrade_wizard_offers_each_way_to_upgrade() {
         settle(&mut h);
     }
 }
+
+fn demo_view_mut<'a>(h: &'a mut Harness<'_, App>) -> &'a mut kaleido::app::ClusterView {
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+}
+
+fn namespaces_of(h: &Harness<'_, App>) -> Vec<String> {
+    h.state().clusters[kaleido::demo::CLUSTER_ID]
+        .namespaces
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// Where the open namespace menu is: the smallest area holding its filter field, found by its
+/// placeholder, or by `typed` once text is in it (the placeholder is gone then).
+fn namespace_menu_rect(h: &Harness<'_, App>, typed: &str) -> egui::Rect {
+    let field = h
+        .get_by(|node| {
+            node.role() == Role::TextInput
+                && (node.placeholder() == Some("Filter namespaces…")
+                    || (!typed.is_empty() && node.value().as_deref() == Some(typed)))
+        })
+        .rect();
+    h.ctx
+        .memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter_map(|layer| m.area_rect(layer.id))
+                .filter(|rect| rect.contains_rect(field))
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+        })
+        .expect("the namespace menu is open")
+}
+
+/// A namespace row in the menu, which is a checkbox labelled with the namespace.
+fn namespace_row<'a>(h: &'a Harness<'_, App>, name: &str) -> egui_kittest::Node<'a> {
+    let name = name.to_string();
+    h.get_by(move |node| node.role() == Role::CheckBox && node.label().as_deref() == Some(name.as_str()))
+}
+
+#[test]
+fn namespace_menu_lists_favorites_first_and_stars_them() {
+    let mut h = harness(1280.0, 800.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    let view = demo_view_mut(&mut h);
+    view.favorite_namespaces = ["payments".to_string(), "web".to_string()].into();
+    view.namespaces = ["payments".to_string()].into();
+    settle(&mut h);
+    h.get_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("payments"))
+        .click();
+    settle(&mut h);
+    h.snapshot("namespace_menu");
+
+    // The star moves a namespace into the favorites and back out.
+    h.get_by_label("Add to favorites: monitoring").click();
+    settle(&mut h);
+    h.get_by_label("Remove from favorites: payments").click();
+    settle(&mut h);
+    let favorites: Vec<String> = h.state().clusters[kaleido::demo::CLUSTER_ID]
+        .favorite_namespaces
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(favorites, ["monitoring", "web"]);
+    // Starring doesn't select.
+    assert_eq!(namespaces_of(&h), ["payments"]);
+
+    // A row adds or removes its namespace; "All namespaces" clears the choice.
+    namespace_row(&h, "web").click();
+    settle(&mut h);
+    assert_eq!(namespaces_of(&h), ["payments", "web"]);
+    namespace_row(&h, "payments").click();
+    settle(&mut h);
+    assert_eq!(namespaces_of(&h), ["web"]);
+    namespace_row(&h, "All namespaces").click();
+    settle(&mut h);
+    assert!(namespaces_of(&h).is_empty());
+
+    // The filter narrows the rows, and Enter shows just the first match. The menu keeps its size
+    // while filtering, so it doesn't jump under the pointer.
+    let full = namespace_menu_rect(&h, "");
+    let filter = h.get_by(|node| node.placeholder() == Some("Filter namespaces…"));
+    filter.focus();
+    filter.type_text("sys");
+    // Every frame, including the one that first sees the text: a menu that is the right size again
+    // a frame later still flickers.
+    for _ in 0..4 {
+        h.step();
+        let now = namespace_menu_rect(&h, "sys");
+        assert!(
+            (now.width() - full.width()).abs() < 0.5 && (now.height() - full.height()).abs() < 0.5,
+            "the menu changed size while filtering: {full:?} -> {now:?}"
+        );
+    }
+    assert!(
+        h.query_by(|node| node.role() == Role::CheckBox && node.label().as_deref() == Some("argocd"))
+            .is_none()
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(namespaces_of(&h), ["kube-system"]);
+    // The menu closed, and opens again with an empty filter.
+    assert!(
+        h.query_by(|node| node.placeholder() == Some("Filter namespaces…"))
+            .is_none()
+    );
+    assert!(demo_view_mut(&mut h).namespace_filter.is_empty());
+}
+
+/// The drawer's shadow falls on the page to its left only: the top bar just above the drawer and
+/// the status bar just below it look exactly as they do with no drawer open.
+#[test]
+fn the_drawer_shadow_stays_off_the_top_and_status_bars() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    let without = h.render().expect("render");
+    open_details(&mut h, "Pod", "api-gateway");
+    // Let the drawer finish sliding in.
+    for _ in 0..40 {
+        h.step();
+    }
+    let with = h.render().expect("render");
+    let drawer = h
+        .ctx
+        .memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order == egui::Order::Middle)
+                .filter_map(|layer| m.area_rect(layer.id))
+                .max_by(|a, b| a.area().total_cmp(&b.area()))
+        })
+        .expect("the drawer is open");
+    let ppp = h.ctx.pixels_per_point();
+    let px = |v: f32| (v * ppp).round() as u32;
+    let (left, right) = (px(drawer.left()), px(drawer.right()).min(with.width()) - 1);
+    // Rows a little way above the drawer's top edge and below its bottom edge, clear of the
+    // hairlines the drawer itself meets.
+    let rows = (2..12)
+        .map(|d| px(drawer.top()) - d)
+        .chain((2..8).map(|d| px(drawer.bottom()) + d))
+        .filter(|&y| y < with.height());
+    for y in rows {
+        for x in (left.saturating_sub(px(32.0))..right).step_by(3) {
+            assert_eq!(
+                with.get_pixel(x, y),
+                without.get_pixel(x, y),
+                "pixel ({x}, {y}) changed: drawer {drawer:?} casts a shadow on a bar"
+            );
+        }
+    }
+}

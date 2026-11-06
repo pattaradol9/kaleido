@@ -1,6 +1,6 @@
 [package]
 name = "kaleido"
-version = "1.0.25"
+version = "1.0.28"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
 

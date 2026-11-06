@@ -132,7 +132,12 @@ pub fn shell(ctx: &egui::Context, area: egui::Rect, id: egui::Id, p: &Palette, a
                 spread: 0,
                 color: Color32::from_black_alpha(if ui.visuals().dark_mode { 110 } else { 40 }),
             };
-            painter.add(shadow.as_shape(rect, 0));
+            // The shadow falls only to the left, over the page. Cast by a taller rect and clipped to
+            // the drawer's height, it stays even down the whole edge and doesn't darken the top bar
+            // above the drawer or the status bar below it.
+            let cast = rect.expand2(egui::vec2(0.0, SHADOW_REACH));
+            let left_only = egui::Rect::from_x_y_ranges((rect.left() - SHADOW_REACH)..=rect.right(), rect.y_range());
+            painter.with_clip_rect(left_only).add(shadow.as_shape(cast, 0));
             painter.rect_filled(rect, 0, p.panel);
 
             let handle = egui::Rect::from_x_y_ranges((rect.left() - 4.0)..=(rect.left() + 4.0), rect.y_range());

@@ -510,9 +510,12 @@ pub fn icon_button_styled(
     if open { response } else { response.on_hover_text(tip) }
 }
 
+/// Size of a [`mini_close`] button.
+const MINI_CLOSE: f32 = 16.0;
+
 /// A small frameless × for dismissing a chip, toast or search text. True when clicked.
 pub fn mini_close(ui: &mut egui::Ui, tip: &str, p: &Palette) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(MINI_CLOSE, MINI_CLOSE), egui::Sense::click());
     let color = if response.hovered() { p.text } else { p.muted };
     Icon::Close.paint(ui.painter(), rect.center(), glyph::SIZE_S, color);
     pointer(response).on_hover_text(tip).clicked()
@@ -545,17 +548,25 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
             // come out exactly `width` wide, or a panel sized to its content grows every frame.
             ui.set_width(width - 2.0 * (space::M) - 2.0);
             ui.set_height(size::CONTROL - 2.0);
-            ui.horizontal_centered(|ui| {
+            // Always magnifier, text, clear button from left to right, also in a right-to-left bar
+            // (which `horizontal` would follow), so every search field looks and lays out the same.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 glyph::show(ui, Icon::Search, 14.0, p.muted);
-                let clear = if text.is_empty() { 0.0 } else { 24.0 };
+                // Room for the clear button is kept whether or not it shows. Deciding by the text
+                // would decide before the keystroke being typed is applied, and the first letter
+                // would push the button past the field's edge for a frame, widening a menu or
+                // panel sized to its content.
+                let clear = MINI_CLOSE + space::S;
                 let edit = ui.add(
                     egui::TextEdit::singleline(text)
                         .hint_text(hint)
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - clear).max(40.0)),
                 );
-                if !text.is_empty() && mini_close(ui, "Clear", p) {
+                if text.is_empty() {
+                    ui.allocate_exact_size(egui::vec2(MINI_CLOSE, MINI_CLOSE), egui::Sense::hover());
+                } else if mini_close(ui, "Clear", p) {
                     text.clear();
                 }
                 edit
@@ -955,6 +966,48 @@ pub fn checkbox_centered(ui: &mut egui::Ui, checked: &mut bool, p: &Palette) -> 
 
 const CHECKBOX_BOX: f32 = 15.0;
 
+/// Paints a [`checkbox`]'s box with its left edge at `left`, centred on `center_y`, and returns
+/// where it went. For rows that are checkboxes as a whole, such as the namespace menu's.
+pub fn paint_check_box(
+    painter: &egui::Painter,
+    left: f32,
+    center_y: f32,
+    checked: bool,
+    hovered: bool,
+    p: &Palette,
+) -> egui::Rect {
+    let b = egui::Rect::from_min_size(
+        egui::pos2(left, center_y - CHECKBOX_BOX / 2.0),
+        egui::vec2(CHECKBOX_BOX, CHECKBOX_BOX),
+    );
+    if checked {
+        let fill = if hovered {
+            p.tint(p.text, p.accent, 0.15)
+        } else {
+            p.accent
+        };
+        painter.rect_filled(b, 4.0, fill);
+        painter.add(egui::Shape::line(
+            vec![
+                b.min + egui::vec2(3.5, 7.5),
+                b.min + egui::vec2(6.5, 10.5),
+                b.min + egui::vec2(11.5, 4.5),
+            ],
+            Stroke::new(1.8, p.on_accent),
+        ));
+    } else {
+        let border = if hovered { p.accent } else { p.tint(p.text, p.bg, 0.3) };
+        painter.rect(
+            b,
+            4.0,
+            p.tint(p.text, p.bg, 0.04),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    b
+}
+
 pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, p: &Palette) -> egui::Response {
     const BOX: f32 = CHECKBOX_BOX;
     let galley = (!label.is_empty()).then(|| {
@@ -972,39 +1025,7 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, p: &Palette)
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let b = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + BOX / 2.0, rect.center().y),
-            egui::vec2(BOX, BOX),
-        );
-        if *checked {
-            let fill = if response.hovered() {
-                p.tint(p.text, p.accent, 0.15)
-            } else {
-                p.accent
-            };
-            painter.rect_filled(b, 4.0, fill);
-            painter.add(egui::Shape::line(
-                vec![
-                    b.min + egui::vec2(3.5, 7.5),
-                    b.min + egui::vec2(6.5, 10.5),
-                    b.min + egui::vec2(11.5, 4.5),
-                ],
-                Stroke::new(1.8, p.on_accent),
-            ));
-        } else {
-            let border = if response.hovered() {
-                p.accent
-            } else {
-                p.tint(p.text, p.bg, 0.3)
-            };
-            painter.rect(
-                b,
-                4.0,
-                p.tint(p.text, p.bg, 0.04),
-                Stroke::new(1.0, border),
-                egui::StrokeKind::Inside,
-            );
-        }
+        let b = paint_check_box(painter, rect.left(), rect.center().y, *checked, response.hovered(), p);
         if let Some(galley) = galley {
             painter.galley(
                 egui::pos2(b.right() + 8.0, rect.center().y - galley.size().y / 2.0),

@@ -164,6 +164,10 @@ pub struct ClusterView {
     pub forward: Vec<Page>,
     /// Selected namespaces; empty means all.
     pub namespaces: BTreeSet<String>,
+    /// Namespaces starred in the namespace menu, which lists them first.
+    pub favorite_namespaces: BTreeSet<String>,
+    /// Text in the namespace menu's filter field; cleared when the menu closes.
+    pub namespace_filter: String,
     pub search: String,
     pub lists: HashMap<String, ListState>,
     /// The object open in the details drawer on the current page.
@@ -194,6 +198,8 @@ impl ClusterView {
             back: Vec::new(),
             forward: Vec::new(),
             namespaces,
+            favorite_namespaces: BTreeSet::new(),
+            namespace_filter: String::new(),
             search: String::new(),
             lists: HashMap::new(),
             details: None,
@@ -587,10 +593,16 @@ impl App {
         let e = entry.clone();
         let task = Task::spawn(ctx, async move { Connection::connect(e, repaint).await });
         let namespaces = self.settings.namespaces.get(id).cloned().unwrap_or_default();
-        self.clusters.insert(
-            id.to_string(),
-            ClusterView::new(entry, ConnState::Connecting(task), namespaces.into_iter().collect()),
-        );
+        let mut view = ClusterView::new(entry, ConnState::Connecting(task), namespaces.into_iter().collect());
+        view.favorite_namespaces = self
+            .settings
+            .favorite_namespaces
+            .get(id)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        self.clusters.insert(id.to_string(), view);
         self.screen = Screen::Cluster(id.to_string());
     }
 
@@ -1506,12 +1518,22 @@ impl App {
         self.toasts(&ctx);
         ui::titlebar::finish(&ctx, &self.palette);
 
-        // Persist namespace choices, which Lens remembers per cluster.
+        // Persist namespace choices and favorites, which Lens remembers per cluster.
         let mut changed = false;
         for (id, view) in &self.clusters {
             let current: Vec<String> = view.namespaces.iter().cloned().collect();
             if self.settings.namespaces.get(id) != Some(&current) {
                 self.settings.namespaces.insert(id.clone(), current);
+                changed = true;
+            }
+            let favorites: Vec<String> = view.favorite_namespaces.iter().cloned().collect();
+            let saved = self.settings.favorite_namespaces.get(id);
+            if saved.map_or(!favorites.is_empty(), |s| *s != favorites) {
+                if favorites.is_empty() {
+                    self.settings.favorite_namespaces.remove(id);
+                } else {
+                    self.settings.favorite_namespaces.insert(id.clone(), favorites);
+                }
                 changed = true;
             }
         }

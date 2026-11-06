@@ -14,6 +14,8 @@ pub struct Settings {
     pub hotbar: Vec<String>,
     /// Last namespace selection per cluster id; empty means all namespaces.
     pub namespaces: BTreeMap<String, Vec<String>>,
+    /// Namespaces starred in the namespace menu per cluster id, listed first there.
+    pub favorite_namespaces: BTreeMap<String, Vec<String>>,
     /// Display names overriding the context name per cluster id.
     pub cluster_names: BTreeMap<String, String>,
     /// Avatar colour or uploaded picture per cluster id.
@@ -73,6 +75,7 @@ impl Default for Settings {
             kubeconfigs: Vec::new(),
             hotbar: Vec::new(),
             namespaces: BTreeMap::new(),
+            favorite_namespaces: BTreeMap::new(),
             cluster_names: BTreeMap::new(),
             cluster_icons: BTreeMap::new(),
             catalog_layout: CatalogLayout::default(),
