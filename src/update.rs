@@ -298,9 +298,13 @@ fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) ->
         let _ = std::fs::remove_file(&staged);
         anyhow::bail!("the file in the download isn't a Linux program");
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-        .context("couldn't make the new Kaleido runnable")?;
+    // Only Linux gets here (see `install_now`); the other platforms don't have Unix permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .context("couldn't make the new Kaleido runnable")?;
+    }
     std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
     Ok(exe.to_path_buf())
 }
