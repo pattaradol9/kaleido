@@ -94,7 +94,10 @@ pub enum Action {
     },
     OpenTerminal,
     Edit(ObjRef),
+    /// Opens the Create tab: manifests written as YAML in the dock.
     Create,
+    /// Opens the smart form, which builds the manifest from a few fields.
+    CreateWithForm,
     Confirm {
         title: String,
         message: String,
@@ -164,6 +167,10 @@ pub struct ClusterView {
     pub forward: Vec<Page>,
     /// Selected namespaces; empty means all.
     pub namespaces: BTreeSet<String>,
+    /// Namespaces starred in the namespace menu, which lists them first.
+    pub favorite_namespaces: BTreeSet<String>,
+    /// Text in the namespace menu's filter field; cleared when the menu closes.
+    pub namespace_filter: String,
     pub search: String,
     pub lists: HashMap<String, ListState>,
     /// The object open in the details drawer on the current page.
@@ -183,6 +190,8 @@ pub struct ClusterView {
     pub network: ui::network::NetworkState,
     /// The cluster overview's figures, rebuilt only when the cluster's data changes.
     pub overview: Option<ui::overview::Summary>,
+    /// The Create menu's smart form, kept while closed so reopening it resumes the draft.
+    pub smart_form: Option<ui::create::SmartForm>,
 }
 
 impl ClusterView {
@@ -194,6 +203,8 @@ impl ClusterView {
             back: Vec::new(),
             forward: Vec::new(),
             namespaces,
+            favorite_namespaces: BTreeSet::new(),
+            namespace_filter: String::new(),
             search: String::new(),
             lists: HashMap::new(),
             details: None,
@@ -207,6 +218,7 @@ impl ClusterView {
             istio: Default::default(),
             network: Default::default(),
             overview: None,
+            smart_form: None,
         }
     }
 
@@ -398,6 +410,7 @@ impl App {
         };
         theme::apply(ctx, theme::theme(&settings.theme));
         theme::apply_scale(ctx, settings.ui_scale());
+        theme::install_fonts(ctx);
         let entry = crate::demo::entry();
         let conn = Arc::new(crate::demo::connection(ctx.clone())?);
         let mut view = ClusterView::new(entry.clone(), ConnState::Ready(conn), BTreeSet::new());
@@ -586,10 +599,16 @@ impl App {
         let e = entry.clone();
         let task = Task::spawn(ctx, async move { Connection::connect(e, repaint).await });
         let namespaces = self.settings.namespaces.get(id).cloned().unwrap_or_default();
-        self.clusters.insert(
-            id.to_string(),
-            ClusterView::new(entry, ConnState::Connecting(task), namespaces.into_iter().collect()),
-        );
+        let mut view = ClusterView::new(entry, ConnState::Connecting(task), namespaces.into_iter().collect());
+        view.favorite_namespaces = self
+            .settings
+            .favorite_namespaces
+            .get(id)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        self.clusters.insert(id.to_string(), view);
         self.screen = Screen::Cluster(id.to_string());
     }
 
@@ -818,6 +837,13 @@ impl App {
                 if let Some(view) = self.active_view() {
                     let ns = view.target_namespace();
                     view.dock.open_tab(DockKind::create(ns));
+                }
+            }
+            Action::CreateWithForm => {
+                if let Some(view) = self.active_view()
+                    && view.conn().is_some()
+                {
+                    ui::create::open(view);
                 }
             }
             Action::Confirm { title, message, op } => self.dialog = Some(Dialog::Confirm { title, message, op }),
@@ -1505,12 +1531,22 @@ impl App {
         self.toasts(&ctx);
         ui::titlebar::finish(&ctx, &self.palette);
 
-        // Persist namespace choices, which Lens remembers per cluster.
+        // Persist namespace choices and favorites, which Lens remembers per cluster.
         let mut changed = false;
         for (id, view) in &self.clusters {
             let current: Vec<String> = view.namespaces.iter().cloned().collect();
             if self.settings.namespaces.get(id) != Some(&current) {
                 self.settings.namespaces.insert(id.clone(), current);
+                changed = true;
+            }
+            let favorites: Vec<String> = view.favorite_namespaces.iter().cloned().collect();
+            let saved = self.settings.favorite_namespaces.get(id);
+            if saved.map_or(!favorites.is_empty(), |s| *s != favorites) {
+                if favorites.is_empty() {
+                    self.settings.favorite_namespaces.remove(id);
+                } else {
+                    self.settings.favorite_namespaces.insert(id.clone(), favorites);
+                }
                 changed = true;
             }
         }

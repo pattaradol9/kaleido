@@ -14,6 +14,8 @@ pub struct Settings {
     pub hotbar: Vec<String>,
     /// Last namespace selection per cluster id; empty means all namespaces.
     pub namespaces: BTreeMap<String, Vec<String>>,
+    /// Namespaces starred in the namespace menu per cluster id, listed first there.
+    pub favorite_namespaces: BTreeMap<String, Vec<String>>,
     /// Display names overriding the context name per cluster id.
     pub cluster_names: BTreeMap<String, String>,
     /// Avatar colour or uploaded picture per cluster id.
@@ -73,6 +75,7 @@ impl Default for Settings {
             kubeconfigs: Vec::new(),
             hotbar: Vec::new(),
             namespaces: BTreeMap::new(),
+            favorite_namespaces: BTreeMap::new(),
             cluster_names: BTreeMap::new(),
             cluster_icons: BTreeMap::new(),
             catalog_layout: CatalogLayout::default(),
@@ -137,23 +140,50 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        std::fs::read(Self::path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        Self::load_from(&Self::path())
+    }
+
+    /// Reads the settings at `path`. A file that can't be read as settings is moved aside to
+    /// `settings.json.invalid` rather than left for the next save to overwrite with defaults, so
+    /// the person's hotbar, kubeconfigs and names can still be recovered from it.
+    fn load_from(path: &std::path::Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(settings) => settings,
+            Err(err) => {
+                let aside = path.with_extension("json.invalid");
+                tracing::warn!(
+                    "{} is not valid settings ({err}); moved to {}",
+                    path.display(),
+                    aside.display()
+                );
+                if let Err(err) = std::fs::rename(path, &aside) {
+                    tracing::warn!("moving the invalid settings aside: {err}");
+                }
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
         if self.read_only {
             return;
         }
-        let result = std::fs::create_dir_all(Self::dir()).and_then(|()| {
-            let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-            std::fs::write(Self::path(), json)
-        });
-        if let Err(err) = result {
+        if let Err(err) = self.save_to(&Self::path()) {
             tracing::warn!("saving settings: {err}");
         }
+    }
+
+    /// Replaces the file in one step (see [`crate::catalog::write_private`]), so a crash or a full
+    /// disk mid-write leaves the previous settings in place instead of a truncated file.
+    fn save_to(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_vec_pretty(self)?;
+        crate::catalog::write_private(path, &json)
     }
 
     pub fn helm(&self) -> &str {
@@ -256,6 +286,58 @@ mod tests {
             ..Default::default()
         };
         assert!((tiny.ui_scale() - 9.0 / BASE_FONT_SIZE).abs() < 1e-6);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kaleido-settings-{name}-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_no_temporary_behind() {
+        let dir = temp_dir("save");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{\"theme\":\"nord\"}").unwrap();
+        let settings = Settings {
+            hotbar: vec!["prod".into()],
+            ..Default::default()
+        };
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).hotbar, ["prod"]);
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["settings.json"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_kept_aside_instead_of_overwritten() {
+        let dir = temp_dir("invalid");
+        let path = dir.join("settings.json");
+        let broken = "{\"hotbar\": [\"prod\"], \"font_size\": \"big\"}";
+        std::fs::write(&path, broken).unwrap();
+        let settings = Settings::load_from(&path);
+        assert!(settings.hotbar.is_empty());
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("json.invalid")).unwrap(),
+            broken
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_settings_file_gives_the_defaults() {
+        let dir = temp_dir("missing");
+        assert_eq!(Settings::load_from(&dir.join("settings.json")).theme, "kaleido-dark");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

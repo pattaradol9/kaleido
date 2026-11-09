@@ -10,7 +10,7 @@ use futures::SinkExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::api::{AttachParams, TerminalSize};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -32,12 +32,24 @@ pub struct TermSession {
     pub exited: Arc<Mutex<Option<String>>>,
     size: Mutex<(u16, u16)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Hangs up a local shell. Dropping our end of the PTY isn't enough to do that: the reader
+    /// thread holds a copy of it until the shell ends, so the shell, and whatever it runs, would
+    /// outlive its tab.
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
 }
 
 impl Drop for TermSession {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
+        }
+        // A shell that already ended has been reaped, and its pid may belong to someone else now.
+        if let Some(mut killer) = self.killer.take()
+            && self.exited.lock().unwrap().is_none()
+        {
+            // SIGHUP, as when a terminal window closes: the shell passes it on to its jobs, and
+            // the foreground command gets it from the kernel when the shell goes.
+            let _ = killer.kill();
         }
     }
 }
@@ -101,6 +113,7 @@ impl TermSession {
             .spawn_command(cmd)
             .with_context(|| format!("starting {shell}"))?;
         drop(pty.slave);
+        let killer = child.clone_killer();
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
         let exited = Arc::new(Mutex::new(None));
@@ -145,6 +158,7 @@ impl TermSession {
             exited,
             size: Mutex::new((rows, cols)),
             tasks: Vec::new(),
+            killer: Some(killer),
         })
     }
 
@@ -193,6 +207,11 @@ impl TermSession {
         })
     }
 
+    #[cfg(test)]
+    fn exited(&self) -> Option<String> {
+        self.exited.lock().unwrap().clone()
+    }
+
     fn from_attached(process: &mut kube::api::AttachedProcess, ctx: egui::Context) -> Result<Self> {
         let (rows, cols) = (24, 100);
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
@@ -226,6 +245,57 @@ impl TermSession {
             exited: Arc::new(Mutex::new(None)),
             size: Mutex::new((rows, cols)),
             tasks: vec![reader, writer],
+            // Aborting the tasks closes the exec websocket, which ends the remote shell.
+            killer: None,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn closing_a_local_terminal_ends_what_runs_in_it() {
+        let dir = std::env::temp_dir().join(format!("kaleido-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let session = TermSession::local("/bin/sh", &[], egui::Context::default()).unwrap();
+        // A long-running command in the foreground, as a port-forward would be.
+        // The inner shell writes its pid, then becomes the command.
+        session.write(format!("sh -c 'echo $$ > {}; exec sleep 300'\n", pid_file.display()).as_bytes());
+        wait_for("the command to start", || {
+            std::fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n'))
+        });
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        assert!(alive(&pid));
+        drop(session);
+        wait_for("the command to end", || !alive(&pid));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shell_that_exits_reports_it() {
+        let session = TermSession::local("/bin/sh", &[], egui::Context::default()).unwrap();
+        session.write(b"exit 3\n");
+        wait_for("the shell to exit", || session.exited().is_some());
+        assert_eq!(session.exited().unwrap(), "exited with code 3");
     }
 }

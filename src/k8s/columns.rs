@@ -177,7 +177,7 @@ fn conditions_cell(o: &DynamicObject) -> Cell {
 fn kind_columns(key: &str) -> Vec<ColumnDef> {
     match key {
         "Pod" => vec![
-            col("Containers", 84.0, |o, _| {
+            col("Containers", 100.0, |o, _| {
                 let s = util::pod_summary(o);
                 ratio(s.ready, s.total).with_marks(util::pod_container_marks(o))
             }),

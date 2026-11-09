@@ -17,6 +17,7 @@ use crate::k8s::portforward::Target;
 use crate::k8s::store::StoreState;
 use crate::k8s::util::{self, Health};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 #[derive(PartialEq, Clone)]
 struct CacheKey {
@@ -213,7 +214,7 @@ pub fn show(
         ui.spacing_mut().item_spacing.x = space::S;
         if list.checked.is_empty() {
             let shown = cache.rows.len();
-            ui.label(RichText::new(shown.to_string()).strong().color(p.text));
+            ui.label(RichText::new(shown.to_string()).semibold().color(p.text));
             let rest = if shown == cache.total {
                 if shown == 1 {
                     "item".to_string()
@@ -245,7 +246,7 @@ pub fn show(
             }
         } else {
             let n = list.checked.len();
-            ui.label(RichText::new(format!("{n} selected")).strong().color(p.accent));
+            ui.label(RichText::new(format!("{n} selected")).semibold().color(p.accent));
             if super::tool_button(ui, "Clear", p).clicked() {
                 list.checked.clear();
             }
@@ -465,7 +466,7 @@ pub fn show(
                                         (true, _) => "      ",
                                     };
                                     let text = RichText::new(format!("{}{arrow}", title.to_uppercase()))
-                                        .strong()
+                                        .semibold()
                                         .size(11.0)
                                         .extra_letter_spacing(0.4)
                                         .color(if sorted { p.text } else { p.muted });
@@ -697,9 +698,11 @@ struct ColumnDrag {
 /// The width a column's title needs to show whole.
 fn header_min(ui: &egui::Ui, title: &str) -> f32 {
     let text = title.to_uppercase();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.clone(), egui::FontId::proportional(11.0), egui::Color32::WHITE);
+    let galley = ui.painter().layout_no_wrap(
+        text.clone(),
+        egui::FontId::new(11.0, crate::theme::semibold()),
+        egui::Color32::WHITE,
+    );
     (galley.size().x + 0.4 * text.chars().count() as f32 + 2.0 * space::M).max(MIN_COLUMN)
 }
 
@@ -831,7 +834,7 @@ fn cell_contents(ui: &mut egui::Ui, cell: &Cell, title: &str, name: bool, numeri
     };
     let mut text = RichText::new(&cell.text).color(color);
     if name {
-        text = text.size(13.5).strong();
+        text = text.size(13.0).strong().medium();
     }
     let label = egui::Label::new(text).truncate().selectable(false);
     if numeric {

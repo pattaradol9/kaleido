@@ -15,6 +15,7 @@ use crate::settings::Settings;
 use crate::task::{self, Task};
 use crate::term::TermSession;
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 use crate::ui::terminal::{self, TermView};
 use crate::ui::yaml;
 
@@ -173,6 +174,11 @@ impl DockKind {
 
     pub fn create(namespace: String) -> Self {
         let text = TEMPLATES[0].1.replace("{ns}", &namespace);
+        Self::create_with(namespace, text)
+    }
+
+    /// The Create tab with `text` in the editor, such as a manifest from the smart form.
+    pub fn create_with(namespace: String, text: String) -> Self {
         Self::Create(Box::new(CreateTab {
             namespace,
             text,
@@ -591,7 +597,7 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f3
 
 fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Palette) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(e.obj.label()).strong());
+        ui.label(RichText::new(e.obj.label()).semibold());
         let dirty = e.text != e.original;
         if dirty {
             ui.label(RichText::new("• modified").color(p.pending));

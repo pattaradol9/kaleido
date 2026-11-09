@@ -46,7 +46,11 @@ pub fn items(app: &App) -> Vec<Item> {
             action: Action::OpenTerminal,
         });
         items.push(Item {
-            label: "Create resource".into(),
+            label: "Create resource with a form".into(),
+            action: Action::CreateWithForm,
+        });
+        items.push(Item {
+            label: "Create resource from YAML".into(),
             action: Action::Create,
         });
         items.push(Item {

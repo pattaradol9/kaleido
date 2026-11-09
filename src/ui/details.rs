@@ -17,6 +17,7 @@ use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::refs::{self, Reference};
 use crate::k8s::util::{self, Health, arr_at, str_at, varr, vi64, vstr};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 #[derive(Default, PartialEq, Clone, Copy)]
 pub enum Tab {
@@ -57,7 +58,7 @@ fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
     ui.label(
         RichText::new(title.to_uppercase())
             .size(11.0)
-            .strong()
+            .semibold()
             .extra_letter_spacing(0.6)
             .color(p.muted),
     );
@@ -131,7 +132,12 @@ pub fn shell(ctx: &egui::Context, area: egui::Rect, id: egui::Id, p: &Palette, a
                 spread: 0,
                 color: Color32::from_black_alpha(if ui.visuals().dark_mode { 110 } else { 40 }),
             };
-            painter.add(shadow.as_shape(rect, 0));
+            // The shadow falls only to the left, over the page. Cast by a taller rect and clipped to
+            // the drawer's height, it stays even down the whole edge and doesn't darken the top bar
+            // above the drawer or the status bar below it.
+            let cast = rect.expand2(egui::vec2(0.0, SHADOW_REACH));
+            let left_only = egui::Rect::from_x_y_ranges((rect.left() - SHADOW_REACH)..=rect.right(), rect.y_range());
+            painter.with_clip_rect(left_only).add(shadow.as_shape(cast, 0));
             painter.rect_filled(rect, 0, p.panel);
 
             let handle = egui::Rect::from_x_y_ranges((rect.left() - 4.0)..=(rect.left() + 4.0), rect.y_range());
@@ -361,7 +367,7 @@ fn header(
                 let room = (ui.available_width() - 34.0).max(60.0);
                 ui.scope(|ui| {
                     ui.set_max_width(room);
-                    ui.add(egui::Label::new(RichText::new(&target.name).size(19.0).strong()).truncate())
+                    ui.add(egui::Label::new(RichText::new(&target.name).size(19.0).semibold()).truncate())
                         .on_hover_text(&target.name);
                 });
                 if super::icon_button(ui, super::Icon::Copy, "Copy name", p).clicked() {
@@ -586,7 +592,7 @@ fn stats(ui: &mut egui::Ui, items: Vec<Stat>, p: &Palette, actions: &mut Vec<Act
                                 egui::Label::new(
                                     RichText::new(stat.label.to_uppercase())
                                         .size(10.5)
-                                        .strong()
+                                        .semibold()
                                         .extra_letter_spacing(0.5)
                                         .color(p.muted),
                                 )
@@ -996,7 +1002,7 @@ fn usage_bar(
             if !parts.is_empty() {
                 ui.label(RichText::new(parts.join(" · ")).size(12.0).color(p.muted));
             }
-            ui.label(RichText::new(fmt(used)).strong().color(p.text));
+            ui.label(RichText::new(fmt(used)).semibold().color(p.text));
         });
     });
     let scale = if limit > 0.0 { limit } else { request };
@@ -1055,7 +1061,7 @@ fn container(
                         let room = (ui.available_width() - 140.0).max(60.0);
                         ui.scope(|ui| {
                             ui.set_max_width(room);
-                            ui.add(egui::Label::new(RichText::new(name).size(14.0).strong()).truncate());
+                            ui.add(egui::Label::new(RichText::new(name).size(14.0).semibold()).truncate());
                         });
                         super::pill(ui, &state, p.health(health), p);
                     });
@@ -1246,7 +1252,7 @@ fn fold(
     p: &Palette,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::CollapsingHeader::new(RichText::new(title).color(p.muted).size(12.5).strong())
+    egui::CollapsingHeader::new(RichText::new(title).color(p.muted).size(12.5).semibold())
         .id_salt(id)
         .default_open(open)
         .show_unindented(ui, |ui| {
@@ -2289,7 +2295,7 @@ fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(str_at(e, "/reason")).strong().color(if warning {
+                    ui.label(RichText::new(str_at(e, "/reason")).semibold().color(if warning {
                         p.warning
                     } else {
                         p.text

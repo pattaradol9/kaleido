@@ -58,26 +58,28 @@ pub const THEMES: &[Theme] = &[
         id: "kaleido-dark",
         name: "Kaleido Dark",
         dark: true,
+        // Near-black neutrals in a few close steps (bar, sidebar, page, raised card) with hairline
+        // borders, and the periwinkle of the logo as the accent.
         palette: Palette {
-            bg: c(0x17191f),
-            sidebar: c(0x1c1f26),
-            hotbar: c(0x121418),
-            panel: c(0x1f2229),
-            card: c(0x252932),
-            border: c(0x2e333d),
-            text: c(0xe4e7ec),
-            muted: c(0x8b93a1),
-            accent: c(0x5b8cff),
+            bg: c(0x111216),
+            sidebar: c(0x0d0e11),
+            hotbar: c(0x09090b),
+            panel: c(0x16171c),
+            card: c(0x18191f),
+            border: c(0x26282f),
+            text: c(0xeceef3),
+            muted: c(0x8b8f9b),
+            accent: c(0x7178f8),
             on_accent: WHITE,
-            ok: c(0x3ecf8e),
-            pending: c(0xf5b84b),
-            warning: c(0xf08c4a),
-            error: c(0xf26464),
-            terminal_bg: c(0x121418),
-            terminal_fg: c(0xd8dce3),
+            ok: c(0x34d399),
+            pending: c(0xfbbf24),
+            warning: c(0xfb923c),
+            error: c(0xf87171),
+            terminal_bg: c(0x0b0c0f),
+            terminal_fg: c(0xd9dce3),
             ansi: ansi([
-                0x2b2f37, 0xf26464, 0x3ecf8e, 0xf5b84b, 0x5b8cff, 0xc792ea, 0x4dd0e1, 0xc8ccd4, 0x5c6370, 0xff7b7b,
-                0x6ee7b7, 0xffd479, 0x82aaff, 0xddb3ff, 0x89ddff, 0xffffff,
+                0x26282f, 0xf87171, 0x34d399, 0xfbbf24, 0x7c8cff, 0xc4a5fb, 0x67e8f9, 0xc9ccd4, 0x5b5f6b, 0xfca5a5,
+                0x6ee7b7, 0xfcd34d, 0xa5b4fc, 0xddd6fe, 0xa5f3fc, 0xffffff,
             ]),
         },
     },
@@ -86,22 +88,22 @@ pub const THEMES: &[Theme] = &[
         name: "Kaleido Light",
         dark: false,
         palette: Palette {
-            bg: c(0xf6f7f9),
-            sidebar: c(0xeef0f4),
-            hotbar: c(0xe3e6eb),
+            bg: c(0xf7f7f9),
+            sidebar: c(0xf1f1f4),
+            hotbar: c(0xe8e8ed),
             panel: c(0xffffff),
             card: c(0xffffff),
-            border: c(0xdde1e7),
-            text: c(0x1d232e),
-            muted: c(0x667085),
-            accent: c(0x3d6df2),
+            border: c(0xe3e4ea),
+            text: c(0x16171c),
+            muted: c(0x6b6e7b),
+            accent: c(0x5b5ff0),
             on_accent: WHITE,
-            ok: c(0x12a150),
-            pending: c(0xb7791f),
-            warning: c(0xd9620f),
-            error: c(0xd92d20),
+            ok: c(0x059669),
+            pending: c(0xd97706),
+            warning: c(0xea580c),
+            error: c(0xdc2626),
             terminal_bg: c(0xffffff),
-            terminal_fg: c(0x1d232e),
+            terminal_fg: c(0x16171c),
             ansi: ansi([
                 0x24292f, 0xcf222e, 0x116329, 0x7d4e00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781, 0x57606a, 0xa40e26,
                 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f,
@@ -731,6 +733,25 @@ pub const THEMES: &[Theme] = &[
     },
 ];
 
+/// Relative luminance of a colour, as WCAG defines it: 0 for black, 1 for white.
+fn luminance(c: Color32) -> f32 {
+    let channel = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+}
+
+/// WCAG contrast ratio between two colours, from 1 (none) to 21 (black on white).
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 /// The theme with this id. Unknown ids, including the old `Dark`/`Light` settings values, map to
 /// the matching Kaleido theme.
 pub fn theme(id: &str) -> &'static Theme {
@@ -777,6 +798,41 @@ impl Palette {
     pub fn field(&self) -> Color32 {
         self.tint(self.text, self.bg, 0.045)
     }
+
+    /// `color` as the fill of a button labelled in `text`, moved just far enough from the text's
+    /// brightness for a 4.5:1 contrast (WCAG AA). Dark themes pick light accents and status colours
+    /// so they read on a dark page, and white on those is faint without this.
+    pub fn solid(&self, color: Color32, text: Color32) -> Color32 {
+        let toward = if luminance(text) > 0.5 {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        let mut fill = color;
+        for _ in 0..20 {
+            if contrast(fill, text) >= 4.5 {
+                break;
+            }
+            fill = self.tint(toward, fill, 0.04);
+        }
+        fill
+    }
+
+    /// Whether this is a dark palette, from the brightness of its page background.
+    pub fn is_dark(&self) -> bool {
+        let [r, g, b, _] = self.bg.to_array();
+        (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000 < 128
+    }
+
+    /// The soft shadow under cards: wide and faint, so a card reads as lifted rather than outlined.
+    pub fn card_shadow(&self) -> egui::Shadow {
+        egui::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.is_dark() { 60 } else { 14 }),
+        }
+    }
 }
 
 /// Scales the whole interface, text and controls together. Our own shortcuts and the Font size
@@ -801,8 +857,8 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     visuals.panel_fill = p.bg;
     visuals.window_fill = p.panel;
     visuals.window_stroke = Stroke::new(1.0, p.border);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(crate::ui::radius::XL);
+    visuals.menu_corner_radius = CornerRadius::same(crate::ui::radius::L);
     visuals.extreme_bg_color = if theme.dark { p.terminal_bg } else { p.card };
     visuals.text_edit_bg_color = Some(p.field());
     visuals.faint_bg_color = p.tint(p.text, p.bg, 0.025);
@@ -810,7 +866,8 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     visuals.override_text_color = Some(p.text);
     visuals.hyperlink_color = p.accent;
     visuals.selection.bg_fill = p.tint(p.accent, p.bg, 0.3);
-    visuals.selection.stroke = Stroke::new(1.0, p.text);
+    // Focus rings and the open state of fields use the accent rather than plain text colour.
+    visuals.selection.stroke = Stroke::new(1.0, p.tint(p.accent, p.text, 0.15));
     visuals.warn_fg_color = p.warning;
     visuals.error_fg_color = p.error;
 
@@ -841,14 +898,14 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
         &mut w.active,
         &mut w.open,
     ] {
-        widget.corner_radius = CornerRadius::same(6);
+        widget.corner_radius = CornerRadius::same(crate::ui::radius::M);
         widget.expansion = 0.0;
     }
     visuals.popup_shadow = egui::Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [0, 10],
+        blur: 32,
         spread: 0,
-        color: Color32::from_black_alpha(if theme.dark { 110 } else { 40 }),
+        color: Color32::from_black_alpha(if theme.dark { 120 } else { 28 }),
     };
     visuals.window_shadow = visuals.popup_shadow;
     ctx.set_visuals(visuals);
@@ -865,8 +922,9 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     use egui::{FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),
-        (TextStyle::Body, FontId::new(13.5, Proportional)),
-        (TextStyle::Button, FontId::new(13.5, Proportional)),
+        // Inter runs wider and taller than egui's default font, so the same size reads larger.
+        (TextStyle::Body, FontId::new(13.0, Proportional)),
+        (TextStyle::Button, FontId::new(13.0, Proportional)),
         (TextStyle::Heading, FontId::new(20.0, Proportional)),
         (TextStyle::Monospace, FontId::new(12.5, egui::FontFamily::Monospace)),
     ]
@@ -896,8 +954,76 @@ pub fn initials(name: &str) -> String {
     out.to_uppercase()
 }
 
-/// Adds system fonts as fallbacks for glyphs egui's bundled fonts lack: a Nerd Font for the
-/// powerline and icon glyphs shell prompts use, and DejaVu Sans Mono for box drawing.
+/// The interface typeface: Inter, a variable font, so one file gives every weight.
+const INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
+
+/// The font family for medium-weight text (500): buttons, pills, the selected sidebar row.
+pub fn medium() -> egui::FontFamily {
+    egui::FontFamily::Name("medium".into())
+}
+
+/// The font family for semibold text (600): titles, figures, section labels.
+pub fn semibold() -> egui::FontFamily {
+    egui::FontFamily::Name("semibold".into())
+}
+
+/// Real weights for [`egui::RichText`]. egui's `strong()` only brightens the colour, which a
+/// single-weight font can't do better; with Inter it can be bold as well.
+pub trait Weight {
+    /// [`medium`] weight.
+    fn medium(self) -> Self;
+    /// [`semibold`] weight, with egui's strong colour.
+    fn semibold(self) -> Self;
+}
+
+impl Weight for egui::RichText {
+    fn medium(self) -> Self {
+        self.family(medium())
+    }
+
+    fn semibold(self) -> Self {
+        self.strong().family(semibold())
+    }
+}
+
+/// egui's fonts with Inter in front for proportional text, plus the [`medium`] and [`semibold`]
+/// families. egui's own fonts stay behind Inter for the symbols and emoji it lacks.
+fn font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let fallbacks = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (name, weight, family) in [
+        ("inter", 400.0, egui::FontFamily::Proportional),
+        ("inter-medium", 500.0, medium()),
+        ("inter-semibold", 600.0, semibold()),
+    ] {
+        let tweak = egui::FontTweak {
+            coords: egui::epaint::text::VariationCoords::new([(b"wght", weight)]),
+            ..Default::default()
+        };
+        fonts.font_data.insert(
+            name.into(),
+            std::sync::Arc::new(egui::FontData::from_static(INTER).tweak(tweak)),
+        );
+        let mut chain = vec![name.to_string()];
+        chain.extend(fallbacks.iter().cloned());
+        fonts.families.insert(family, chain);
+    }
+    fonts
+}
+
+/// Installs the interface fonts without looking at the system's, so text renders the same on
+/// every machine: for the demo and UI tests.
+pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+/// Installs the interface fonts, then adds system fonts as fallbacks for glyphs they lack: a
+/// Nerd Font for the powerline and icon glyphs shell prompts use, and DejaVu Sans Mono for box
+/// drawing.
 pub fn install_fallback_fonts(ctx: &egui::Context) {
     let listing = std::process::Command::new("fc-list")
         .args([":", "file", "family", "style"])
@@ -918,7 +1044,7 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
         )
     };
 
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = font_definitions();
     for (name, path) in [("nerd", nerd), ("dejavu-mono", dejavu)] {
         let Some(path) = path else { continue };
         let Ok(bytes) = std::fs::read(&path) else { continue };
@@ -926,7 +1052,12 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
+        for family in [
+            egui::FontFamily::Monospace,
+            egui::FontFamily::Proportional,
+            medium(),
+            semibold(),
+        ] {
             fonts.families.entry(family).or_default().push(name.into());
         }
     }
@@ -1065,5 +1196,45 @@ mod tests {
             assert!((lum(p.text) - lum(p.bg)).abs() > 90.0, "{}: text vs bg", t.name);
             assert_eq!(t.dark, lum(p.bg) < 128.0, "{}: dark flag", t.name);
         }
+    }
+
+    #[test]
+    fn button_labels_are_readable_on_every_theme() {
+        for t in THEMES {
+            let p = &t.palette;
+            let primary = p.solid(p.accent, p.on_accent);
+            assert!(contrast(primary, p.on_accent) >= 4.5, "{}: primary button", t.name);
+            let danger = p.solid(p.error, Color32::WHITE);
+            assert!(contrast(danger, Color32::WHITE) >= 4.5, "{}: danger button", t.name);
+            assert_eq!(p.is_dark(), t.dark, "{}: is_dark", t.name);
+        }
+    }
+
+    #[test]
+    fn contrast_matches_wcag() {
+        assert!((contrast(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 0.01);
+        assert!((contrast(Color32::WHITE, Color32::WHITE) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_interface_font_comes_in_three_weights() {
+        let fonts = font_definitions();
+        for family in [egui::FontFamily::Proportional, medium(), semibold()] {
+            let chain = &fonts.families[&family];
+            assert!(chain[0].starts_with("inter"), "{family:?} starts with Inter: {chain:?}");
+            assert!(
+                chain.len() > 1,
+                "{family:?} keeps egui's fonts behind Inter for symbols"
+            );
+        }
+        // Each weight is Inter at its own point on the weight axis (the UI snapshots render them).
+        let weights: Vec<String> = ["inter", "inter-medium", "inter-semibold"]
+            .iter()
+            .map(|name| format!("{:?}", fonts.font_data[*name].tweak.coords))
+            .collect();
+        assert!(
+            weights[0].contains("400") && weights[1].contains("500") && weights[2].contains("600"),
+            "{weights:?}"
+        );
     }
 }

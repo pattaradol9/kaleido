@@ -13,6 +13,7 @@ use crate::k8s::util;
 use crate::settings::Settings;
 use crate::task::{self, Task};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 pub fn helm_for(settings: &Settings, entry: &ClusterEntry) -> Helm {
     Helm {
@@ -280,7 +281,7 @@ fn release_detail(
     }
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&d.name).strong().size(16.0));
+        ui.label(RichText::new(&d.name).semibold().size(16.0));
         ui.label(RichText::new(&d.chart).color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
@@ -384,7 +385,7 @@ fn release_detail(
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         for t in ["Rev", "Status", "Chart", "Updated", ""] {
-                            ui.label(RichText::new(t).color(p.muted).strong());
+                            ui.label(RichText::new(t).color(p.muted).semibold());
                         }
                         ui.end_row();
                         for (i, r) in revisions.iter().enumerate() {
@@ -518,7 +519,7 @@ pub fn charts(
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_width(name_width);
-                                    ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
+                                    ui.add(egui::Label::new(RichText::new(&r.name).semibold()).truncate());
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -632,7 +633,7 @@ fn chart_detail(
         d.readme_text = readable(text);
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&d.chart.name).strong().size(16.0));
+        ui.label(RichText::new(&d.chart.name).semibold().size(16.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;

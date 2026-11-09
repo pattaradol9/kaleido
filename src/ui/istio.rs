@@ -16,6 +16,7 @@ use crate::k8s::istio::{
 };
 use crate::settings::Settings;
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 #[derive(Default)]
 pub struct IstioState {
@@ -220,7 +221,7 @@ fn control_planes(ui: &mut egui::Ui, mesh: &Mesh, p: &Palette) {
             let plane = &mesh.planes[row];
             match column {
                 0 => {
-                    ui.label(RichText::new(&plane.revision).strong());
+                    ui.label(RichText::new(&plane.revision).semibold());
                 }
                 1 => {
                     ui.label(if plane.version.is_empty() {
@@ -359,7 +360,7 @@ fn wizard_ui(
     w.versions.poll();
     load_install_config(w, mesh, conn, &ui.ctx().clone());
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Upgrade Istio").strong().size(16.0));
+        ui.label(RichText::new("Upgrade Istio").semibold().size(16.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;
@@ -481,7 +482,7 @@ fn mode_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let title = RichText::new(mode.label()).strong();
+                let title = RichText::new(mode.label()).semibold();
                 ui.label(if unavailable.is_some() {
                     title.color(p.muted)
                 } else {
@@ -537,7 +538,7 @@ fn stepper(ui: &mut egui::Ui, current: usize, p: &Palette) {
             }
             let text = RichText::new(format!("{}  {label}", i + 1));
             ui.label(if i == current {
-                text.strong().color(p.accent)
+                text.semibold().color(p.accent)
             } else {
                 text.color(p.muted)
             });
@@ -600,7 +601,7 @@ fn mesh_summary(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
         super::kv_row(ui, "Control planes", p, |ui| {
             for plane in &mesh.planes {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&plane.revision).strong());
+                    ui.label(RichText::new(&plane.revision).semibold());
                     let version = if plane.version.is_empty() {
                         "unknown version".to_string()
                     } else {
@@ -618,7 +619,7 @@ fn mesh_summary(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
                     ui.horizontal(|ui| {
                         ui.label(tag);
                         ui.label(RichText::new("points at").color(p.muted));
-                        ui.label(RichText::new(revision).strong());
+                        ui.label(RichText::new(revision).semibold());
                     });
                 }
             });
@@ -639,7 +640,7 @@ fn mesh_summary(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
                 } else {
                     Driver::Helm
                 };
-                ui.label(RichText::new(w.cfg.driver.label()).strong());
+                ui.label(RichText::new(w.cfg.driver.label()).semibold());
                 let note = if w.cfg.driver == detected {
                     "detected".to_string()
                 } else {
@@ -699,7 +700,7 @@ fn settings_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, p:
     let extra = 18.0 * planned.issues.len() as f32;
     body(ui, "istio-config-scroll", extra, |ui| {
         ui.add_space(space::S);
-        ui.label(RichText::new(w.cfg.mode.label()).strong().size(15.0));
+        ui.label(RichText::new(w.cfg.mode.label()).semibold().size(15.0));
         ui.add(egui::Label::new(RichText::new(w.cfg.mode.summary()).color(p.muted).size(12.0)).wrap());
 
         basics(ui, w, mesh, helm, &ctx, p);
@@ -809,7 +810,7 @@ fn basics(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, ctx: &egu
                         w.cfg.reset_selection(mesh);
                     }
                 } else {
-                    ui.label(RichText::new(&w.cfg.from).strong());
+                    ui.label(RichText::new(&w.cfg.from).semibold());
                 }
             });
         }
@@ -912,7 +913,7 @@ fn namespaces_section(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palett
     super::card_rows(ui, p, |ui| {
         setting(ui, "Restart", hint, p, |ui| {
             let title = format!("{} of {} namespaces", w.cfg.namespaces.len(), injected.len());
-            egui::CollapsingHeader::new(RichText::new(title).strong())
+            egui::CollapsingHeader::new(RichText::new(title).semibold())
                 .id_salt("istio-config-namespaces")
                 .default_open(false)
                 .show(ui, |ui| {
@@ -995,7 +996,7 @@ fn install_config(ui: &mut egui::Ui, w: &mut Wizard, p: &Palette) {
             } else {
                 format!("Read from the cluster ({} lines)", w.cfg.overlay.lines().count())
             };
-            egui::CollapsingHeader::new(RichText::new(title).strong())
+            egui::CollapsingHeader::new(RichText::new(title).semibold())
                 .id_salt("istio-config-overlay")
                 .default_open(false)
                 .show(ui, |ui| {
@@ -1158,7 +1159,7 @@ fn steps(
             ui.add_space(space::S);
         }
         if w.runs.iter().all(|r| r.done || r.skipped) {
-            ui.label(RichText::new("All steps are finished.").color(p.ok).strong());
+            ui.label(RichText::new("All steps are finished.").color(p.ok).semibold());
         }
     });
 
@@ -1194,7 +1195,7 @@ fn step_card(
     let failed = matches!(run.load.value, Some(Err(_))) && !run.done && !run.load.loading();
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{}.", index + 1)).color(p.muted));
-        ui.label(RichText::new(&step.title).strong());
+        ui.label(RichText::new(&step.title).semibold());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::small_button(ui, "Copy", p)
                 .on_hover_text("Copy the command")
@@ -1329,7 +1330,7 @@ fn verify_summary(ui: &mut egui::Ui, namespaces: &[String], mesh: &Mesh, cfg: &C
         .map(|(v, n)| format!("{n}× {v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    ui.label(RichText::new(format!("Proxies now: {text}")).strong());
+    ui.label(RichText::new(format!("Proxies now: {text}")).semibold());
     for (ns, versions) in stale.iter().take(10) {
         let text = versions
             .iter()

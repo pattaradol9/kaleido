@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use super::space;
 use crate::k8s::observe::{Resolver, Traffic};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 pub struct MapNode {
     /// What identifies the box: `namespace/name` of the workload, or an address nobody claims.
@@ -465,7 +466,7 @@ pub fn show(
             let e = &graph.edges[i];
             let (from, to) = (&graph.nodes[e.from], &graph.nodes[e.to]);
             canvas.clone().on_hover_ui_at_pointer(|ui| {
-                ui.label(RichText::new(format!("{} → {}", from.name, to.name)).strong());
+                ui.label(RichText::new(format!("{} → {}", from.name, to.name)).semibold());
                 let kind = if e.dns {
                     "lookups"
                 } else if e.grpc {

@@ -119,10 +119,15 @@ async fn accept_loop(
         };
         let (mut socket, _) = match accepted {
             Ok(accepted) => accepted,
+            // A client that gave up before we accepted it says nothing about the listener.
+            Err(err) if accept_error_is_transient(&err) => continue,
             Err(err) => {
+                // Out of file descriptors and the like: show it, wait, and keep the listener and
+                // the open connections instead of tearing the whole forward down.
                 *state.lock().unwrap() = ForwardState::Error(err.to_string());
                 ctx.request_repaint();
-                return;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
             }
         };
         *connections.lock().unwrap() += 1;
@@ -159,6 +164,14 @@ async fn accept_loop(
             ctx.request_repaint();
         });
     }
+}
+
+fn accept_error_is_transient(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        err.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted | WouldBlock
+    )
 }
 
 /// Picks the pod and container port behind a forward target. Services go to a ready pod matching

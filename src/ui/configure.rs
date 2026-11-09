@@ -19,6 +19,7 @@ use crate::k8s::conn::Connection;
 use crate::k8s::kinds;
 use crate::k8s::util::{self, arr_at, varr, vstr};
 use crate::theme::Palette;
+use crate::theme::Weight as _;
 
 const CONTAINERS: &str = "/spec/template/spec/containers";
 
@@ -890,7 +891,7 @@ fn reference(from: Option<&Value>) -> String {
 }
 
 fn label(ui: &mut egui::Ui, text: &str, p: &Palette) {
-    ui.label(RichText::new(text).size(12.5).strong().color(p.muted));
+    ui.label(RichText::new(text).size(12.5).semibold().color(p.muted));
     ui.add_space(space::XXS);
 }
 

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use futures::{AsyncBufReadExt, StreamExt};
+use futures::{AsyncBufRead, AsyncBufReadExt, Stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::api::LogParams;
@@ -61,7 +61,7 @@ impl LogStream {
         let task = tokio::spawn(async move {
             let result = async {
                 let stream = api.log_stream(&query.pod, &params).await?;
-                let mut lines = stream.lines();
+                let mut lines = lossy_lines(Box::pin(stream));
                 let mut batch = Vec::new();
                 loop {
                     // Drain whatever is immediately available, then publish it in one lock.
@@ -100,5 +100,39 @@ impl LogStream {
             ctx.request_repaint();
         });
         Self { buffer, task }
+    }
+}
+
+/// The lines of `reader` without their `\n` or `\r\n`. Containers can log any bytes, as
+/// `kubectl logs` shows: bytes that aren't UTF-8 become U+FFFD instead of ending the stream, which
+/// is what `AsyncBufReadExt::lines` does with them.
+fn lossy_lines<R: AsyncBufRead + Unpin>(reader: R) -> impl Stream<Item = std::io::Result<String>> + Unpin {
+    Box::pin(futures::stream::unfold(reader, |mut reader| async move {
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) => None,
+            Ok(_) => {
+                if line.ends_with(b"\n") {
+                    line.pop();
+                    if line.ends_with(b"\r") {
+                        line.pop();
+                    }
+                }
+                Some((Ok(String::from_utf8_lossy(&line).into_owned()), reader))
+            }
+            Err(err) => Some((Err(err), reader)),
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bytes_that_are_not_utf8_do_not_end_the_log() {
+        let reader = futures::io::Cursor::new(b"first\r\nbad \xff\xfe byte\nlast".to_vec());
+        let lines: Vec<String> = lossy_lines(reader).map(Result::unwrap).collect().await;
+        assert_eq!(lines, ["first", "bad \u{fffd}\u{fffd} byte", "last"]);
     }
 }

@@ -1,7 +1,7 @@
 //! The cluster frame: sidebar, top bar, status bar, dock, details drawer and the routed page.
 
 use super::margin;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
 
@@ -12,6 +12,7 @@ use crate::k8s::kinds::{self, CRD_KEY, CUSTOM, Entry, Page};
 use crate::k8s::portforward::Forward;
 use crate::k8s::util;
 use crate::settings::Settings;
+use crate::theme::Weight as _;
 use crate::theme::{self, Palette};
 
 pub fn show(
@@ -33,7 +34,7 @@ pub fn show(
                 ui.label(
                     RichText::new(format!("Connecting to {}", view.entry.context))
                         .size(17.0)
-                        .strong(),
+                        .semibold(),
                 );
                 ui.add_space(space::XS);
                 ui.label(RichText::new(&view.entry.server).color(p.muted));
@@ -43,7 +44,7 @@ pub fn show(
         ConnState::Failed(err) => {
             let err = err.clone();
             centered_card(root, p, |ui| {
-                ui.label(RichText::new("Couldn't connect").size(18.0).strong().color(p.error));
+                ui.label(RichText::new("Couldn't connect").size(18.0).semibold().color(p.error));
                 ui.add_space(space::XS);
                 ui.label(RichText::new(&view.entry.context).color(p.muted));
                 ui.add_space(space::M);
@@ -98,6 +99,7 @@ pub fn show(
     if view.details.is_some() {
         super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
     }
+    super::create::show(root.ctx(), view, &conn, p, actions);
 }
 
 fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
@@ -118,8 +120,16 @@ fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::U
 fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[Forward]) {
     egui::Panel::bottom("status-bar")
         .exact_size(size::STATUS_BAR)
-        .frame(egui::Frame::new().fill(p.hotbar).inner_margin(margin_xy(space::L, 0.0)))
+        .frame(
+            egui::Frame::new()
+                .fill(p.sidebar)
+                .inner_margin(margin_xy(space::L, 0.0)),
+        )
         .show(root, |ui| {
+            // A hairline on top, as between the other panels, rather than a darker band.
+            let top = ui.max_rect().top();
+            let span = ui.max_rect().x_range().expand(space::L);
+            ui.painter().hline(span, top, Stroke::new(1.0, p.border));
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 let item = |text: String| RichText::new(text).color(p.muted).size(11.5);
@@ -290,7 +300,7 @@ fn cluster_header(ui: &mut egui::Ui, view: &ClusterView, conn: &Connection, sett
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XXS;
             ui.add_space(space::XXS);
-            ui.add(egui::Label::new(RichText::new(&name).strong().size(14.0).color(p.text)).truncate());
+            ui.add(egui::Label::new(RichText::new(&name).semibold().size(14.0).color(p.text)).truncate());
             ui.label(
                 RichText::new(format!("Kubernetes {}", conn.server_version))
                     .size(11.5)
@@ -484,13 +494,9 @@ impl<'a> NavRow<'a> {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, self.label));
         let painter = ui.painter();
         let hovered = response.hovered();
+        // The current page is a soft accent pill; there is no edge bar, the pill alone marks it.
         if self.selected {
-            painter.rect_filled(rect, super::radius::M, p.tint(p.accent, p.sidebar, 0.16));
-            let bar = egui::Rect::from_min_size(
-                rect.left_top() + egui::vec2(0.0, 7.0),
-                egui::vec2(3.0, rect.height() - 14.0),
-            );
-            painter.rect_filled(bar, 1.5, p.accent);
+            painter.rect_filled(rect, super::radius::M, p.tint(p.accent, p.sidebar, 0.15));
         } else if hovered {
             painter.rect_filled(rect, super::radius::M, p.tint(p.text, p.sidebar, 0.05));
         }
@@ -512,7 +518,12 @@ impl<'a> NavRow<'a> {
         } else {
             p.muted
         };
-        let font = egui::FontId::proportional(if self.depth == 0 { 13.5 } else { 13.0 });
+        let family = if self.selected {
+            theme::medium()
+        } else {
+            egui::FontFamily::Proportional
+        };
+        let font = egui::FontId::new(if self.depth == 0 { 13.5 } else { 13.0 }, family);
         let right_reserve = 40.0;
         let galley = painter.layout(self.label.to_string(), font, color, f32::INFINITY);
         let clip = egui::Rect::from_min_max(
@@ -596,18 +607,11 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                         p.muted.gamma_multiply(0.6),
                     );
                 }
-                ui.label(RichText::new(title).size(17.0).strong().color(p.text));
+                ui.label(RichText::new(title).size(17.0).semibold().color(p.text));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
-                    let create = if narrow { "" } else { "Create" };
-                    if ui
-                        .add(super::Button::new(create, p).primary().icon(super::Icon::Plus))
-                        .on_hover_text("Create resources from YAML")
-                        .clicked()
-                    {
-                        actions.push(Action::Create);
-                    }
+                    create_menu(ui, narrow, p, actions);
                     let term = if narrow { "" } else { "Terminal" };
                     if ui
                         .add(super::Button::new(term, p).icon(super::Icon::Terminal))
@@ -637,6 +641,78 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
         });
 }
 
+/// The top bar's Create button, which opens a menu of the two ways to make a resource.
+fn create_menu(ui: &mut egui::Ui, narrow: bool, p: &Palette, actions: &mut Vec<Action>) {
+    let label = if narrow { "" } else { "Create" };
+    let button = ui.add(
+        super::Button::new(label, p)
+            .primary()
+            .icon(super::Icon::Plus)
+            .chevron()
+            .name("Create"),
+    );
+    egui::Popup::menu(&button)
+        .align(egui::RectAlign::BOTTOM_END)
+        .width(CREATE_MENU_WIDTH)
+        .show(|ui| {
+            let margin = ui.spacing().menu_margin;
+            ui.set_width(CREATE_MENU_WIDTH - f32::from(margin.left) - f32::from(margin.right));
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            let form = create_choice(
+                ui,
+                super::Icon::Sliders,
+                "Smart form",
+                "Fields that suggest what the cluster has",
+                p,
+            );
+            if form.clicked() {
+                actions.push(Action::CreateWithForm);
+                ui.close();
+            }
+            let yaml = create_choice(
+                ui,
+                super::Icon::Terminal,
+                "YAML editor",
+                "Write the YAML yourself in the bottom panel",
+                p,
+            );
+            if yaml.clicked() {
+                actions.push(Action::Create);
+                ui.close();
+            }
+        });
+}
+
+const CREATE_MENU_WIDTH: f32 = 290.0;
+
+/// A menu row with an icon, a title and a line on what it does.
+fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = response.hovered();
+        if hovered {
+            painter.rect_filled(rect, super::radius::M, p.hover());
+        }
+        let color = if hovered { p.accent } else { p.muted };
+        icon.paint(painter, egui::pos2(rect.left() + 18.0, rect.center().y), super::glyph::SIZE, color);
+        let left = rect.left() + 38.0;
+        painter.text(
+            egui::pos2(left, rect.center().y - 1.0),
+            egui::Align2::LEFT_BOTTOM,
+            title,
+            egui::FontId::new(13.0, theme::medium()),
+            p.text,
+        );
+        let mut job = egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - left - space::S);
+        let galley = painter.layout_job(job);
+        painter.galley(egui::pos2(left, rect.center().y + 2.0), galley, p.muted);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     paint_avatar(ui.painter(), rect, name);
@@ -651,7 +727,7 @@ pub fn paint_avatar(painter: &egui::Painter, rect: egui::Rect, name: &str) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         theme::initials(name),
-        egui::FontId::proportional(size * 0.4),
+        egui::FontId::new(size * 0.38, theme::semibold()),
         egui::Color32::WHITE,
     );
 }
@@ -664,32 +740,220 @@ fn namespace_picker(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection
     };
     let filtered = !view.namespaces.is_empty();
     let response = super::select_field(ui, &label, width, filtered, p).on_hover_text("Namespaces to show");
-    egui::Popup::menu(&response)
+    let opening = response.clicked();
+    let menu_width = response.rect.width().max(NAMESPACE_MENU_WIDTH);
+    let shown = egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(response.rect.width())
+        .width(menu_width)
         .show(|ui| {
-            if ui
-                .selectable_label(view.namespaces.is_empty(), "All namespaces")
-                .clicked()
-            {
-                view.namespaces.clear();
-            }
-            ui.separator();
-            let all = conn.namespaces();
-            if all.is_empty() {
-                ui.label(RichText::new("Loading namespaces…").color(p.muted));
-            }
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                for ns in all {
-                    let mut on = view.namespaces.contains(&ns);
-                    if super::checkbox(ui, &mut on, &ns, p).changed() {
-                        if on {
-                            view.namespaces.insert(ns);
-                        } else {
-                            view.namespaces.remove(&ns);
-                        }
-                    }
-                }
-            });
+            // egui sizes a popup to its content after the first frame; pin the width, or the menu
+            // narrows as the filter leaves fewer and shorter names.
+            let margin = ui.spacing().menu_margin;
+            ui.set_width(menu_width - f32::from(margin.left) - f32::from(margin.right));
+            namespace_menu(ui, view, conn, opening, p)
         });
+    // Each opening starts with an empty filter.
+    if shown.is_none() {
+        view.namespace_filter.clear();
+    }
+}
+
+/// Width of the namespace menu, wider than its button so long names fit.
+const NAMESPACE_MENU_WIDTH: f32 = 280.0;
+
+/// Tallest the namespace menu's list gets before it scrolls.
+const NAMESPACE_LIST_HEIGHT: f32 = 360.0;
+
+/// The namespace menu: a filter, "All namespaces", then the starred namespaces and the rest, each
+/// a checkbox row with a star that adds it to or removes it from the favorites.
+fn namespace_menu(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, opening: bool, p: &Palette) {
+    ui.spacing_mut().item_spacing.y = space::XXS;
+    let width = ui.available_width();
+    let filter = super::search_field(ui, &mut view.namespace_filter, "Filter namespaces…", width, p);
+    if opening {
+        filter.request_focus();
+    }
+    let needle = view.namespace_filter.trim().to_lowercase();
+    let all = conn.namespaces();
+    let matching = |ns: &&String| needle.is_empty() || ns.to_lowercase().contains(&needle);
+    let favorites: Vec<&String> = all
+        .iter()
+        .filter(|ns| view.favorite_namespaces.contains(*ns))
+        .filter(matching)
+        .collect();
+    let others: Vec<&String> = all
+        .iter()
+        .filter(|ns| !view.favorite_namespaces.contains(*ns))
+        .filter(matching)
+        .collect();
+    // Enter in the filter shows just the first match, the quick way to switch to one namespace.
+    if filter.lost_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        && let Some(first) = favorites.iter().chain(&others).next()
+    {
+        view.namespaces = BTreeSet::from([(*first).clone()]);
+        ui.close();
+    }
+
+    menu_heading(ui, "Scope", p);
+    if namespace_row(ui, "All namespaces", view.namespaces.is_empty(), None, p).toggled {
+        view.namespaces.clear();
+    }
+
+    let mut toggle = None;
+    let mut star = None;
+    // While filtering, the list keeps the height the whole list had, so the menu doesn't shrink
+    // and jump under the pointer with every letter typed.
+    let full_height_id = egui::Id::new("namespace-menu-height").with(&view.entry.id);
+    let full_height = ui.data(|d| d.get_temp::<f32>(full_height_id));
+    // The scroll area itself stays configured the same either way: changing it as the first letter
+    // is typed makes egui lay the menu out at another width for a frame.
+    let list = egui::ScrollArea::vertical()
+        .max_height(NAMESPACE_LIST_HEIGHT)
+        .auto_shrink([false, true]);
+    let output = list.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = space::XXS;
+        if let Some(height) = full_height
+            && !needle.is_empty()
+        {
+            ui.set_min_height(height);
+        }
+        for (title, names, starred) in [("Favorites", &favorites, true), ("Namespaces", &others, false)] {
+            if names.is_empty() {
+                continue;
+            }
+            menu_divider(ui, p);
+            menu_heading(ui, title, p);
+            for ns in names {
+                let row = namespace_row(ui, ns, view.namespaces.contains(*ns), Some(starred), p);
+                if row.toggled {
+                    toggle = Some((*ns).clone());
+                }
+                if row.starred {
+                    star = Some((*ns).clone());
+                }
+            }
+        }
+        if all.is_empty() {
+            menu_divider(ui, p);
+            ui.label(RichText::new("Loading namespaces…").color(p.muted));
+        } else if favorites.is_empty() && others.is_empty() {
+            menu_divider(ui, p);
+            ui.label(RichText::new("No namespace matches").color(p.muted));
+        }
+    });
+    if needle.is_empty() && !all.is_empty() {
+        let height = output.inner_rect.height();
+        ui.data_mut(|d| d.insert_temp(full_height_id, height));
+    }
+    if let Some(ns) = toggle
+        && !view.namespaces.remove(&ns)
+    {
+        view.namespaces.insert(ns);
+    }
+    if let Some(ns) = star
+        && !view.favorite_namespaces.remove(&ns)
+    {
+        view.favorite_namespaces.insert(ns);
+    }
+}
+
+/// A small muted title over a group of menu rows.
+fn menu_heading(ui: &mut egui::Ui, title: &str, p: &Palette) {
+    ui.add_space(space::XS);
+    ui.label(RichText::new(title).size(12.0).medium().color(p.muted));
+    ui.add_space(space::XXS);
+}
+
+/// The hairline between groups of menu rows.
+fn menu_divider(ui: &mut egui::Ui, p: &Palette) {
+    ui.add_space(space::XS);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
+}
+
+/// What a click on a [`namespace_row`] did.
+struct RowClick {
+    /// The row itself was clicked: flip its checkbox.
+    toggled: bool,
+    /// Its star was clicked: add it to the favorites or take it out.
+    starred: bool,
+}
+
+/// A menu row that is a checkbox as a whole, with an optional star on the right: filled for a
+/// favorite (`Some(true)`), an outline otherwise. Long names are cut with an ellipsis.
+fn namespace_row(ui: &mut egui::Ui, name: &str, checked: bool, favorite: Option<bool>, p: &Palette) -> RowClick {
+    const STAR: f32 = 24.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, name));
+    // Laid over the row after it, so a click on the star goes to the star alone.
+    let star = favorite.map(|on| {
+        let at = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - STAR / 2.0 - space::XS, rect.center().y),
+            egui::vec2(STAR, STAR),
+        );
+        let response = ui.interact(at, ui.id().with(("namespace-star", name)), egui::Sense::click());
+        let tip = if on {
+            "Remove from favorites"
+        } else {
+            "Add to favorites"
+        };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{tip}: {name}")));
+        (
+            on,
+            response
+                .on_hover_text(tip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand),
+        )
+    });
+    let star_hovered = star.as_ref().is_some_and(|(_, r)| r.hovered());
+    let hovered = response.hovered() || star_hovered;
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(rect, super::radius::M, p.hover());
+        }
+        let check = super::paint_check_box(
+            painter,
+            rect.left() + space::S,
+            rect.center().y,
+            checked,
+            response.hovered(),
+            p,
+        );
+        let left = check.right() + space::S + space::XXS;
+        let right = rect.right() - if star.is_some() { STAR + space::S } else { space::S };
+        let font = if checked {
+            egui::FontId::new(13.0, theme::medium())
+        } else {
+            egui::FontId::proportional(13.0)
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, p.text);
+        job.wrap.max_width = (right - left).max(20.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        painter.galley(
+            egui::pos2(left, rect.center().y - galley.size().y / 2.0),
+            galley,
+            p.text,
+        );
+        if let Some((on, response)) = &star {
+            let (icon, color) = if *on {
+                (super::Icon::StarFilled, p.warning)
+            } else if response.hovered() {
+                (super::Icon::Star, p.text)
+            } else {
+                (super::Icon::Star, p.muted.gamma_multiply(0.7))
+            };
+            icon.paint(painter, response.rect.center(), super::glyph::SIZE, color);
+        }
+    }
+    let starred = star.as_ref().is_some_and(|(_, r)| r.clicked());
+    RowClick {
+        toggled: response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(),
+        starred,
+    }
 }
