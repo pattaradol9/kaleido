@@ -23,8 +23,8 @@ jobs:
         include:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
-          - { os: macos-14, target: aarch64-apple-darwin, formats: "app,dmg" }
-          - { os: macos-14, target: x86_64-apple-darwin, formats: "app,dmg" }
+          - { os: macos-latest, target: aarch64-apple-darwin, formats: "app,dmg" }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, formats: "app,dmg" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, formats: "nsis,wix" }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, formats: "nsis" }
     runs-on: ${{ matrix.os }}
@@ -64,7 +64,9 @@ jobs:
           # Packages, plus a plain archive of the binary for people who skip installers.
           find "$dir" -maxdepth 1 -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' \
             -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.tar.gz' -o -name 'PKGBUILD' \) -exec cp {} "$out" \;
-          name=kaleido-${{ github.ref_name }}-${{ matrix.target }}
+          # A branch name such as release/1.0.31 holds a slash, which would make a folder in the name.
+          ref="${{ github.ref_name }}"
+          name="kaleido-${ref//\//-}-${{ matrix.target }}"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             7z a "$out/$name.zip" "./$dir/kaleido.exe"
           else
