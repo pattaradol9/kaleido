@@ -119,6 +119,13 @@ pub fn save_pasted(dir: &Path, text: &str) -> Result<PathBuf> {
     unreachable!("exhausted kubeconfig file names")
 }
 
+/// Whether `path` is a kubeconfig that [`save_pasted`] stored under `dir`, which only Kaleido made
+/// and so may delete.
+pub fn is_pasted(dir: &Path, path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    path.parent() == Some(dir.join("kubeconfigs").as_path()) && name.starts_with("pasted-") && name.ends_with(".yaml")
+}
+
 /// Writes a file readable only by the current user, since kubeconfigs hold credentials.
 ///
 /// The bytes go to a new file next to `path` that is then renamed over it, so a reader never sees
@@ -222,9 +229,12 @@ mod tests {
         let text = "apiVersion: v1\nkind: Config\ncontexts:\n- name: test\n  context: {cluster: test}\n";
         let paths: BTreeSet<_> = (0..20).map(|_| save_pasted(&dir, text).unwrap()).collect();
         assert_eq!(paths.len(), 20);
-        for path in paths {
+        for path in &paths {
             assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+            assert!(is_pasted(&dir, path));
         }
+        assert!(!is_pasted(&dir, &dir.join("kubeconfigs").join("config")));
+        assert!(!is_pasted(&dir, &dir.join("pasted-1-0.yaml")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

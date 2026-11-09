@@ -581,110 +581,141 @@ fn install_card(
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.12).max(16.0));
         ui.set_max_width(620.0);
-        super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
-            ui.set_width(560.0);
-            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                ui.label(RichText::new("Capture network traffic").size(20.0).semibold());
-                ui.add_space(space::S);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Kaleido runs a small agent on each node to read the traffic of the pods there. \
-                             It streams HTTP requests and DNS lookups to this window through a port-forward. \
-                             Nothing is opened to the network, stored, or sent anywhere else. \
-                             Everything lives in the `{NAMESPACE}` namespace, and uninstalling deletes it."
-                        ))
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(space::M);
-                for line in [
-                    "Runs on the node's network, with only the NET_RAW capability.",
-                    "Needs permission to create a namespace and a DaemonSet.",
-                    "Linux nodes only. Encrypted (TLS) traffic shows its addresses but not its content.",
-                ] {
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new("•").color(p.muted));
-                        ui.add(egui::Label::new(RichText::new(line).color(p.muted)).wrap());
+        // The accent border and eyebrow make this the first thing the Network section shows.
+        super::card_frame(p)
+            .stroke(egui::Stroke::new(1.0, p.accent))
+            .inner_margin(margin(space::XXL))
+            .show(ui, |ui| {
+                ui.set_width(560.0);
+                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("LIVE TRAFFIC · NO SIDECARS")
+                            .size(11.0)
+                            .semibold()
+                            .color(p.accent),
+                    );
+                    ui.add_space(space::XS);
+                    ui.label(RichText::new("Capture network traffic").size(22.0).semibold());
+                    ui.add_space(space::S);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);
+                        for feature in [
+                            "HTTP & gRPC",
+                            "Redis · PostgreSQL · MySQL",
+                            "DNS lookups",
+                            "Service map",
+                            "pcap export",
+                        ] {
+                            super::pill(ui, feature, p.accent, p);
+                        }
                     });
-                }
-                ui.add_space(space::L);
-                ui.label(RichText::new("Agent image").size(12.0).color(p.muted));
-                let default = settings.observe_image();
-                let image = state.image.get_or_insert(default);
-                super::text_field(ui, image, "ghcr.io/…/kaleido-agent:0.1.0", 520.0);
-                ui.add_space(space::S);
-                let mut redact = !state.keep_credentials;
-                super::checkbox(
-                    ui,
-                    &mut redact,
-                    "Hide Authorization, Cookie and similar header values",
-                    p,
-                );
-                state.keep_credentials = !redact;
-                ui.add_space(space::XS);
-                super::checkbox(
-                    ui,
-                    &mut state.decrypt_tls,
-                    "Also read TLS traffic (OpenSSL), with extra privileges",
-                    p,
-                );
-                super::checkbox(
-                    ui,
-                    &mut state.read_pods,
-                    "Also read inside pods with an Istio sidecar, with extra privileges",
-                    p,
-                );
-                if state.read_pods {
+                    ui.add_space(space::M);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Steps into the network namespace of each pod that runs Envoy and reads \
+                            RichText::new(format!(
+                                "Kaleido runs a small agent on each node that reads the traffic of the pods there. \
+                             Nothing is added to your apps: no sidecar, no code change. The agent streams \
+                             requests, database commands and DNS lookups to this window through a port-forward, \
+                             and listens only on its node's loopback. Captured traffic stays in memory unless \
+                             you record a pcap. Everything lives in the `{NAMESPACE}` namespace, and uninstalling \
+                             deletes it."
+                            ))
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(space::M);
+                    for line in [
+                        "Runs on the node's network, with only the NET_RAW capability.",
+                        "Needs permission to create a namespace and a DaemonSet.",
+                        "Linux nodes only. Encrypted (TLS) traffic shows its addresses but not its content.",
+                    ] {
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new("•").color(p.muted));
+                            ui.add(egui::Label::new(RichText::new(line).color(p.muted)).wrap());
+                        });
+                    }
+                    ui.add_space(space::L);
+                    ui.label(RichText::new("Agent image").size(12.0).color(p.muted));
+                    let default = settings.observe_image();
+                    let image = state.image.get_or_insert(default);
+                    super::text_field(ui, image, "ghcr.io/…/kaleido-agent:0.1.0", 520.0);
+                    ui.add_space(space::S);
+                    let mut redact = !state.keep_credentials;
+                    super::checkbox(
+                        ui,
+                        &mut redact,
+                        "Hide Authorization, Cookie and similar header values",
+                        p,
+                    );
+                    state.keep_credentials = !redact;
+                    ui.add_space(space::XS);
+                    super::checkbox(
+                        ui,
+                        &mut state.decrypt_tls,
+                        "Also read TLS traffic (OpenSSL), with extra privileges",
+                        p,
+                    );
+                    super::checkbox(
+                        ui,
+                        &mut state.read_pods,
+                        "Also read inside pods with an Istio sidecar, with extra privileges",
+                        p,
+                    );
+                    if state.read_pods {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Steps into the network namespace of each pod that runs Envoy and reads \
                                  the plaintext between the application and its sidecar, which is how \
                                  mesh traffic becomes readable. The agents get the host's PID namespace \
                                  and the SYS_ADMIN and SYS_PTRACE capabilities.",
+                                )
+                                .size(12.0)
+                                .color(p.warning),
                             )
-                            .size(12.0)
-                            .color(p.warning),
-                        )
-                        .wrap(),
-                    );
-                }
-                if state.decrypt_tls {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Hooks OpenSSL inside other containers with eBPF, so the agents run with the \
+                            .wrap(),
+                        );
+                    }
+                    if state.decrypt_tls {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Hooks OpenSSL inside other containers with eBPF, so the agents run with the \
                                  host's PID namespace and the BPF, PERFMON, SYS_PTRACE and SYS_ADMIN \
                                  capabilities. Needs Linux 5.8 or newer. Programs that don't use OpenSSL \
                                  (Go, Java, Envoy) stay encrypted.",
+                                )
+                                .size(12.0)
+                                .color(p.warning),
                             )
-                            .size(12.0)
-                            .color(p.warning),
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(space::L);
+                    let busy = state.busy.is_some();
+                    if ui
+                        .add_enabled(
+                            !image.trim().is_empty() && !busy,
+                            super::Button::new("Install agent", p).primary().icon(super::Icon::Plus),
                         )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(space::L);
-                if ui
-                    .add(super::Button::new("Install agent", p).primary().icon(super::Icon::Plus))
-                    .clicked()
-                {
-                    let opts = InstallOptions {
-                        image: image.trim().to_string(),
-                        redact,
-                        tls: state.decrypt_tls,
-                        mesh: state.read_pods,
-                    };
-                    let conn = conn.clone();
-                    state.busy = Some((
-                        "Installing the agent…",
-                        Task::spawn(&ctx, async move { observe::install(conn, opts).await }),
-                    ));
-                }
+                        .on_disabled_hover_text("Enter the agent image")
+                        .clicked()
+                    {
+                        let opts = InstallOptions {
+                            image: image.trim().to_string(),
+                            redact,
+                            tls: state.decrypt_tls,
+                            mesh: state.read_pods,
+                        };
+                        let conn = conn.clone();
+                        state.busy = Some((
+                            "Installing the agent…",
+                            Task::spawn(&ctx, async move { observe::install(conn, opts).await }),
+                        ));
+                    }
+                });
             });
-        });
     });
 }
 

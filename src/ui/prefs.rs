@@ -71,6 +71,11 @@ impl Section {
     }
 }
 
+/// Opens Preferences on the Resource usage page, as the tray menu's item does.
+pub fn open_resources(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("prefs-section"), Section::Resources));
+}
+
 pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let p = app.palette;
     let id = egui::Id::new("prefs-section");
@@ -449,7 +454,15 @@ fn kubeconfig(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
         );
     });
     if let Some(i) = remove {
-        app.settings.kubeconfigs.remove(i);
+        let path = app.settings.kubeconfigs.remove(i);
+        // A kubeconfig pasted into Kaleido lives only in Kaleido's own folder, credentials and
+        // all: removing the source removes that copy too, rather than leaving it on disk.
+        if !app.settings.read_only
+            && catalog::is_pasted(&Settings::dir(), &path)
+            && let Err(err) = std::fs::remove_file(&path)
+        {
+            tracing::warn!("removing {}: {err}", path.display());
+        }
         changed = true;
         actions.push(Action::ReloadCatalog);
     }
@@ -530,10 +543,12 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
             State::Available(r) => (
                 "A new version is available",
                 p.accent,
-                if r.archive.is_some() {
-                    format!("Version {} can be downloaded.", r.version)
-                } else {
-                    format!("Version {} has no build for this platform yet.", r.version)
+                match &r.archive {
+                    Some(asset) if crate::update::can_install(asset) => {
+                        format!("Version {} can be installed here.", r.version)
+                    }
+                    Some(_) => format!("Version {} can be downloaded.", r.version),
+                    None => format!("Version {} has no build for this platform yet.", r.version),
                 },
             ),
             State::Downloading(r, _) => (
@@ -549,9 +564,26 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                     path.display()
                 ),
             ),
+            State::Installing(r, _) => (
+                "Installing…",
+                p.text,
+                format!("Kaleido {}. Keep this window open.", r.version),
+            ),
+            State::Installed(r, path) => (
+                "Installed",
+                p.ok,
+                format!(
+                    "Kaleido {} is in place at {}. Restart to run it.",
+                    r.version,
+                    path.display()
+                ),
+            ),
             State::Failed(message) => ("The check failed", p.error, message.clone()),
         };
-        let busy = matches!(state, State::Checking(_) | State::Downloading(..));
+        let busy = matches!(
+            state,
+            State::Checking(_) | State::Downloading(..) | State::Installing(..)
+        );
         row(
             ui,
             p,
@@ -586,10 +618,14 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                         }
                     }
                     State::Available(release) => {
-                        if let Some(asset) = &release.archive
-                            && super::primary_button(ui, "Download", p).clicked()
-                        {
-                            next = Some(State::download(ui.ctx(), release.clone(), asset.clone()));
+                        if let Some(asset) = &release.archive {
+                            if crate::update::can_install(asset) {
+                                if super::primary_button(ui, "Download and install", p).clicked() {
+                                    next = Some(State::install(ui.ctx(), release.clone(), asset.clone()));
+                                }
+                            } else if super::primary_button(ui, "Download", p).clicked() {
+                                next = Some(State::download(ui.ctx(), release.clone(), asset.clone()));
+                            }
                         }
                         if super::tool_button(ui, "Release page", p).clicked() {
                             actions.push(Action::OpenUrl(release.page.clone()));
@@ -601,7 +637,12 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                             actions.push(Action::OpenUrl(dir));
                         }
                     }
-                    State::Checking(_) | State::Downloading(..) => {}
+                    State::Installed(_, path) => {
+                        if super::primary_button(ui, "Restart now", p).clicked() {
+                            actions.push(Action::Restart(path.clone()));
+                        }
+                    }
+                    State::Checking(_) | State::Downloading(..) | State::Installing(..) => {}
                 }
                 false
             },
@@ -616,8 +657,10 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
             if release.notes.trim().is_empty() {
                 ui.label(RichText::new("This release has no notes.").color(p.muted));
             } else {
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(release.notes.trim()).color(p.muted)).wrap());
+                super::scroll_within(ui, 0.0, egui::ScrollArea::vertical().max_height(220.0), |area, ui| {
+                    area.show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(release.notes.trim()).color(p.muted)).wrap());
+                    })
                 });
             }
         });

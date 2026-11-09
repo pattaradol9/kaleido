@@ -1,8 +1,10 @@
 [package]
 name = "kaleido"
-version = "1.0.30"
+version = "1.0.31"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
+repository = "https://github.com/pattaradol9/kaleido"
+homepage = "https://github.com/pattaradol9/kaleido"
 
 # The in-cluster traffic agent and the wire format shared with the app. A plain `cargo build` at
 # the root still builds only the app; the agent ships as a container image (see crates/agent).
@@ -34,9 +36,14 @@ rfd = "0.17"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 vt100 = "0.16.2"
 semver = "1.0.28"
+sha2 = "0.10"
+tar = "0.4"
+flate2 = "1.1.10"
 ureq = "3.4.2"
 http = "1.5.0"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
+# The font parser egui itself uses (through epaint), to check a system font before handing it over.
+skrifa = "0.44"
 
 # The tray icon on Linux is driven by GTK, which winit does not run.
 [target.'cfg(target_os = "linux")'.dependencies]

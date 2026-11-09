@@ -344,14 +344,7 @@ fn release_detail(
                         let (h, ns, name, values) =
                             (h.clone(), d.namespace.clone(), d.name.clone(), d.values_text.clone());
                         d.upgrade.start(&ctx, async move {
-                            let found = h.clone().search(chart.clone()).await?;
-                            let chart_ref = found
-                                .into_iter()
-                                .find(|c| c.name.rsplit('/').next() == Some(chart.as_str()))
-                                .map(|c| c.name)
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("chart {chart} is not in any configured Helm repository")
-                                })?;
+                            let chart_ref = h.clone().resolve_chart(chart, version.clone()).await?;
                             h.upgrade_values(ns, name, chart_ref, version, values).await
                         });
                     }
@@ -360,14 +353,24 @@ fn release_detail(
                     }
                 });
             });
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut d.values_text)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(24),
-                );
-            });
+            super::scroll_within(
+                ui,
+                space::M,
+                egui::ScrollArea::both().auto_shrink([false, false]),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut d.values_text)
+                                // Per release: egui keeps undo history by id, and Ctrl+Z must not bring back
+                                // the values of the release that was open before (which Save would apply).
+                                .id(egui::Id::new(("helm-release-values", &d.namespace, &d.name)))
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(24),
+                        );
+                    })
+                },
+            );
         }
         ReleaseTab::History => {
             if d.history.idle() {
@@ -378,39 +381,49 @@ fn release_detail(
                 return;
             }
             let Some(Ok(revisions)) = &d.history.value else { return };
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("history")
-                    .num_columns(5)
-                    .striped(true)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        for t in ["Rev", "Status", "Chart", "Updated", ""] {
-                            ui.label(RichText::new(t).color(p.muted).semibold());
-                        }
-                        ui.end_row();
-                        for (i, r) in revisions.iter().enumerate() {
-                            ui.label(r.revision.to_string());
-                            ui.label(RichText::new(&r.status).color(p.health(util::status_health(&r.status))))
-                                .on_hover_text(&r.description);
-                            ui.label(&r.chart);
-                            ui.label(r.updated.split('.').next().unwrap_or(&r.updated));
-                            if i > 0 && super::small_button(ui, "Rollback", p).clicked() {
-                                actions.push(Action::Confirm {
-                                    title: format!("Rollback {} to revision {}?", d.name, r.revision),
-                                    message: format!("helm rollback {} {} -n {}", d.name, r.revision, d.namespace),
-                                    op: Op::HelmRollback {
-                                        namespace: d.namespace.clone(),
-                                        name: d.name.clone(),
-                                        revision: r.revision,
-                                    },
-                                });
-                            } else if i == 0 {
-                                ui.label(RichText::new("current").color(p.muted));
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
+            super::scroll_within(
+                ui,
+                space::M,
+                egui::ScrollArea::vertical().auto_shrink([false, false]),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        egui::Grid::new("history")
+                            .num_columns(5)
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for t in ["Rev", "Status", "Chart", "Updated", ""] {
+                                    ui.label(RichText::new(t).color(p.muted).semibold());
+                                }
+                                ui.end_row();
+                                for (i, r) in revisions.iter().enumerate() {
+                                    ui.label(r.revision.to_string());
+                                    ui.label(RichText::new(&r.status).color(p.health(util::status_health(&r.status))))
+                                        .on_hover_text(&r.description);
+                                    ui.label(&r.chart);
+                                    ui.label(r.updated.split('.').next().unwrap_or(&r.updated));
+                                    if i > 0 && super::small_button(ui, "Rollback", p).clicked() {
+                                        actions.push(Action::Confirm {
+                                            title: format!("Rollback {} to revision {}?", d.name, r.revision),
+                                            message: format!(
+                                                "helm rollback {} {} -n {}",
+                                                d.name, r.revision, d.namespace
+                                            ),
+                                            op: Op::HelmRollback {
+                                                namespace: d.namespace.clone(),
+                                                name: d.name.clone(),
+                                                revision: r.revision,
+                                            },
+                                        });
+                                    } else if i == 0 {
+                                        ui.label(RichText::new("current").color(p.muted));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    })
+                },
+            );
         }
         ReleaseTab::Notes | ReleaseTab::Manifest => {
             let (loadable, notes) = if d.tab == ReleaseTab::Notes {
@@ -431,13 +444,20 @@ fn release_detail(
             }
             if let Some(Ok(text)) = &loadable.value {
                 let mut t = text.clone();
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut t)
-                            .code_editor()
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+                super::scroll_within(
+                    ui,
+                    space::M,
+                    egui::ScrollArea::both().auto_shrink([false, false]),
+                    |area, ui| {
+                        area.show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut t)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY),
+                            );
+                        })
+                    },
+                );
             }
         }
     }
@@ -656,17 +676,24 @@ fn chart_detail(
         ui.label("Version");
         let before = d.version.clone();
         super::select(ui, &before, 220.0, p, |ui| {
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                if let Some(Ok(versions)) = &d.versions.value {
-                    for v in versions.iter().take(100) {
-                        ui.selectable_value(
-                            &mut d.version,
-                            v.version.clone(),
-                            format!("{} (app {})", v.version, v.app_version),
-                        );
-                    }
-                }
-            });
+            super::scroll_within(
+                ui,
+                f32::from(ui.spacing().menu_margin.right),
+                egui::ScrollArea::vertical().max_height(380.0),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        if let Some(Ok(versions)) = &d.versions.value {
+                            for v in versions.iter().take(100) {
+                                ui.selectable_value(
+                                    &mut d.version,
+                                    v.version.clone(),
+                                    format!("{} (app {})", v.version, v.app_version),
+                                );
+                            }
+                        }
+                    })
+                },
+            );
         });
         if before != d.version {
             d.readme
@@ -731,14 +758,23 @@ fn chart_detail(
             }
         });
         error_or_spinner(ui, &form.values, p);
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut form.values_text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(24),
-            );
-        });
+        super::scroll_within(
+            ui,
+            space::M,
+            egui::ScrollArea::both().auto_shrink([false, false]),
+            |area, ui| {
+                area.show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut form.values_text)
+                            // Per chart, so undo never brings back another chart's values.
+                            .id(egui::Id::new(("helm-install-values", &d.chart.name)))
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(24),
+                    );
+                })
+            },
+        );
         if cancel {
             d.install = None;
         }
@@ -749,9 +785,16 @@ fn chart_detail(
         return;
     }
     if let Some(Ok(_)) = &d.readme.value {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui_commonmark::CommonMarkViewer::new().show(ui, &mut d.markdown, &d.readme_text);
-        });
+        super::scroll_within(
+            ui,
+            space::M,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |area, ui| {
+                area.show(ui, |ui| {
+                    egui_commonmark::CommonMarkViewer::new().show(ui, &mut d.markdown, &d.readme_text);
+                })
+            },
+        );
     }
 }
 

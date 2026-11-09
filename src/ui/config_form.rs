@@ -1148,7 +1148,9 @@ fn map(ui: &mut egui::Ui, doc: &mut Value, was: &Value, root: &str, id: (usize, 
     if let Some(k) = remove {
         remove_at(doc, &format!("{root}/{}", k.replace('~', "~0").replace('/', "~1")));
     }
-    let slot = egui::Id::new(("config-form-new", id, root));
+    // Under the form's own id, which carries the object (see `configure::show`), so a pair half
+    // typed into one object's form doesn't turn up in the next object's.
+    let slot = ui.id().with(("config-form-new", id, root));
     let (mut name, mut value) = ui
         .data_mut(|d| d.get_temp::<(String, String)>(slot))
         .unwrap_or_default();

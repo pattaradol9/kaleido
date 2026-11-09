@@ -164,46 +164,53 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
                 state.selected = 0;
             }
             ui.add_space(space::S);
-            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = space::XXS;
-                for (i, item) in filtered.iter().enumerate().take(200) {
-                    let selected = i == state.selected;
-                    let (rect, r) =
-                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-                    if selected {
-                        ui.painter().rect_filled(rect, 6.0, p.tint(p.accent, p.panel, 0.25));
-                    } else if r.hovered() {
-                        ui.painter().rect_filled(rect, 6.0, p.tint(p.text, p.panel, 0.06));
-                    }
-                    // "Theme: Nord" draws the category muted and the name in full colour.
-                    let (prefix, rest) = match item.label.split_once(": ") {
-                        Some((a, b)) => (format!("{a}: "), b.to_string()),
-                        None => (String::new(), item.label.clone()),
-                    };
-                    let mut job = egui::text::LayoutJob::default();
-                    let font = egui::FontId::proportional(13.5);
-                    job.append(&prefix, 0.0, egui::TextFormat::simple(font.clone(), p.muted));
-                    job.append(&rest, 0.0, egui::TextFormat::simple(font, p.text));
-                    let galley = ui.painter().layout_job(job);
-                    ui.painter().galley(
-                        egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
-                        galley,
-                        p.text,
-                    );
-                    if selected {
-                        r.scroll_to_me(None);
-                    }
-                    if r.hovered() && !selected {
-                        state.selected = i;
-                    }
-                    if r.clicked() {
-                        chosen = Some(item.action.clone());
-                    }
-                }
-                if filtered.is_empty() {
-                    ui.label(RichText::new("No matching commands").color(p.muted));
-                }
-            });
+            super::scroll_within(
+                ui,
+                space::M,
+                egui::ScrollArea::vertical().max_height(400.0),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = space::XXS;
+                        for (i, item) in filtered.iter().enumerate().take(200) {
+                            let selected = i == state.selected;
+                            let (rect, r) =
+                                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+                            if selected {
+                                ui.painter().rect_filled(rect, 6.0, p.tint(p.accent, p.panel, 0.25));
+                            } else if r.hovered() {
+                                ui.painter().rect_filled(rect, 6.0, p.tint(p.text, p.panel, 0.06));
+                            }
+                            // "Theme: Nord" draws the category muted and the name in full colour.
+                            let (prefix, rest) = match item.label.split_once(": ") {
+                                Some((a, b)) => (format!("{a}: "), b.to_string()),
+                                None => (String::new(), item.label.clone()),
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            let font = egui::FontId::proportional(13.5);
+                            job.append(&prefix, 0.0, egui::TextFormat::simple(font.clone(), p.muted));
+                            job.append(&rest, 0.0, egui::TextFormat::simple(font, p.text));
+                            let galley = ui.painter().layout_job(job);
+                            ui.painter().galley(
+                                egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                p.text,
+                            );
+                            if selected {
+                                r.scroll_to_me(None);
+                            }
+                            if r.hovered() && !selected {
+                                state.selected = i;
+                            }
+                            if r.clicked() {
+                                chosen = Some(item.action.clone());
+                            }
+                        }
+                        if filtered.is_empty() {
+                            ui.label(RichText::new("No matching commands").color(p.muted));
+                        }
+                    })
+                },
+            );
         });
     let closed = chosen.is_some() || modal.should_close();
     (closed, chosen)

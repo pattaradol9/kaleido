@@ -72,7 +72,11 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 if let Some(asset) = &release.archive {
-                    if primary_button(ui, "Download", p).clicked() {
+                    if update::can_install(asset) {
+                        if primary_button(ui, "Download and install", p).clicked() {
+                            next = Some(State::install(ui.ctx(), release.clone(), asset.clone()));
+                        }
+                    } else if primary_button(ui, "Download", p).clicked() {
                         next = Some(State::download(ui.ctx(), release.clone(), asset.clone()));
                     }
                 } else {
@@ -86,6 +90,31 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
         State::Downloading(release, _) => {
             let name = release.archive.as_ref().map_or("the update", |a| a.name.as_str());
             busy(ui, &format!("Downloading {name}…"), p);
+        }
+        State::Installing(release, _) => {
+            busy(ui, &format!("Installing Kaleido {}…", release.version), p);
+        }
+        State::Installed(release, path) => {
+            ui.label(
+                RichText::new(format!("Kaleido {} is installed", release.version))
+                    .semibold()
+                    .color(p.ok),
+            );
+            ui.add_space(space::XS);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Restart Kaleido to run it. The new binary is at {}.",
+                        path.display()
+                    ))
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(space::S);
+            if primary_button(ui, "Restart now", p).clicked() {
+                actions.push(Action::Restart(path.clone()));
+            }
         }
         State::Downloaded(path) => {
             let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -122,9 +151,16 @@ pub(super) fn notes(ui: &mut egui::Ui, release: &Release, p: &Palette) {
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            egui::ScrollArea::vertical().max_height(132.0).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(p.muted)).wrap());
-            });
+            super::scroll_within(
+                ui,
+                space::L,
+                egui::ScrollArea::vertical().max_height(132.0),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(p.muted)).wrap());
+                    })
+                },
+            );
         });
     });
 }

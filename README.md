@@ -27,8 +27,8 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 ```bash
 cargo build --release
 ./target/release/kaleido                         # opens the catalog
-./target/release/kaleido rke-home-local          # connect to a context straight away
-./target/release/kaleido rke-home-local --page Deployment.apps --select backend-dev/echo-service
+./target/release/kaleido my-cluster              # connect to a context straight away
+./target/release/kaleido my-cluster --page Deployment.apps --select my-namespace/my-deployment
 ./target/release/kaleido --demo                  # a made-up cluster: no kubeconfig, no network
 ```
 
@@ -52,6 +52,8 @@ shell prompts with powerline glyphs render in the terminal.
 
 The page lives under Network > Traffic. A desktop app can't see packets inside the cluster, so Kaleido
 ships its own agent (`crates/agent`, a static Rust binary in a 1 MB image) and installs it for you.
+Which platforms and clusters it works on, the privileges each option needs, and the security model are in
+[docs/traffic-capture.md](docs/traffic-capture.md).
 
 - **Map** (the Map tab) draws the same traffic as a service map: a box per workload (a Deployment or
   StatefulSet, not each pod; a service is drawn as the workload behind it), and a line for the requests
@@ -127,9 +129,9 @@ ships its own agent (`crates/agent`, a static Rust binary in a 1 MB image) and i
 ## Checks
 
 ```bash
-cargo test --workspace                             # pod status, quantities, JSONPath, helm parsing, palette,
-                                                   # the traffic agent, and the UI tests below
-cargo test --test ui                               # UI on the demo cluster: screenshots at 1024, 1440 and
+cargo test --workspace --lib --bins --examples     # pod status, quantities, JSONPath, helm parsing, palette,
+                                                   # the traffic agent: what CI runs (.github/workflows/ci.yml)
+cargo test --test ui -- --test-threads=1           # UI on the demo cluster: screenshots at 1024, 1440 and
                                                    # 1920 wide, plus clicks, typing and window resizing
 UPDATE_SNAPSHOTS=1 cargo test --test ui            # accept new screenshots after an intended change
 cargo run --example pods -- <context>              # print pod status lines to diff against kubectl
@@ -182,7 +184,9 @@ Windows executables.
   radius and size scales every view uses.
 - `src/demo.rs`: the made-up cluster behind `--demo` and the UI tests (`tests/ui.rs`, screenshots in
   `tests/snapshots/`). The UI tests use egui_kittest, which renders with wgpu, so they need a GPU
-  or a software Vulkan driver such as Mesa's lavapipe.
+  or a software Vulkan driver such as Mesa's lavapipe. The screenshots are recorded on macOS, whose
+  titlebar differs from the other platforms', so elsewhere the image comparisons report differences
+  (the clicks, typing and other checks still hold); CI leaves the UI tests out for that reason.
 
 ## Not implemented yet
 

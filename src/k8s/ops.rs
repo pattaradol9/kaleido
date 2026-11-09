@@ -17,8 +17,11 @@ fn api(conn: &Connection, key: &str, namespace: &str) -> Result<Api<DynamicObjec
 
 pub async fn delete(conn: Arc<Connection>, key: String, namespace: String, name: String) -> Result<()> {
     let params = DeleteParams::background();
-    api(&conn, &key, &namespace)?.delete(&name, &params).await?;
-    Ok(())
+    match api(&conn, &key, &namespace)?.delete(&name, &params).await {
+        // Already gone (deleted elsewhere, or a second click): what was asked for is done.
+        Err(kube::Error::Api(status)) if status.is_not_found() => Ok(()),
+        result => result.map(|_| ()).map_err(Into::into),
+    }
 }
 
 async fn merge_patch(conn: &Connection, key: &str, namespace: &str, name: &str, patch: Value) -> Result<()> {
@@ -216,7 +219,16 @@ pub async fn create_yaml(conn: Arc<Connection>, text: String, default_namespace:
         let made = api(&conn, &key, &namespace)?
             .create(&PostParams::default(), &obj)
             .await
-            .with_context(|| format!("creating {key} {}", obj.metadata.name.clone().unwrap_or_default()))?;
+            .with_context(|| format!("creating {key} {}", obj.metadata.name.clone().unwrap_or_default()))
+            // Objects made before the failure stay in the cluster: say which, so creating the
+            // document again (which would trip over them) isn't the obvious next step.
+            .map_err(|err| {
+                if created.is_empty() {
+                    err
+                } else {
+                    err.context(format!("{} created, then", created.join(", ")))
+                }
+            })?;
         created.push(format!(
             "{}/{}",
             info.resource.kind,

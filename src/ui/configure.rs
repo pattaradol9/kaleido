@@ -500,18 +500,30 @@ pub fn show(
             );
             footer(ui, editor, stale, target, obj, p, actions);
         });
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        egui::Frame::new()
-            .inner_margin(Margin {
-                left: space::L as i8,
-                right: space::L as i8,
-                top: space::S as i8,
-                bottom: space::L as i8,
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                body(ui, editor, obj, p);
-            });
+    // The fields' ids carry the object: egui keeps each text field's undo history by id, and Ctrl+Z
+    // in this object's field must not bring back what was typed into another object's form, which
+    // Apply would then send.
+    ui.push_id((&target.key, &target.namespace, &target.name), |ui| {
+        super::scroll_within(
+            ui,
+            0.0,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |area, ui| {
+                area.show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin {
+                            left: space::L as i8,
+                            right: space::L as i8,
+                            top: space::S as i8,
+                            bottom: space::L as i8,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            body(ui, editor, obj, p);
+                        });
+                })
+            },
+        );
     });
 }
 
@@ -824,20 +836,24 @@ fn data_section(ui: &mut egui::Ui, data: &mut DataForm, was: &DataForm, shown: &
                         })
                         .response
                 } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .id_salt((i, "scroll"))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut e.value)
-                                    .id_salt((i, "value"))
-                                    .font(font)
-                                    .margin(super::margin_xy(space::M, space::S))
-                                    .desired_rows(1)
-                                    .desired_width(f32::INFINITY),
-                            )
-                        })
-                        .inner
+                    super::scroll_within(
+                        ui,
+                        0.0,
+                        egui::ScrollArea::vertical().max_height(240.0).id_salt((i, "scroll")),
+                        |area, ui| {
+                            area.show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut e.value)
+                                        .id_salt((i, "value"))
+                                        .font(font)
+                                        .margin(super::margin_xy(space::M, space::S))
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY),
+                                )
+                            })
+                        },
+                    )
+                    .inner
                 };
                 if moved && old.is_some() {
                     changed_mark(ui, response.rect, p);

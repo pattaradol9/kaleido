@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use eframe::egui;
+use futures::StreamExt;
 use kube::api::{ApiResource, DynamicObject, ListParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
-use kube::discovery::{Discovery, Scope};
+use kube::discovery::{ApiCapabilities, ApiGroup, Discovery, Scope};
 use kube::{Api, Client, Config};
 use tokio::task::JoinHandle;
 
@@ -57,6 +58,54 @@ const POD_METRICS_EVERY: u64 = 4;
 
 /// How often metrics-server is asked for fresh figures.
 pub const METRICS_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long reading the served kinds may take before connecting gives up. The client sets no
+/// read timeout of its own, so without this a stalled server would leave "Connecting…" forever.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one API group may take to answer discovery before it is left out. kube's client
+/// retries a 503 with a backoff that adds up to minutes, and a 503 is exactly what an aggregated
+/// API with no backend returns; a passing hiccup still gets several retries within this time.
+const GROUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long one metrics-server poll may take, for the same reason: an unavailable metrics API
+/// answers 503, which the client would otherwise retry for minutes before the overview can say so.
+const METRICS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The kinds the server serves, each at its group's preferred version.
+///
+/// Aggregated discovery answers in two requests. Servers without it are asked group by group, and
+/// a group that fails is left out with a warning, as kubectl does: an aggregated API whose backend
+/// is down (metrics-server not running, an adapter that was uninstalled) is common, and must not
+/// keep the whole cluster from opening.
+async fn discover(client: &Client, group_timeout: Duration) -> Result<Vec<(ApiResource, ApiCapabilities)>> {
+    if let Ok(discovery) = Discovery::new(client.clone()).run_aggregated().await {
+        return Ok(discovery.groups().flat_map(ApiGroup::recommended_resources).collect());
+    }
+    let listed = client.list_api_groups().await.context("API discovery")?;
+    let names = std::iter::once(ApiGroup::CORE_GROUP.to_string()).chain(listed.groups.into_iter().map(|g| g.name));
+    let results: Vec<(String, Result<ApiGroup>)> = futures::stream::iter(names)
+        .map(|name| async move {
+            let result = match tokio::time::timeout(group_timeout, kube::discovery::group(client, &name)).await {
+                Ok(result) => result.map_err(anyhow::Error::from),
+                Err(_) => Err(anyhow::anyhow!("no answer in {} s", group_timeout.as_secs())),
+            };
+            (name, result)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let mut kinds = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(group) => kinds.extend(group.recommended_resources()),
+            // Without the core group there are no pods, services or namespaces to show.
+            Err(err) if name == ApiGroup::CORE_GROUP => return Err(err).context("API discovery of the core group"),
+            Err(err) => tracing::warn!("API group {name} is unavailable, so its kinds are left out: {err:#}"),
+        }
+    }
+    Ok(kinds)
+}
 
 #[derive(Default)]
 pub struct Metrics {
@@ -112,20 +161,17 @@ impl Connection {
             .context("timed out reaching the API server")?
             .context("reaching the API server")?;
 
-        let discovery = match Discovery::new(client.clone()).run_aggregated().await {
-            Ok(d) => d,
-            Err(_) => Discovery::new(client.clone()).run().await.context("API discovery")?,
-        };
+        let kinds = tokio::time::timeout(DISCOVERY_TIMEOUT, discover(&client, GROUP_TIMEOUT))
+            .await
+            .context("timed out reading which kinds the API server serves")??;
         let mut resources = BTreeMap::new();
-        for group in discovery.groups() {
-            for (resource, caps) in group.recommended_resources() {
-                let info = ResourceInfo {
-                    namespaced: caps.scope == Scope::Namespaced,
-                    verbs: caps.operations.clone(),
-                    resource,
-                };
-                resources.insert(info.key(), info);
-            }
+        for (resource, caps) in kinds {
+            let info = ResourceInfo {
+                namespaced: caps.scope == Scope::Namespaced,
+                verbs: caps.operations,
+                resource,
+            };
+            resources.insert(info.key(), info);
         }
 
         Ok(Self {
@@ -256,18 +302,21 @@ impl Connection {
                 // Node figures are small and feed the graphs, so they come every round. The list of
                 // every pod's figures can be large, and is only needed for rankings and the pod
                 // columns, so it comes a quarter as often.
+                let list = |resource: &ApiResource| {
+                    let api = Api::<DynamicObject>::all_with(client.clone(), resource);
+                    async move {
+                        tokio::time::timeout(METRICS_TIMEOUT, api.list(&ListParams::default()))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("metrics-server did not answer"))?
+                            .map_err(anyhow::Error::from)
+                    }
+                };
                 let pods = if round.is_multiple_of(POD_METRICS_EVERY) {
-                    Some(
-                        Api::<DynamicObject>::all_with(client.clone(), &pod_res)
-                            .list(&ListParams::default())
-                            .await,
-                    )
+                    Some(list(&pod_res).await)
                 } else {
                     None
                 };
-                let nodes = Api::<DynamicObject>::all_with(client.clone(), &node_res)
-                    .list(&ListParams::default())
-                    .await;
+                let nodes = list(&node_res).await;
                 {
                     let mut m = metrics.write().unwrap();
                     m.available = Some(pods.as_ref().is_none_or(|p| p.is_ok()) || nodes.is_ok());
@@ -318,5 +367,84 @@ impl Connection {
                 tokio::time::sleep(METRICS_INTERVAL).await;
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// An API server without aggregated discovery whose metrics API is registered but down, as
+    /// when metrics-server isn't running.
+    async fn serve(listener: TcpListener) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut bytes).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&bytes[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_lowercase();
+                let path = request.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let resources = |group_version: &str, name: &str, kind: &str| {
+                    format!(
+                        r#"{{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"{group_version}","resources":[{{"name":"{name}","singularName":"","namespaced":true,"kind":"{kind}","verbs":["get","list","watch"]}}]}}"#
+                    )
+                };
+                let (status, body) = match path.as_str() {
+                    "/apis" if request.contains("apidiscovery") => ("406 Not Acceptable", "{}".to_string()),
+                    "/apis" => (
+                        "200 OK",
+                        r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[
+                            {"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apps/v1","version":"v1"}},
+                            {"name":"metrics.k8s.io","versions":[{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}}
+                        ]}"#
+                        .to_string(),
+                    ),
+                    "/api" if request.contains("apidiscovery") => ("406 Not Acceptable", "{}".to_string()),
+                    "/api" => (
+                        "200 OK",
+                        r#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}"#.to_string(),
+                    ),
+                    "/api/v1" => ("200 OK", resources("v1", "pods", "Pod")),
+                    "/apis/apps/v1" => ("200 OK", resources("apps/v1", "deployments", "Deployment")),
+                    _ => ("503 Service Unavailable", r#"{"kind":"Status","status":"Failure","code":503}"#.to_string()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_api_group_is_left_out_instead_of_failing_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(serve(listener));
+        let client = Client::try_from(Config::new(url.parse().unwrap())).unwrap();
+        // The metrics group answers 503, which the client keeps retrying: the group's own time
+        // limit (short here) is what moves discovery on.
+        let kinds = tokio::time::timeout(Duration::from_secs(20), discover(&client, Duration::from_secs(2)))
+            .await
+            .expect("discovery must not hang")
+            .expect("one broken group must not fail discovery");
+        let mut names: Vec<String> = kinds
+            .iter()
+            .map(|(resource, _)| kind_key(&resource.group, &resource.kind))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Deployment.apps", "Pod"]);
+        server.abort();
     }
 }

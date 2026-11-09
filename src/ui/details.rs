@@ -274,48 +274,46 @@ fn contents(
     } else {
         egui::ScrollArea::vertical()
     };
-    area.auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(width);
-        // Clip sideways only: the content's own height is the scrolled length, not the viewport's.
-        let clip = ui.clip_rect();
-        let max = ui.max_rect();
-        ui.set_clip_rect(egui::Rect::from_min_max(
-            egui::pos2(clip.left().max(max.left()), clip.top()),
-            egui::pos2(clip.right().min(max.right()), clip.bottom()),
-        ));
-        egui::Frame::new()
-            .inner_margin(Margin {
-                left: PAD as i8,
-                right: PAD as i8,
-                top: space::S as i8,
-                bottom: PAD as i8,
-            })
-            .show(ui, |ui| match view.details_view.tab {
-                Tab::Overview => {
-                    // Pods and workloads open on a summary of their state; metadata comes after.
-                    let summary_first = matches!(target.key.as_str(), "Pod") || is_workload(&target.key);
-                    if !summary_first {
-                        metadata(ui, view, conn, &obj, p, actions);
+    // The drawer's own edge is the window's, so its bar sits the standard gap in from there.
+    super::scroll_within(ui, 0.0, area, |area, ui| {
+        area.show(ui, |ui| {
+            ui.set_max_width(width);
+            // Clip sideways only: the content's own height is the scrolled length, not the viewport's.
+            let clip = ui.clip_rect();
+            let max = ui.max_rect();
+            ui.set_clip_rect(egui::Rect::from_min_max(
+                egui::pos2(clip.left().max(max.left()), clip.top()),
+                egui::pos2(clip.right().min(max.right()), clip.bottom()),
+            ));
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    left: PAD as i8,
+                    right: PAD as i8,
+                    top: space::S as i8,
+                    bottom: PAD as i8,
+                })
+                .show(ui, |ui| match view.details_view.tab {
+                    Tab::Overview => {
+                        // Pods and workloads open on a summary of their state; metadata comes after.
+                        let summary_first = matches!(target.key.as_str(), "Pod") || is_workload(&target.key);
+                        if !summary_first {
+                            metadata(ui, view, conn, &obj, p, actions);
+                        }
+                        specifics(ui, view, conn, target, &obj, p, forwards, actions);
+                        if summary_first {
+                            metadata(ui, view, conn, &obj, p, actions);
+                        }
+                        events(ui, conn, &obj, p);
                     }
-                    specifics(ui, view, conn, target, &obj, p, forwards, actions);
-                    if summary_first {
-                        metadata(ui, view, conn, &obj, p, actions);
+                    Tab::Configure => {}
+                    Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
+                    Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
+                    Tab::Yaml => {
+                        let yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| &i.resource));
+                        super::yaml::view(ui, &yaml, p);
                     }
-                    events(ui, conn, &obj, p);
-                }
-                Tab::Configure => {}
-                Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
-                Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
-                Tab::Yaml => {
-                    let mut yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| &i.resource));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut yaml)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .interactive(true),
-                    );
-                }
-            });
+                });
+        })
     });
 }
 

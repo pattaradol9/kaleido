@@ -272,10 +272,18 @@ fn has_condition(pod: &DynamicObject, ty: &str) -> bool {
 }
 
 pub fn pod_summary(pod: &DynamicObject) -> PodSummary {
-    let mut reason = str_at(pod, "/status/phase").to_string();
+    let phase = str_at(pod, "/status/phase");
+    let mut reason = phase.to_string();
     let status_reason = str_at(pod, "/status/reason");
     if !status_reason.is_empty() {
         reason = status_reason.to_string();
+    }
+    // A pod held back by scheduling gates says so, as kubectl does.
+    if arr_at(pod, "/status/conditions")
+        .iter()
+        .any(|c| vstr(c, "/type") == "PodScheduled" && vstr(c, "/reason") == "SchedulingGated")
+    {
+        reason = "SchedulingGated".into();
     }
     let init_specs = arr_at(pod, "/spec/initContainers");
     let sidecars = init_specs
@@ -362,12 +370,13 @@ pub fn pod_summary(pod: &DynamicObject) -> PodSummary {
         }
     }
 
+    // A pod that already finished keeps its final status while it is being deleted.
     if pod.metadata.deletion_timestamp.is_some() {
-        reason = if status_reason == "NodeLost" {
-            "Unknown".into()
-        } else {
-            "Terminating".into()
-        };
+        if status_reason == "NodeLost" {
+            reason = "Unknown".into();
+        } else if !matches!(phase, "Succeeded" | "Failed") {
+            reason = "Terminating".into();
+        }
     }
     PodSummary {
         status: reason,
@@ -386,7 +395,9 @@ pub fn status_health(status: &str) -> Health {
         "Running" | "Succeeded" | "Completed" | "Active" | "Bound" | "Available" | "Ready" | "Complete" | "True"
         | "Normal" | "Deployed" | "deployed" => Health::Ok,
         "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" | "NotReady" | "Released" | "Suspended"
-        | "pending-install" | "pending-upgrade" | "pending-rollback" | "uninstalling" => Health::Pending,
+        | "SchedulingGated" | "pending-install" | "pending-upgrade" | "pending-rollback" | "uninstalling" => {
+            Health::Pending
+        }
         "Warning" | "Unknown" | "SchedulingDisabled" => Health::Warning,
         s if s.starts_with("Init:") && !s.contains("Error") && !s.contains("BackOff") => Health::Pending,
         "" => Health::Neutral,
@@ -595,6 +606,35 @@ mod tests {
         assert_eq!((s.status.as_str(), s.ready, s.total, s.restarts), ("Running", 2, 2, 10));
         assert_eq!(status_health("Running"), Health::Ok);
         assert_eq!(status_health("CrashLoopBackOff"), Health::Error);
+    }
+
+    #[test]
+    fn deleting_a_finished_pod_keeps_its_status_and_gated_pods_say_so() {
+        let done = pod(serde_json::json!({
+            "metadata": {"name": "job-1", "deletionTimestamp": "2026-01-01T00:00:00Z"},
+            "spec": {"containers": [{"name": "c"}]},
+            "status": {"phase": "Succeeded", "containerStatuses": [
+                {"name": "c", "ready": false, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}
+            ]}
+        }));
+        assert_eq!(pod_status(&done), "Completed");
+        let running = pod(serde_json::json!({
+            "metadata": {"name": "web", "deletionTimestamp": "2026-01-01T00:00:00Z"},
+            "spec": {"containers": [{"name": "c"}]},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "c", "ready": true, "state": {"running": {}}}
+            ]}
+        }));
+        assert_eq!(pod_status(&running), "Terminating");
+        let gated = pod(serde_json::json!({
+            "metadata": {"name": "gated"},
+            "spec": {"containers": [{"name": "c"}]},
+            "status": {"phase": "Pending", "conditions": [
+                {"type": "PodScheduled", "status": "False", "reason": "SchedulingGated"}
+            ]}
+        }));
+        assert_eq!(pod_status(&gated), "SchedulingGated");
+        assert_eq!(status_health("SchedulingGated"), Health::Pending);
     }
 
     #[test]

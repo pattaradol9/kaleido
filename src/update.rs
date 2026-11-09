@@ -1,8 +1,9 @@
-//! Checks the project's GitHub releases for a newer version and downloads its archive for this
-//! platform. Kaleido never replaces its own binary: the archive is saved to the Downloads folder
-//! and shown in the file manager, so the person installs it as they installed Kaleido first.
+//! Checks the project's GitHub releases for a newer version, downloads its archive for this
+//! platform, and on Linux installs it over the running binary after checking GitHub's checksum.
+//! Elsewhere the archive is saved to the Downloads folder and shown in the file manager.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -16,6 +17,17 @@ pub const REPO: &str = "pattaradol9/kaleido";
 /// The Rust target this build was compiled for, such as `x86_64-unknown-linux-gnu`. Set by build.rs.
 const TARGET: &str = env!("KALEIDO_TARGET");
 const USER_AGENT: &str = concat!("kaleido/", env!("CARGO_PKG_VERSION"));
+
+/// An HTTP client that gives up on a stalled network instead of leaving the About dialog
+/// "Checking…" or "Downloading…" forever. `whole` bounds the entire exchange, body included.
+fn agent(whole: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(whole))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .build()
+        .into()
+}
 
 /// A published release, reduced to what the About dialog shows.
 #[derive(Clone, Debug)]
@@ -32,6 +44,8 @@ pub struct Release {
 pub struct Asset {
     pub name: String,
     pub url: String,
+    /// GitHub's checksum for the file, as `sha256:<hex>`. Installing needs it.
+    pub digest: Option<String>,
 }
 
 /// Where the update flow stands. The app keeps it between openings of the About dialog, so a
@@ -45,7 +59,17 @@ pub enum State {
     Available(Release),
     Downloading(Release, Task<PathBuf>),
     Downloaded(PathBuf),
+    Installing(Release, Task<PathBuf>),
+    /// The new binary is in place at this path; it runs after a restart.
+    Installed(Release, PathBuf),
     Failed(String),
+}
+
+/// Whether this copy can install `asset` itself, rather than only download it: Linux, a checksum to
+/// check against, and not an AppImage. A copy in a folder it can't write to is refused when the
+/// install starts, with the reason.
+pub fn can_install(asset: &Asset) -> bool {
+    cfg!(target_os = "linux") && asset.digest.is_some() && std::env::var_os("APPIMAGE").is_none()
 }
 
 /// The version this build was compiled from.
@@ -72,6 +96,17 @@ impl State {
         )
     }
 
+    /// Starts downloading `asset`, checking it against GitHub's checksum, and replacing the binary
+    /// this copy runs from with it.
+    pub fn install(ctx: &egui::Context, release: Release, asset: Asset) -> State {
+        State::Installing(
+            release,
+            Task::spawn(ctx, async move {
+                tokio::task::spawn_blocking(move || install_now(&asset)).await?
+            }),
+        )
+    }
+
     /// Moves a finished check or download on to its next state. Call it once per frame.
     pub fn poll(&mut self) {
         *self = match std::mem::take(self) {
@@ -86,6 +121,11 @@ impl State {
                 Some(Ok(path)) => State::Downloaded(path),
                 Some(Err(err)) => State::Failed(format!("{err:#}")),
             },
+            State::Installing(release, task) => match task.take() {
+                None => State::Installing(release, task),
+                Some(Ok(path)) => State::Installed(release, path),
+                Some(Err(err)) => State::Failed(format!("{err:#}")),
+            },
             other => other,
         };
     }
@@ -93,7 +133,8 @@ impl State {
 
 fn fetch_latest() -> Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let response = ureq::get(&url)
+    let response = agent(Duration::from_secs(60))
+        .get(&url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .call();
@@ -120,6 +161,7 @@ fn parse(text: &str) -> Result<Release> {
     struct JsonAsset {
         name: String,
         browser_download_url: String,
+        digest: Option<String>,
     }
 
     let json: Json = serde_json::from_str(text).context("GitHub sent a release we can't read")?;
@@ -132,6 +174,7 @@ fn parse(text: &str) -> Result<Release> {
         .map(|a| Asset {
             name: a.name,
             url: a.browser_download_url,
+            digest: a.digest,
         });
     Ok(Release {
         version,
@@ -154,15 +197,112 @@ fn fetch(asset: &Asset, dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("the release asset name {:?} isn't a file name", asset.name))?;
     let path = dir.join(name);
     let part = dir.join(format!("{name}.part"));
-    let mut response = ureq::get(&asset.url)
+    // Generous enough for the archive on a slow line, but a stalled transfer still ends.
+    let mut response = agent(Duration::from_secs(30 * 60))
+        .get(&asset.url)
         .header("User-Agent", USER_AGENT)
         .call()
         .context("couldn't download the release")?;
     let mut file = std::fs::File::create(&part).with_context(|| format!("couldn't write {}", part.display()))?;
-    std::io::copy(&mut response.body_mut().as_reader(), &mut file).context("the download was interrupted")?;
+    let copied = std::io::copy(&mut response.body_mut().as_reader(), &mut file)
+        .context("the download was interrupted")
+        .and_then(|_| file.sync_all().context("couldn't finish writing the download"));
     drop(file);
+    if let Err(err) = copied {
+        // A partial file is of no use and would only collect in the Downloads folder.
+        let _ = std::fs::remove_file(&part);
+        return Err(err);
+    }
     std::fs::rename(&part, &path).with_context(|| format!("couldn't save {}", path.display()))?;
     Ok(path)
+}
+
+/// Downloads `asset`, checks it against GitHub's checksum, and replaces the binary this copy runs
+/// from with the one inside. The old file is swapped out by a rename, so a running copy keeps going
+/// and the next start runs the new one.
+///
+/// Only Linux tarballs are installed this way, and only from a plain binary install. AppImages,
+/// package-manager installs and other platforms are told to download instead.
+fn install_now(asset: &Asset) -> Result<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        anyhow::bail!("Installing the update is only supported on Linux for now. Download it instead.");
+    }
+    if std::env::var_os("APPIMAGE").is_some() {
+        anyhow::bail!("This copy runs from an AppImage. Download the new AppImage instead.");
+    }
+    let expected = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .context("GitHub has no checksum for this file, so Kaleido won't install it. Download it instead.")?;
+    let exe = std::env::current_exe().context("couldn't find the running Kaleido")?;
+    let dir = exe.parent().context("the running Kaleido has no folder")?.to_path_buf();
+    // Fail before downloading anything if this copy can't be replaced where it is.
+    let probe = dir.join(".kaleido-update-probe");
+    std::fs::File::create(&probe).with_context(|| {
+        format!(
+            "Kaleido is in {}, which isn't writable. If a package manager installed it, download the package instead.",
+            dir.display()
+        )
+    })?;
+    let _ = std::fs::remove_file(&probe);
+
+    let cache = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kaleido")
+        .join("update");
+    let archive = fetch(asset, &cache)?;
+    let result = verify_and_replace(&archive, expected, &dir, &exe);
+    let _ = std::fs::remove_file(&archive);
+    result
+}
+
+fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(archive).context("couldn't read the download")?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).context("couldn't read the download")?;
+    let actual = format!("{:x}", hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        anyhow::bail!("the download doesn't match GitHub's checksum, so it was thrown away");
+    }
+
+    // Take the `kaleido` binary out of the tarball into a file next to the running one.
+    let staged = dir.join(".kaleido-update");
+    let mut found = false;
+    let file = std::fs::File::open(archive).context("couldn't read the download")?;
+    let mut tarball = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in tarball.entries().context("the download isn't a tarball")? {
+        let mut entry = entry.context("the download isn't a tarball")?;
+        let is_binary = entry.header().entry_type().is_file()
+            && entry
+                .path()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n == "kaleido"))
+                .unwrap_or(false);
+        if is_binary {
+            let mut out = std::fs::File::create(&staged).context("couldn't write the new Kaleido")?;
+            std::io::copy(&mut entry, &mut out).context("couldn't unpack the new Kaleido")?;
+            out.sync_all().context("couldn't finish writing the new Kaleido")?;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        let _ = std::fs::remove_file(&staged);
+        anyhow::bail!("the download has no kaleido binary in it");
+    }
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut std::fs::File::open(&staged)?, &mut magic).ok();
+    if magic != *b"\x7fELF" {
+        let _ = std::fs::remove_file(&staged);
+        anyhow::bail!("the file in the download isn't a Linux program");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+        .context("couldn't make the new Kaleido runnable")?;
+    std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
+    Ok(exe.to_path_buf())
 }
 
 fn downloads_dir() -> PathBuf {
@@ -213,5 +353,99 @@ mod tests {
     #[test]
     fn a_tag_that_is_not_a_version_is_an_error() {
         assert!(parse(&release_json("nightly")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kaleido-update-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes a gzipped tarball holding one file, and returns its SHA-256.
+    fn tarball(path: &Path, member: &str, body: &[u8]) -> String {
+        let file = std::fs::File::create(path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, member, body).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+    }
+
+    fn elf() -> Vec<u8> {
+        let mut bytes = b"\x7fELF".to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        bytes
+    }
+
+    #[test]
+    fn a_checked_tarball_replaces_the_binary() {
+        let dir = scratch("replace");
+        let exe = dir.join("kaleido");
+        std::fs::write(&exe, b"old").unwrap();
+        let archive = dir.join("a.tar.gz");
+        let sum = tarball(&archive, "kaleido", &elf());
+        assert_eq!(verify_and_replace(&archive, &sum, &dir, &exe).unwrap(), exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), elf());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_download_that_fails_its_checksum_changes_nothing() {
+        let dir = scratch("checksum");
+        let exe = dir.join("kaleido");
+        std::fs::write(&exe, b"old").unwrap();
+        let archive = dir.join("a.tar.gz");
+        tarball(&archive, "kaleido", &elf());
+        assert!(verify_and_replace(&archive, &"0".repeat(64), &dir, &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tarball_without_the_binary_is_refused() {
+        let dir = scratch("member");
+        let exe = dir.join("kaleido");
+        std::fs::write(&exe, b"old").unwrap();
+        let archive = dir.join("a.tar.gz");
+        let sum = tarball(&archive, "README", b"hello");
+        assert!(verify_and_replace(&archive, &sum, &dir, &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_program_is_refused() {
+        let dir = scratch("elf");
+        let exe = dir.join("kaleido");
+        std::fs::write(&exe, b"old").unwrap();
+        let archive = dir.join("a.tar.gz");
+        let sum = tarball(&archive, "kaleido", b"#!/bin/sh\necho hi\n");
+        assert!(verify_and_replace(&archive, &sum, &dir, &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(!dir.join(".kaleido-update").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_asset_without_a_checksum_is_only_downloaded() {
+        let asset = Asset {
+            name: "kaleido-1.0.31-x86_64-unknown-linux-gnu.tar.gz".into(),
+            url: "https://example.invalid/a".into(),
+            digest: None,
+        };
+        assert!(!can_install(&asset));
     }
 }

@@ -28,6 +28,9 @@ fn harness(width: f32, height: f32) -> Harness<'static, App> {
 
 /// Runs a few frames: enough for layout to settle, without waiting on repaint timers.
 fn settle(harness: &mut Harness<'_, App>) {
+    // The app holds the runtime's guard for its whole life (src/main.rs), so frames can start
+    // background tasks; the harness does the same while it steps.
+    let _runtime = runtime().enter();
     for _ in 0..4 {
         harness.step();
     }
@@ -587,6 +590,7 @@ fn about_update_available() {
         archive: Some(Asset {
             name: "kaleido-v0.2.0-x86_64-unknown-linux-gnu.tar.gz".into(),
             url: "https://example.test/kaleido.tar.gz".into(),
+            digest: None,
         }),
     };
     let mut h = about(State::Available(release));
@@ -798,6 +802,7 @@ fn preferences_about_checks_for_updates() {
         archive: Some(Asset {
             name: "kaleido-v9.0.0.tar.gz".into(),
             url: "https://example.test/kaleido.tar.gz".into(),
+            digest: None,
         }),
     });
     settle(&mut h);
@@ -1756,4 +1761,39 @@ fn smart_form_hands_the_manifest_to_the_yaml_editor() {
     settle(&mut h);
     assert!(smart_form(&h).open);
     assert_eq!(smart_form(&h).draft.name, "shop");
+}
+
+/// Before the agent is installed, the Traffic page is the install card, which leads with the feature.
+#[test]
+fn traffic_install_card_leads_with_the_feature() {
+    use kaleido::k8s::observe::Status;
+    use kaleido::ui::network::NetworkState;
+    let mut h = harness(1440.0, 900.0);
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.network = NetworkState::fixed(Status::absent(), None);
+    go(&mut h, Page::Traffic);
+    h.snapshot("traffic_install_card");
+}
+
+/// With a newer release found, the top bar offers the update next to Terminal.
+#[test]
+fn update_button_sits_in_the_top_bar() {
+    use kaleido::update::{Asset, Release, State};
+    let mut h = harness(1440.0, 900.0);
+    h.state_mut().update = State::Available(Release {
+        version: semver::Version::new(1, 0, 31),
+        page: "https://github.com/pattaradol9/kaleido/releases".into(),
+        notes: "Traffic page highlights and breadcrumb sizing.".into(),
+        archive: Some(Asset {
+            name: "kaleido-1.0.31-x86_64-unknown-linux-gnu.tar.gz".into(),
+            url: "https://example.invalid/kaleido.tar.gz".into(),
+            digest: Some("sha256:0".into()),
+        }),
+    });
+    go(&mut h, Page::Traffic);
+    h.snapshot("update_button");
 }

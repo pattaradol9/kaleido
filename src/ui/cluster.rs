@@ -21,6 +21,7 @@ pub fn show(
     settings: &Settings,
     p: &Palette,
     forwards: &[Forward],
+    update: &crate::update::State,
     actions: &mut Vec<Action>,
 ) {
     status_bar(root, view, p, forwards);
@@ -71,7 +72,7 @@ pub fn show(
     };
 
     sidebar(root, view, &conn, settings, p, actions);
-    top_bar(root, view, &conn, p, actions);
+    top_bar(root, view, &conn, p, update, actions);
     // The details drawer floats over the page instead of taking width from it. It is measured before
     // the dock so it runs down to the status bar and stays above the dock, even when the dock is maximized.
     let content = root.available_rect_before_wrap();
@@ -261,6 +262,7 @@ fn sidebar(
             ui.add_space(space::M);
 
             let sections = nav_sections(conn);
+            // The bar sits this far inside the sidebar's edge line, rather than on it.
             super::scroll_to_edge(ui, space::M, |ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
                 let needle = view.nav_filter.trim().to_lowercase();
@@ -377,7 +379,9 @@ fn group(ui: &mut egui::Ui, view: &mut ClusterView, section: &NavSection, p: &Pa
     }
     if open {
         for (label, page) in &section.entries {
-            let row = NavRow::new(label).depth(1).selected(*page == view.page);
+            // Traffic is the one page that is more than a list of resources: it captures live.
+            let badge = if *page == Page::Traffic { "Live" } else { "" };
+            let row = NavRow::new(label).depth(1).selected(*page == view.page).badge(badge);
             if row.show(ui, p).clicked() {
                 actions.push(Action::Navigate(page.clone()));
             }
@@ -441,7 +445,8 @@ fn custom_resources(
     }
 }
 
-/// One sidebar row: optional icon, label, and on the right a chevron (groups) or a note.
+/// One sidebar row: optional icon, label, and on the right a chevron (groups), a note, or an accent
+/// badge that makes a feature stand out.
 struct NavRow<'a> {
     label: &'a str,
     icon: Option<super::Icon>,
@@ -449,6 +454,7 @@ struct NavRow<'a> {
     selected: bool,
     chevron: Option<bool>,
     note: &'a str,
+    badge: &'a str,
 }
 
 impl<'a> NavRow<'a> {
@@ -460,6 +466,7 @@ impl<'a> NavRow<'a> {
             selected: false,
             chevron: None,
             note: "",
+            badge: "",
         }
     }
 
@@ -485,6 +492,11 @@ impl<'a> NavRow<'a> {
 
     fn note(mut self, note: &'a str) -> Self {
         self.note = note;
+        self
+    }
+
+    fn badge(mut self, badge: &'a str) -> Self {
+        self.badge = badge;
         self
     }
 
@@ -536,7 +548,18 @@ impl<'a> NavRow<'a> {
             color,
         );
         let right = rect.right_center() - egui::vec2(space::M, 0.0);
-        if let Some(open) = self.chevron {
+        if !self.badge.is_empty() {
+            // A solid accent pill at the right edge, so the row reads as a call to look at it.
+            let galley = painter.layout_no_wrap(
+                self.badge.to_string(),
+                egui::FontId::new(10.5, theme::medium()),
+                p.on_accent,
+            );
+            let size = galley.size() + egui::vec2(12.0, 4.0);
+            let pill = egui::Rect::from_center_size(right - egui::vec2(size.x / 2.0, 0.0), size);
+            painter.rect_filled(pill, size.y / 2.0, p.accent);
+            painter.galley(pill.center() - galley.size() / 2.0, galley, p.on_accent);
+        } else if let Some(open) = self.chevron {
             let icon = if open {
                 super::Icon::ChevronDown
             } else {
@@ -576,7 +599,25 @@ fn page_location(page: &Page) -> (String, String) {
     }
 }
 
-fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &Palette, actions: &mut Vec<Action>) {
+/// The label of the top bar's update button, when there is an update to show.
+fn update_label(update: &crate::update::State) -> Option<String> {
+    use crate::update::State;
+    match update {
+        State::Available(r) => Some(format!("Update to {}", r.version)),
+        State::Installing(r, _) => Some(format!("Installing {}…", r.version)),
+        State::Installed(r, _) => Some(format!("Restart to {}", r.version)),
+        _ => None,
+    }
+}
+
+fn top_bar(
+    root: &mut egui::Ui,
+    view: &mut ClusterView,
+    conn: &Connection,
+    p: &Palette,
+    update: &crate::update::State,
+    actions: &mut Vec<Action>,
+) {
     // Narrow windows get smaller pickers so the bar never overflows.
     let narrow = root.available_width() < 980.0;
     egui::Panel::top("cluster-topbar")
@@ -607,7 +648,8 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                         p.muted.gamma_multiply(0.6),
                     );
                 }
-                ui.label(RichText::new(title).size(17.0).semibold().color(p.text));
+                // Same size as the rest of the interface; only the current page is bold.
+                ui.label(RichText::new(title).size(13.0).semibold().color(p.text));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
@@ -619,6 +661,14 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                         .clicked()
                     {
                         actions.push(Action::OpenTerminal);
+                    }
+                    // Right to left, so this sits just left of Terminal. It appears only when there is an
+                    // update to take, and opens About, where the update is installed.
+                    if let Some(label) = update_label(update) {
+                        let button = super::Button::new(&label, p).primary().icon(super::Icon::Reload);
+                        if ui.add(button).on_hover_text("Open About to update Kaleido").clicked() {
+                            actions.push(Action::ShowAbout);
+                        }
                     }
                     let searchable = matches!(
                         view.page,
@@ -696,7 +746,12 @@ fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str
             painter.rect_filled(rect, super::radius::M, p.hover());
         }
         let color = if hovered { p.accent } else { p.muted };
-        icon.paint(painter, egui::pos2(rect.left() + 18.0, rect.center().y), super::glyph::SIZE, color);
+        icon.paint(
+            painter,
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            super::glyph::SIZE,
+            color,
+        );
         let left = rect.left() + 38.0;
         painter.text(
             egui::pos2(left, rect.center().y - 1.0),
@@ -705,7 +760,8 @@ fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str
             egui::FontId::new(13.0, theme::medium()),
             p.text,
         );
-        let mut job = egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
         job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - left - space::S);
         let galley = painter.layout_job(job);
         painter.galley(egui::pos2(left, rect.center().y + 2.0), galley, p.muted);
@@ -811,36 +867,49 @@ fn namespace_menu(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, 
     let list = egui::ScrollArea::vertical()
         .max_height(NAMESPACE_LIST_HEIGHT)
         .auto_shrink([false, true]);
-    let output = list.show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = space::XXS;
-        if let Some(height) = full_height
-            && !needle.is_empty()
-        {
-            ui.set_min_height(height);
-        }
-        for (title, names, starred) in [("Favorites", &favorites, true), ("Namespaces", &others, false)] {
-            if names.is_empty() {
-                continue;
+    // The list sits inside the menu's own margin.
+    let edge = f32::from(ui.spacing().menu_margin.right);
+    let output = super::scroll_within(ui, edge, list, |list, ui| {
+        list.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            if let Some(height) = full_height
+                && !needle.is_empty()
+            {
+                ui.set_min_height(height);
             }
-            menu_divider(ui, p);
-            menu_heading(ui, title, p);
-            for ns in names {
-                let row = namespace_row(ui, ns, view.namespaces.contains(*ns), Some(starred), p);
-                if row.toggled {
-                    toggle = Some((*ns).clone());
+            for (title, names, starred) in [("Favorites", &favorites, true), ("Namespaces", &others, false)] {
+                if names.is_empty() {
+                    continue;
                 }
-                if row.starred {
-                    star = Some((*ns).clone());
+                menu_divider(ui, p);
+                menu_heading(ui, title, p);
+                for ns in names {
+                    let row = namespace_row(ui, ns, view.namespaces.contains(*ns), Some(starred), p);
+                    if row.toggled {
+                        toggle = Some((*ns).clone());
+                    }
+                    if row.starred {
+                        star = Some((*ns).clone());
+                    }
                 }
             }
-        }
-        if all.is_empty() {
-            menu_divider(ui, p);
-            ui.label(RichText::new("Loading namespaces…").color(p.muted));
-        } else if favorites.is_empty() && others.is_empty() {
-            menu_divider(ui, p);
-            ui.label(RichText::new("No namespace matches").color(p.muted));
-        }
+            // The message sits in the middle of the list's space, not under the divider at its top.
+            if all.is_empty() || (favorites.is_empty() && others.is_empty()) {
+                let text = if all.is_empty() {
+                    "Loading namespaces…"
+                } else {
+                    "No namespace matches"
+                };
+                let height = full_height.unwrap_or(NAMESPACE_LIST_HEIGHT / 2.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.label(RichText::new(text).color(p.muted));
+                    },
+                );
+            }
+        })
     });
     if needle.is_empty() && !all.is_empty() {
         let height = output.inner_rect.height();

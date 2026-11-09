@@ -40,8 +40,11 @@ pub struct Completion {
     pub empty: bool,
 }
 
-#[derive(Default)]
 pub struct Editor {
+    /// Unique per editor. egui keeps a text edit's cursor and undo history under its id, and the
+    /// dock draws every Edit and Create tab in the same place: with a shared id, Ctrl+Z in one tab
+    /// would bring back another tab's text, which Save would then send to the cluster.
+    id: egui::Id,
     /// A schema fetch in flight, with the apiVersion it is for.
     fetching: Option<(String, Task<Arc<Value>>)>,
     open: Option<Open>,
@@ -51,6 +54,20 @@ pub struct Editor {
     dismissed: Option<(usize, usize)>,
 }
 
+impl Default for Editor {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            id: egui::Id::new(("yaml-editor", n)),
+            fetching: None,
+            open: None,
+            manual: false,
+            dismissed: None,
+        }
+    }
+}
+
 struct Open {
     completion: Completion,
     caret: usize,
@@ -58,13 +75,15 @@ struct Open {
 }
 
 impl Editor {
-    /// Draws the editor over `text`. The schema for its apiVersion is fetched on first use.
-    pub fn show(&mut self, ui: &mut egui::Ui, text: &mut String, client: &Client, p: &Palette) {
+    /// Draws the editor over `text`, with line numbers in every case. The schema for its apiVersion
+    /// is fetched on first use. When `editable` is false the text is shown read-only: it can still
+    /// be selected and copied, but no key or completion changes it.
+    pub fn show(&mut self, ui: &mut egui::Ui, text: &mut String, client: &Client, editable: bool, p: &Palette) {
         let ctx = ui.ctx().clone();
-        let id = ui.make_persistent_id("yaml-editor");
+        let id = self.id;
         self.poll_schema(&ctx, text, client);
 
-        let focused = ui.memory(|m| m.has_focus(id));
+        let focused = editable && ui.memory(|m| m.has_focus(id));
         let caret = egui::TextEdit::load_state(&ctx, id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| r.primary.index.0);
@@ -76,6 +95,7 @@ impl Editor {
         let output = egui::TextEdit::multiline(text)
             .id(id)
             .code_editor()
+            .interactive(editable)
             .margin(Margin {
                 left: GUTTER as i8,
                 right: 6,
@@ -86,7 +106,7 @@ impl Editor {
             .desired_width(f32::INFINITY)
             .desired_rows(20)
             .show(ui);
-        let focused = output.response.has_focus();
+        let focused = editable && output.response.has_focus();
         let caret = output.cursor_range.map(|r| r.primary.index.0);
         if !focused {
             self.manual = false;
@@ -689,6 +709,26 @@ pub(super) fn highlighted(ui: &egui::Ui, text: &str, wrap: f32, p: &Palette) -> 
         }
     }
     ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// A YAML document for reading: the same colours and line numbers as the editor, but no editing, and
+/// the text can still be selected and copied. The Edit and Create tabs of the dock are where changes
+/// are made.
+pub fn view(ui: &mut egui::Ui, text: &str, p: &Palette) {
+    let mut buffer: &str = text;
+    let mut layout = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| highlighted(ui, buf.as_str(), wrap, p);
+    let output = egui::TextEdit::multiline(&mut buffer)
+        .code_editor()
+        .margin(Margin {
+            left: GUTTER as i8,
+            right: 6,
+            top: 4,
+            bottom: 4,
+        })
+        .layouter(&mut layout)
+        .desired_width(f32::INFINITY)
+        .show(ui);
+    paint_lines(ui, &output, None, p);
 }
 
 /// Line numbers in the gutter, and a faint band behind the caret's line.

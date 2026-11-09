@@ -11,7 +11,12 @@ permissions:
   contents: write
 
 jobs:
+  # Formatting, lints and tests first: a release is only built from code that passes them.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +52,8 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          cargo install cargo-packager --locked
+          # Pinned, so a new packager release can't change the installers between two tags.
+          cargo install cargo-packager --locked --version 0.11.8
           cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
 
       - name: Collect artifacts

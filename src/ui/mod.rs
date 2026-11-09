@@ -75,29 +75,60 @@ pub fn margin(all: f32) -> Margin {
     Margin::same(all as i8)
 }
 
-/// A vertical scroll area for a page or panel that has `edge` points of padding on its right. The
-/// scroll bar goes into that padding, against the edge of the panel, and the content is pushed back
-/// by the same amount, so it sits where it would without the bar reaching out.
+/// The distance between a scroll bar and the border of the box it sits in. It is the same for every
+/// scroll bar in the app, so they all line up the same way.
+pub const SCROLL_GAP: f32 = 2.0;
+
+/// A scroll area whose bar sits [`SCROLL_GAP`] inside the right border of the box it is drawn in.
+///
+/// `edge` is how far the area's own right edge is from that border: `0` when the area fills the box
+/// (a drawer, a list's own frame), or the box's inner margin when the area sits inside a padded box
+/// (a page, a dialog). `area` says what scrolls, and `add` receives it with the margin applied.
+pub fn scroll_within<R>(
+    ui: &mut egui::Ui,
+    edge: f32,
+    area: egui::ScrollArea,
+    add: impl FnOnce(egui::ScrollArea, &mut egui::Ui) -> egui::containers::scroll_area::ScrollAreaOutput<R>,
+) -> egui::containers::scroll_area::ScrollAreaOutput<R> {
+    let area = area.auto_shrink([false, false]);
+    if edge > SCROLL_GAP {
+        // The area reaches into the padding, so the bar lands on the gap. Its content is pushed back
+        // by the same amount, so the content sits where it would without the reach.
+        let inset = edge - SCROLL_GAP;
+        let own = ui.available_rect_before_wrap();
+        let mut reach = own;
+        reach.max.x += inset;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(reach));
+        let area = area.content_margin(Margin {
+            right: inset as i8,
+            ..Margin::ZERO
+        });
+        let out = add(area, &mut child);
+        // The parent moves on by what the area took, at its own width: a panel that sized itself to
+        // what its content took would grow by `inset` every frame, and whatever comes after the area
+        // (a footer, say) must follow it rather than sit below the whole space.
+        let used = child.min_rect();
+        let bottom = used.max.y.max(own.min.y);
+        ui.advance_cursor_after_rect(egui::Rect::from_min_max(own.min, egui::pos2(own.max.x, bottom)));
+        out
+    } else {
+        // The area fills the box, so the bar is moved in from its edge by the gap.
+        ui.scope(|ui| {
+            ui.style_mut().spacing.scroll.bar_outer_margin = SCROLL_GAP - edge;
+            add(area, ui)
+        })
+        .inner
+    }
+}
+
+/// A vertical scroll area for a page or panel with `edge` points of padding on its right; see
+/// [`scroll_within`].
 pub fn scroll_to_edge<R>(
     ui: &mut egui::Ui,
     edge: f32,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::containers::scroll_area::ScrollAreaOutput<R> {
-    let own = ui.available_rect_before_wrap();
-    let mut reach = own;
-    reach.max.x += edge;
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(reach));
-    let out = egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .content_margin(Margin {
-            right: edge as i8,
-            ..Margin::ZERO
-        })
-        .show(&mut child, add);
-    // The parent is told it used only its own width: a panel that sized itself to what its
-    // content took would grow by `edge` every frame.
-    ui.advance_cursor_after_rect(own);
-    out
+    scroll_within(ui, edge, egui::ScrollArea::vertical(), |area, ui| area.show(ui, add))
 }
 
 /// A [`Margin`] with separate horizontal and vertical values, from the [`space`] scale.
@@ -949,9 +980,17 @@ pub fn number_field_with<N: egui::emath::Numeric>(
         w.hovered.bg_fill = p.tint(p.text, p.field(), 0.06);
         w.hovered.weak_bg_fill = w.hovered.bg_fill;
         w.hovered.bg_stroke = Stroke::new(1.0, p.tint(p.text, p.border, 0.25));
+        // The range limits what the user types or drags to. A value from the cluster or the
+        // settings outside it is shown as it is: egui would otherwise clamp it on display, and a
+        // workload with more replicas than the range allows would be scaled to the range's end.
         ui.add_sized(
             egui::vec2(width, size::CONTROL),
-            configure(egui::DragValue::new(value).range(range).speed(speed)),
+            configure(
+                egui::DragValue::new(value)
+                    .range(range)
+                    .clamp_existing_to_range(false)
+                    .speed(speed),
+            ),
         )
     })
     .inner

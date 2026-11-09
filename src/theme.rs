@@ -1021,33 +1021,75 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
 }
 
+/// A system font that supplies the glyphs of one writing system the interface font lacks.
+struct ScriptFont {
+    name: &'static str,
+    /// fontconfig family names, in order of preference (Linux).
+    families: &'static [&'static str],
+    /// Lowercase file-name fragments, in order of preference (Windows and macOS).
+    files: &'static [&'static str],
+}
+
+/// The first system font found for each script, in this order. Text in a script the interface font
+/// has no glyphs for is drawn with these instead of empty boxes.
+const SCRIPT_FALLBACKS: &[ScriptFont] = &[
+    ScriptFont {
+        name: "thai",
+        families: &["Noto Sans Thai", "Leelawadee UI", "Thonburi", "Sarabun"],
+        files: &["notosansthai", "leelawadeeui", "leelawui", "thonburi", "sarabun"],
+    },
+    ScriptFont {
+        name: "cjk",
+        families: &[
+            "Noto Sans CJK",
+            "Noto Sans CJK JP",
+            "Microsoft YaHei",
+            "PingFang",
+            "Hiragino Sans",
+        ],
+        files: &["notosanscjk", "msyh", "pingfang", "hiragino"],
+    },
+];
+
 /// Installs the interface fonts, then adds system fonts as fallbacks for glyphs they lack: a
-/// Nerd Font for the powerline and icon glyphs shell prompts use, and DejaVu Sans Mono for box
-/// drawing.
+/// Nerd Font for the powerline and icon glyphs shell prompts use, DejaVu Sans Mono for box
+/// drawing, and a Thai and a CJK font for those scripts (see [`SCRIPT_FALLBACKS`]).
 pub fn install_fallback_fonts(ctx: &egui::Context) {
     let listing = std::process::Command::new("fc-list")
         .args([":", "file", "family", "style"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    let (nerd, dejavu) = if listing.is_empty() {
-        // No fontconfig, as on Windows and macOS: look through the font folders by file name.
-        let files = font_files();
-        (
-            find_font_file(&files, "nerdfont"),
-            find_font_file(&files, "dejavusansmono"),
-        )
+    // No fontconfig, as on Windows and macOS: the font folders are searched by file name instead.
+    let files = if listing.is_empty() { font_files() } else { Vec::new() };
+    let mut candidates: Vec<(&str, Option<String>)> = if listing.is_empty() {
+        vec![
+            ("nerd", find_font_file(&files, "nerdfont")),
+            ("dejavu-mono", find_font_file(&files, "dejavusansmono")),
+        ]
     } else {
-        (
-            find_font(&listing, &["Nerd Font", " NF"]),
-            find_font(&listing, &["DejaVu Sans Mono"]),
-        )
+        vec![
+            ("nerd", find_font(&listing, &["Nerd Font", " NF"])),
+            ("dejavu-mono", find_font(&listing, &["DejaVu Sans Mono"])),
+        ]
     };
+    for script in SCRIPT_FALLBACKS {
+        let path = if listing.is_empty() {
+            script.files.iter().find_map(|needle| find_font_file(&files, needle))
+        } else {
+            find_font(&listing, script.families)
+        };
+        candidates.push((script.name, path));
+    }
 
     let mut fonts = font_definitions();
-    for (name, path) in [("nerd", nerd), ("dejavu-mono", dejavu)] {
+    for (name, path) in candidates {
         let Some(path) = path else { continue };
         let Ok(bytes) = std::fs::read(&path) else { continue };
+        if let Err(err) = readable_font(&bytes) {
+            tracing::warn!("fallback font {path} can't be read ({err}); left out");
+            continue;
+        }
         tracing::info!("fallback font {name}: {path}");
         fonts
             .font_data
@@ -1064,6 +1106,13 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Whether egui can use `bytes` as a font. It panics on one it can't parse, and a fallback font is
+/// whatever the system has: a damaged or unsupported file is skipped instead of crashing the app
+/// on every start. egui reads fonts with skrifa, so the same check is made here first.
+fn readable_font(bytes: &[u8]) -> Result<(), skrifa::raw::ReadError> {
+    skrifa::FontRef::from_index(bytes, 0).map(|_| ())
+}
+
 /// The first regular-weight font file in an `fc-list` listing whose family contains one of `families`.
 fn find_font(listing: &str, families: &[&str]) -> Option<String> {
     families.iter().find_map(|family| {
@@ -1071,7 +1120,7 @@ fn find_font(listing: &str, families: &[&str]) -> Option<String> {
             .lines()
             .filter(|l| l.contains(family) && (l.contains("style=Regular") || l.contains("style=Book")))
             .filter_map(|l| l.split(": ").next())
-            .filter(|f| f.ends_with(".ttf") || f.ends_with(".otf"))
+            .filter(|f| f.ends_with(".ttf") || f.ends_with(".otf") || f.ends_with(".ttc"))
             .collect();
         files.sort();
         files.first().map(|f| f.to_string())
@@ -1107,7 +1156,7 @@ fn font_files() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// The first regular-weight .ttf or .otf file whose name, lowercased without spaces, dashes or
+/// The first regular-weight .ttf, .otf or .ttc file whose name, lowercased without spaces, dashes or
 /// underscores, contains `needle`.
 fn find_font_file(files: &[std::path::PathBuf], needle: &str) -> Option<String> {
     const STYLES: &[&str] = &[
@@ -1116,8 +1165,9 @@ fn find_font_file(files: &[std::path::PathBuf], needle: &str) -> Option<String> 
     let mut found: Vec<String> = files
         .iter()
         .filter(|f| {
-            f.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"))
+            f.extension().is_some_and(|e| {
+                e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf") || e.eq_ignore_ascii_case("ttc")
+            })
         })
         .filter(|f| {
             let name: String = f
@@ -1138,6 +1188,13 @@ fn find_font_file(files: &[std::path::PathBuf], needle: &str) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fonts_egui_can_parse_are_used_as_fallbacks() {
+        assert!(readable_font(include_bytes!("../assets/fonts/Inter.ttf")).is_ok());
+        assert!(readable_font(b"not a font at all").is_err());
+        assert!(readable_font(&[]).is_err());
+    }
 
     #[test]
     fn scroll_bars_keep_one_width_whether_or_not_they_are_hovered() {
