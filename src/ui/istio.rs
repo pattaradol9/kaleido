@@ -115,6 +115,7 @@ pub fn show(
     let helm = helm_for(settings, &conn.entry);
     let istioctl = Istioctl {
         binary: settings.istioctl().to_string(),
+        auto: settings.istioctl_path.is_empty(),
         entry: Some(conn.entry.clone()),
     };
     let state = &mut view.istio;
@@ -154,7 +155,7 @@ pub fn show(
         }
     }
 
-    ui.horizontal(|ui| {
+    super::toolbar(ui, |ui| {
         let refreshing = releases.loading();
         if ui
             .add_enabled(
@@ -167,7 +168,7 @@ pub fn show(
         }
         let can_start = !mesh.planes.is_empty() && wizard.is_none();
         if ui
-            .add_enabled(can_start, super::Button::new("Upgrade…", p).primary())
+            .add_enabled(can_start, super::Button::new("Upgrade", p).primary())
             .on_disabled_hover_text(if mesh.planes.is_empty() {
                 "No istiod was found in this cluster"
             } else {
@@ -593,13 +594,19 @@ fn body(ui: &mut egui::Ui, id: &str, extra: f32, add: impl FnOnce(&mut egui::Ui)
 
 /// The bar at the bottom of a page: a way back on the left, the way forward on the right.
 fn footer(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
-    ui.separator();
-    // The bar fills the space below the separator, so its items sit centred between the line and
-    // the bottom of the panel.
-    let height = ui.available_height().max(FOOTER_HEIGHT);
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), height),
-        Layout::left_to_right(Align::Center),
+    let line = ui.separator().rect.center().y;
+    // The items are centred between the line and the bottom edge of the panel: the panel's own
+    // margin below the content counts as part of the bar, not as extra room under it.
+    let content = ui.max_rect();
+    let bottom = content.bottom() + space::M;
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(content.left(), line),
+        egui::pos2(content.right(), bottom.max(line + super::size::CONTROL)),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(bar)
+            .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             left(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), right);
@@ -645,24 +652,23 @@ fn mesh_summary(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
             ui.label(format!("{injected} namespaces, {} proxies", mesh.proxies.len()));
         });
         super::kv_row(ui, "Installed with", p, |ui| {
-            ui.horizontal(|ui| {
-                let detected = mesh.driver();
-                let other = if w.cfg.driver == Driver::Helm {
-                    Driver::Istioctl
-                } else {
-                    Driver::Helm
-                };
-                ui.label(RichText::new(w.cfg.driver.label()).semibold());
-                let note = if w.cfg.driver == detected {
-                    "detected".to_string()
-                } else {
-                    format!("detected: {}", detected.label())
-                };
-                ui.label(RichText::new(note).color(p.muted).size(12.0));
-                if super::small_button(ui, &format!("Use {} instead", other.label()), p).clicked() {
-                    w.cfg.driver = other;
-                }
-            });
+            let detected = mesh.driver();
+            let drivers = [Driver::Helm, Driver::Istioctl];
+            let labels = drivers.map(Driver::label);
+            let selected = drivers.iter().position(|d| *d == w.cfg.driver).unwrap_or(0);
+            if let Some(index) = super::segmented(ui, &labels, selected, p) {
+                w.cfg.driver = drivers[index];
+            }
+            let note = if w.cfg.driver == detected {
+                format!("Detected in this cluster: {}", detected.label())
+            } else {
+                format!(
+                    "Detected in this cluster: {}. The steps use {} instead.",
+                    detected.label(),
+                    w.cfg.driver.label()
+                )
+            };
+            ui.add(egui::Label::new(RichText::new(note).color(p.muted).size(12.0)).wrap());
         });
     });
 }
@@ -1211,6 +1217,7 @@ fn steps(
                             &blockers,
                             p,
                             &mut run_index,
+                            actions,
                         );
                     });
                     ui.add_space(space::S);
@@ -1250,6 +1257,7 @@ fn step_card(
     blockers: &[String],
     p: &Palette,
     run_index: &mut Option<usize>,
+    actions: &mut Vec<Action>,
 ) {
     let failed = matches!(run.load.value, Some(Err(_))) && !run.done && !run.load.loading();
     ui.horizontal(|ui| {
@@ -1361,6 +1369,16 @@ fn step_card(
         }
         if !waiting_on_earlier && !busy && super::small_button(ui, "Skip", p).clicked() {
             run.skipped = true;
+        }
+        // No istioctl, or one of another version: Preferences has the install.
+        let needs_istioctl = match &run.load.value {
+            Some(Err(e)) => {
+                e.contains("istioctl") && (e.contains("No istioctl was found") || e.contains("Preferences"))
+            }
+            _ => false,
+        };
+        if failed && needs_istioctl && ui.add(super::Button::new("Open Preferences", p).small()).clicked() {
+            actions.push(Action::ShowPreferences);
         }
     });
 }

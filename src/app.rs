@@ -304,6 +304,8 @@ pub struct App {
     pub toasts: Vec<Toast>,
     /// The About dialog's update check and download, kept while the dialog is closed.
     pub update: update::State,
+    /// The istioctl programs found on this machine and an install under way, for Preferences.
+    pub istioctl_setup: ui::prefs::IstioctlSetup,
     pub forwards: Vec<Forward>,
     pending_forwards: Vec<(Task<Forward>, bool)>,
     ops: Vec<(String, Task<String>)>,
@@ -370,6 +372,7 @@ impl App {
             toasts: Vec::new(),
             // One check at launch, so the top bar can offer an update without About being opened.
             update: update::State::check(&cc.egui_ctx),
+            istioctl_setup: Default::default(),
             forwards: Vec::new(),
             pending_forwards: Vec::new(),
             ops: Vec::new(),
@@ -430,6 +433,7 @@ impl App {
             dialog: None,
             toasts: Vec::new(),
             update: Default::default(),
+            istioctl_setup: Default::default(),
             forwards: Vec::new(),
             pending_forwards: Vec::new(),
             ops: Vec::new(),
@@ -1423,6 +1427,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_events(ctx);
         self.fit_display(ctx);
+    }
+
+    // The window system swallows the button release of a move or a resize; see the function.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ui::titlebar::release_after_grab(ctx, raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

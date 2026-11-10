@@ -473,6 +473,64 @@ pub fn link(ui: &mut egui::Ui, text: &str, p: &Palette) -> bool {
     .clicked()
 }
 
+/// A page's row of buttons (Refresh and the like) with the gap that keeps it clear of the content
+/// below it. Every page with such a row goes through here, so the gap is the same everywhere.
+pub fn toolbar<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let result = ui.horizontal(add).inner;
+    ui.add_space(space::M);
+    result
+}
+
+/// A choice between a few options, all in view: the chosen one is filled with the accent colour and
+/// marked with a check, the others are plain. Returns the index of the option clicked.
+pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize, p: &Palette) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::XS;
+        for (index, label) in options.iter().enumerate() {
+            let chosen = index == selected;
+            let (fill, border, ink) = if chosen {
+                (p.solid(p.accent, p.on_accent), Color32::TRANSPARENT, p.on_accent)
+            } else {
+                (p.tint(p.text, p.panel, 0.04), p.border, p.muted)
+            };
+            let font = egui::FontId::new(12.5, crate::theme::medium());
+            let galley = ui.painter().layout_no_wrap((*label).to_string(), font, ink);
+            let check = if chosen { glyph::SIZE + space::XS } else { 0.0 };
+            let width = galley.size().x + check + 2.0 * space::M;
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, size::CONTROL_S), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, *label));
+            let hovered = response.hovered() && !chosen;
+            let fill = if hovered { p.tint(p.text, fill, 0.07) } else { fill };
+            let ink = if hovered { p.text } else { ink };
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                radius::M,
+                fill,
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+            let mut x = rect.left() + space::M;
+            if chosen {
+                let c = egui::pos2(x + glyph::SIZE / 2.0, rect.center().y);
+                let tick = [
+                    c + egui::vec2(-4.0, 0.5),
+                    c + egui::vec2(-1.5, 3.0),
+                    c + egui::vec2(4.0, -3.0),
+                ];
+                painter.add(egui::Shape::line(tick.to_vec(), Stroke::new(1.6, ink)));
+                x += glyph::SIZE + space::XS;
+            }
+            painter.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !chosen {
+                clicked = Some(index);
+            }
+        }
+    });
+    clicked
+}
+
 /// An underlined tab, used for drawer and page tabs.
 pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
     let color = if selected { p.text } else { p.muted };

@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
     };
     let istioctl = Istioctl {
         binary: std::env::var("ISTIOCTL").unwrap_or_else(|_| "istioctl".into()),
+        auto: std::env::var_os("ISTIOCTL").is_none(),
         entry: Some(entry),
     };
 

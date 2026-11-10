@@ -1630,6 +1630,9 @@ pub async fn installed_overlay(conn: Arc<Connection>, namespace: String, revisio
 #[derive(Clone)]
 pub struct Istioctl {
     pub binary: String,
+    /// No path was set in Preferences: look for the `istioctl` that fits the version being
+    /// installed (see [`super::istioctl`]) instead of running `binary` from `PATH`.
+    pub auto: bool,
     pub entry: Option<ClusterEntry>,
 }
 
@@ -1637,7 +1640,11 @@ impl Istioctl {
     /// Runs `istioctl` and returns what it printed. It reports progress on stderr, so both
     /// streams are kept; a failure carries them as the error.
     pub async fn run(&self, args: &[String]) -> Result<String> {
-        let mut cmd = Command::new(&self.binary);
+        self.run_with(&self.binary, args).await
+    }
+
+    async fn run_with(&self, binary: &str, args: &[String]) -> Result<String> {
+        let mut cmd = Command::new(binary);
         cmd.args(args);
         if let Some(entry) = &self.entry {
             cmd.arg("--kubeconfig").arg(&entry.kubeconfig);
@@ -1646,7 +1653,7 @@ impl Istioctl {
         let out = cmd
             .output()
             .await
-            .with_context(|| format!("running `{}` (set the istioctl path in Preferences)", self.binary))?;
+            .with_context(|| format!("running `{binary}` (set the istioctl path in Preferences)"))?;
         let text = join_output(&out.stdout, &out.stderr);
         if !out.status.success() {
             bail!("istioctl {}: {}", args.first().map_or("", String::as_str), text);
@@ -1654,23 +1661,36 @@ impl Istioctl {
         Ok(text)
     }
 
-    /// The version of the `istioctl` binary itself.
-    pub async fn client_version(&self) -> Result<String> {
-        let args = ["version", "--remote=false", "-o", "json"].map(String::from);
-        let text = self.run(&args).await?;
-        client_version_from(&text).context("could not read the istioctl version")
+    /// The program to run for `target_version`: the path from Preferences when there is one,
+    /// otherwise the `istioctl` found on this machine that fits the version.
+    async fn program_for(&self, target_version: &str) -> Result<String> {
+        if !self.auto {
+            return Ok(self.binary.clone());
+        }
+        match super::istioctl::find(target_version).await {
+            Some(found) => Ok(found.path.to_string_lossy().into_owned()),
+            None => bail!(
+                "No istioctl was found on this computer. Install istioctl {target_version} in Preferences > Helm, \
+                 then retry."
+            ),
+        }
     }
 
-    /// Like [`run`](Self::run), but first checks that commands which install or upgrade come from
-    /// the `istioctl` of the version being installed, as the docs require.
+    /// Like [`run`](Self::run), but runs the `istioctl` of the version being installed (found by
+    /// itself unless Preferences names one), and checks that commands which install or upgrade
+    /// really come from it, as the docs require.
     pub async fn run_for(&self, target_version: &str, args: &[String]) -> Result<String> {
+        let binary = self.program_for(target_version).await?;
         if matches!(args.first().map(String::as_str), Some("install" | "upgrade")) {
-            let client = self.client_version().await?;
+            let version = self
+                .run_with(&binary, &["version", "--remote=false", "-o", "json"].map(String::from))
+                .await?;
+            let client = client_version_from(&version).context("could not read the istioctl version")?;
             if let Some(issue) = client_mismatch(&client, target_version) {
                 bail!("{issue}");
             }
         }
-        self.run(args).await
+        self.run_with(&binary, args).await
     }
 }
 
@@ -1685,7 +1705,7 @@ fn join_output(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 /// `istioctl version -o json` prints `{"clientVersion": {"version": "1.31.3", ...}}`.
-fn client_version_from(json: &str) -> Option<String> {
+pub(crate) fn client_version_from(json: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
     value["clientVersion"]["version"].as_str().map(str::to_string)
 }
@@ -1697,7 +1717,7 @@ pub fn client_mismatch(client: &str, target: &str) -> Option<String> {
     };
     (c.major != t.major || c.minor != t.minor).then(|| {
         format!(
-            "istioctl is {client}, but the target is {target}. Use the istioctl of the release you are installing: set its path in Preferences."
+            "istioctl is {client}, but the target is {target}. Use the istioctl of the release you are installing: install it in Preferences > Helm, or set its path there."
         )
     })
 }

@@ -670,17 +670,14 @@ fn top_bar(
                             actions.push(Action::ShowAbout);
                         }
                     }
-                    let searchable = matches!(
-                        view.page,
-                        Page::Kind(_) | Page::HelmReleases | Page::HelmCharts | Page::Traffic
-                    );
+                    let searchable = matches!(view.page, Page::Kind(_) | Page::HelmReleases | Page::HelmCharts);
                     if searchable {
                         let width = if narrow { 150.0 } else { 240.0 };
                         super::search_field(ui, &mut view.search, "Filter by name or label", width, p);
                     }
                     let namespaced = match &view.page {
                         Page::Kind(key) => conn.resource(key).is_some_and(|r| r.namespaced),
-                        Page::WorkloadsOverview | Page::HelmReleases | Page::Traffic => true,
+                        Page::WorkloadsOverview | Page::HelmReleases => true,
                         _ => false,
                     };
                     if namespaced {

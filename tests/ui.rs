@@ -859,26 +859,74 @@ fn traffic_filters_narrow_the_rows() {
     let all = traffic_rows(&h);
     assert!(all >= 8, "the demo cluster has captured traffic: {all}");
 
-    // Errors only keeps the 5xx, the 404 and the NXDOMAIN lookup.
-    h.get_by_label("Errors only").click();
+    // The Errors chip keeps the 5xx, the 404 and the NXDOMAIN lookup.
+    h.get_by_role_and_label(Role::CheckBox, "Errors").click();
     settle(&mut h);
     let errors = traffic_rows(&h);
     assert!(errors > 0 && errors < all, "{errors} of {all}");
 
-    h.get_by_label("Errors only").click();
+    h.get_by_role_and_label(Role::CheckBox, "Errors").click();
     settle(&mut h);
     assert_eq!(traffic_rows(&h), all);
 
-    // The page search matches paths.
-    let view = h
-        .state_mut()
-        .clusters
-        .get_mut(kaleido::demo::CLUSTER_ID)
-        .expect("demo view");
-    view.search = "/v1/cart".into();
-    settle(&mut h);
+    // A query matches paths.
+    ask(&mut h, "path:/v1/cart");
     let cart = traffic_rows(&h);
     assert!(cart > 0 && cart < all, "{cart} of {all}");
+    // The same words without a field are looked for everywhere.
+    ask(&mut h, "/v1/cart");
+    assert_eq!(traffic_rows(&h), cart);
+    // Terms narrow, OR widens, a minus leaves out.
+    ask(&mut h, "path:/v1/cart error:true");
+    let failed_cart = traffic_rows(&h);
+    assert!(failed_cart < cart, "{failed_cart} of {cart}");
+    ask(&mut h, "path:/v1/cart OR error:true");
+    assert!(traffic_rows(&h) > cart);
+    ask(&mut h, "-path:/v1/cart");
+    assert_eq!(traffic_rows(&h), all - cart);
+}
+
+/// Types a query into the Traffic page's query bar.
+fn ask(h: &mut Harness<'_, App>, query: &str) {
+    demo_view_mut(h).network.set_query(query);
+    settle(h);
+}
+
+#[test]
+fn traffic_has_its_own_query_bar_instead_of_the_topbar_filters() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    let placeholder = |h: &Harness<'_, App>, start: &str| {
+        h.query_by(|node| node.placeholder().is_some_and(|p| p.starts_with(start)))
+            .is_some()
+    };
+    assert!(placeholder(&h, "Query the traffic"), "the page has a query bar");
+    // Neither the topbar's search nor its namespaces reach the list below, so they are not there.
+    assert!(!placeholder(&h, "Filter by name or label"));
+    assert!(h.query_by_label("All namespaces").is_none());
+    // The other pages keep them.
+    go(&mut h, Page::Kind("Pod".into()));
+    assert!(placeholder(&h, "Filter by name or label"));
+}
+
+#[test]
+fn a_query_that_cannot_be_read_says_why_and_keeps_the_list() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    let all = traffic_rows(&h);
+    ask(&mut h, "path:/v1/cart");
+    let cart = traffic_rows(&h);
+    assert!(cart < all);
+    ask(&mut h, "path:/v1/cart status:oops");
+    let problem = demo_view_mut(&mut h).network.query_problem().map(str::to_string);
+    assert!(problem.is_some_and(|p| p.contains("isn't a number")));
+    assert_eq!(traffic_rows(&h), cart, "the last query that worked still filters");
+    assert!(
+        h.query_all_by_label_contains("isn't a number").next().is_some(),
+        "the bar shows the problem"
+    );
+    ask(&mut h, "path:/v1/cart");
+    assert!(demo_view_mut(&mut h).network.query_problem().is_none());
 }
 
 #[test]
@@ -891,19 +939,14 @@ fn traffic_lists_database_queries_with_their_statements() {
             "no row for {text:?}"
         );
     }
-    // The search matches the protocol and the database's name: the three queries and nothing else.
-    let view = h
-        .state_mut()
-        .clusters
-        .get_mut(kaleido::demo::CLUSTER_ID)
-        .expect("demo view");
-    view.search = "postgres".into();
-    settle(&mut h);
+    // The protocol and the database's name: the three queries and nothing else.
+    ask(&mut h, "proto:postgres");
+    assert_eq!(traffic_rows(&h), 3);
+    ask(&mut h, "postgres");
     assert_eq!(traffic_rows(&h), 3);
 
     // A failed statement counts as an error.
-    h.get_by_label("Errors only").click();
-    settle(&mut h);
+    ask(&mut h, "proto:postgres error:true");
     assert_eq!(traffic_rows(&h), 1);
 }
 
@@ -919,8 +962,7 @@ fn traffic_lists_grpc_calls_by_service_and_method() {
     );
     // gRPC failures count as errors even though the HTTP status is 200.
     let all = traffic_rows(&h);
-    h.get_by_label("Errors only").click();
-    settle(&mut h);
+    ask(&mut h, "error:true");
     assert!(
         h.query_all_by_label_contains("shop.checkout.v1.Checkout/GetQuote")
             .next()
@@ -980,26 +1022,15 @@ fn traffic_names_the_caller_of_a_call_that_came_through_a_sidecar() {
     go(&mut h, Page::Traffic);
     // The sidecar hands the call to the gateway from 127.0.0.6; the service account its
     // certificate names (storefront) says who it was.
-    let view = h
-        .state_mut()
-        .clusters
-        .get_mut(kaleido::demo::CLUSTER_ID)
-        .expect("demo view");
-    view.search = "limit=50".into();
-    settle(&mut h);
+    ask(&mut h, "limit=50");
     assert_eq!(traffic_rows(&h), 1);
     assert!(
         h.query_all_by_label_contains("127.0.0.6").next().is_none(),
         "the sidecar's address isn't shown as the caller"
     );
     // And on the map it is one line from storefront, not from an address nobody knows.
-    let view = h
-        .state_mut()
-        .clusters
-        .get_mut(kaleido::demo::CLUSTER_ID)
-        .expect("demo view");
-    view.search.clear();
-    view.network.show_map();
+    ask(&mut h, "");
+    demo_view_mut(&mut h).network.show_map();
     settle(&mut h);
     let view = h.state().clusters.get(kaleido::demo::CLUSTER_ID).expect("demo view");
     let (nodes, _) = view.network.map_size().expect("the map was built");
@@ -1128,7 +1159,8 @@ fn the_window_resizes_from_every_edge_and_corner() {
             Dir::SouthEast,
         ),
     ];
-    // The window controls fill the top-right corner; elsewhere that corner resizes as well.
+    // The top-right corner holds the Close button, so it resizes along the button's right side and
+    // along the strip above it.
     if cfg!(target_os = "macos") {
         let ne = egui::pos2(w - corner + 2.0, corner - 2.0);
         assert_eq!(
@@ -1136,22 +1168,16 @@ fn the_window_resizes_from_every_edge_and_corner() {
             Some(Dir::NorthEast)
         );
     } else {
-        let corner_of_close = egui::pos2(w - 2.0, 2.0);
-        assert_eq!(
-            resize_started(&mut h, corner_of_close, corner_of_close + egui::vec2(10.0, -10.0)),
-            None
-        );
-        // The right strip starts below the bar, and the top strip stops before the controls.
-        let below_bar = egui::pos2(w - 2.0, 40.0);
-        assert_eq!(
-            resize_started(&mut h, below_bar, below_bar + egui::vec2(20.0, 0.0)),
-            Some(Dir::East)
-        );
-        let left_of_controls = egui::pos2(w - 3.0 * 46.0 - 20.0, 2.0);
-        assert_eq!(
-            resize_started(&mut h, left_of_controls, left_of_controls + egui::vec2(0.0, -20.0)),
-            Some(Dir::North)
-        );
+        for ne in [egui::pos2(w - 2.0, 14.0), egui::pos2(w - corner + 2.0, 1.0)] {
+            assert_eq!(
+                resize_started(&mut h, ne, ne + egui::vec2(20.0, -20.0)),
+                Some(Dir::NorthEast),
+                "pressing at {ne:?}"
+            );
+        }
+        // On the Close button itself a press is a click, not a resize.
+        let on_close = egui::pos2(w - 8.0 - 14.0, 16.0);
+        assert_eq!(resize_started(&mut h, on_close, on_close + egui::vec2(0.0, 6.0)), None);
     }
     for (from, drag, want) in cases {
         assert_eq!(
@@ -1161,16 +1187,18 @@ fn the_window_resizes_from_every_edge_and_corner() {
         );
     }
     // The titlebar's buttons keep their clicks: a drag zone above a button would take them. The
-    // left end of the bar starts beyond the corner zone; the window controls fill the right end.
+    // ends of the bar start beyond the corner zones.
     let inset = kaleido::ui::titlebar::bar_inset(&h.ctx);
     assert!(inset >= corner, "the bar's content must start beyond the corner zones");
     if !cfg!(target_os = "macos") {
-        // Three 46 x 32 point controls, flush right: none of them is under a resize zone (the sample
+        // Three 28 x 22 point controls, 4 apart and 8 from the right edge, centred in the 32 point
+        // bar: no resize zone lies over any of them below the thin strip above them (the sample
         // stays a point inside, as egui grows each area a little for the pointer).
+        let (left, right) = (w - 8.0 - (3.0 * 28.0 + 2.0 * 4.0), w - 8.0);
         for step_x in 0..=12 {
             for step_y in 0..=6 {
-                let x = (w - 3.0 * 46.0 + 3.0 * 46.0 * step_x as f32 / 12.0).clamp(w - 3.0 * 46.0 + 1.0, w - 1.0);
-                let pos = egui::pos2(x, (32.0 * step_y as f32 / 6.0).clamp(1.0, 31.0));
+                let x = (left + (right - left) * step_x as f32 / 12.0).clamp(left + 1.0, right - 2.0);
+                let pos = egui::pos2(x, 7.0 + 18.0 * step_y as f32 / 6.0);
                 let layer = h.ctx.layer_id_at(pos);
                 assert!(
                     !format!("{layer:?}").contains("window-resize"),
@@ -1182,6 +1210,93 @@ fn the_window_resizes_from_every_edge_and_corner() {
     // Further in than the edge strip, a press is the app's own business, not a resize.
     let inside = egui::pos2(w - edge - 6.0, my);
     assert_eq!(resize_started(&mut h, inside, inside + egui::vec2(20.0, 0.0)), None);
+}
+
+/// Once the window system takes over a resize, the app never sees the button released. The edge
+/// zone must not stay "dragged" and keep the resize arrow while the pointer is over the content.
+#[test]
+fn the_resize_cursor_goes_when_the_pointer_leaves_the_edge() {
+    let (w, hgt) = (1280.0, 800.0);
+    let mut h = harness(w, hgt);
+    let edge = egui::pos2(w - 2.0, hgt / 2.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(edge));
+    h.step();
+    h.event(button(edge, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(edge - egui::vec2(3.0, 0.0)));
+    h.step();
+    assert_eq!(
+        h.output().platform_output.cursor_icon,
+        egui::CursorIcon::ResizeHorizontal
+    );
+    // No release: the window system has the pointer. Move into the content.
+    for x in [w - 60.0, w - 300.0, w / 2.0] {
+        h.event(egui::Event::PointerMoved(egui::pos2(x, hgt / 2.0)));
+        h.step();
+        h.step();
+    }
+    assert_ne!(
+        h.output().platform_output.cursor_icon,
+        egui::CursorIcon::ResizeHorizontal,
+        "the resize cursor stayed over the content"
+    );
+}
+
+/// Dragging the titlebar hands the pointer to the window system, and the app never sees the button
+/// released. The window controls must still react once the pointer reaches them.
+#[test]
+fn window_controls_react_after_a_titlebar_drag() {
+    if cfg!(target_os = "macos") {
+        return; // The window controls are traffic lights on the left there.
+    }
+    let (w, hgt) = (1280.0, 800.0);
+    let mut h = harness(w, hgt);
+    let from = egui::pos2(w / 2.0, 16.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    let mut started = false;
+    for i in 1..=6 {
+        h.event(egui::Event::PointerMoved(from + egui::vec2(10.0 * i as f32, 0.0)));
+        h.step();
+        started |= h
+            .output()
+            .viewport_output
+            .values()
+            .any(|o| o.commands.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag)));
+    }
+    assert!(started, "dragging the titlebar should ask the window to start moving");
+    // The window system carries the move out and the app is never told of the release; what the
+    // app reports in its place (eframe asks it through `raw_input_hook`) is fed in here.
+    let mut raw = egui::RawInput::default();
+    kaleido::ui::titlebar::release_after_grab(&h.ctx, &mut raw);
+    for event in raw.events {
+        h.event(event);
+    }
+    // The pointer reaches Close.
+    for step in 0..3 {
+        h.event(egui::Event::PointerMoved(egui::pos2(w - 22.0 - step as f32, 16.0)));
+        h.step();
+        h.step();
+    }
+    assert_eq!(
+        h.output().platform_output.cursor_icon,
+        egui::CursorIcon::PointingHand,
+        "Close did not react to the pointer"
+    );
 }
 
 #[test]
@@ -1197,8 +1312,9 @@ fn titlebar_buttons_show_a_pointing_hand() {
         h.step();
         h.output().platform_output.cursor_icon
     };
-    // Each of the three window controls, flush against the right edge.
-    for centre in [23.0, 69.0, 115.0] {
+    // Each of the three window controls, 28 points wide and 4 apart, 8 from the right edge.
+    for index in 0..3 {
+        let centre = 8.0 + 14.0 + index as f32 * 32.0;
         let cursor = cursor_at(&mut h, egui::pos2(w - centre, 16.0));
         assert_eq!(
             cursor,
@@ -1796,4 +1912,106 @@ fn update_button_sits_in_the_top_bar() {
     });
     go(&mut h, Page::Traffic);
     h.snapshot("update_button");
+}
+
+#[test]
+fn the_wizard_shows_which_installer_is_chosen() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 1000.0);
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.istio = IstioState::pinned(istio_mesh());
+    view.istio.open_wizard();
+    go(&mut h, Page::IstioUpgrade);
+    settle(&mut h);
+    use egui_kittest::kittest::NodeT as _;
+    let chosen = |h: &Harness<'_, App>, label: &str| {
+        h.get_by_role_and_label(Role::RadioButton, label)
+            .accesskit_node()
+            .toggled()
+            == Some(egui::accesskit::Toggled::True)
+    };
+    // The mesh of these tests was installed with istioctl; it starts out chosen.
+    assert!(chosen(&h, "istioctl"));
+    assert!(!chosen(&h, "Helm"));
+    h.get_by_role_and_label(Role::RadioButton, "Helm").click();
+    settle(&mut h);
+    assert!(chosen(&h, "Helm"));
+    assert!(!chosen(&h, "istioctl"));
+}
+
+#[test]
+fn preferences_can_install_istioctl() {
+    let mut h = harness(1440.0, 900.0);
+    open_prefs_section(&mut h, "Helm");
+    for label in [
+        "Istioctl binary",
+        "ISTIOCTL ON THIS COMPUTER",
+        "Install istioctl",
+        "Install",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "the Helm page has no {label:?}");
+    }
+    // With no path set, Kaleido finds istioctl by itself: the field says so rather than "from PATH".
+    assert!(h.state().settings.istioctl_path.is_empty());
+}
+
+/// The query bar: found by its hint while it is empty, and by its text once something is typed
+/// (the hint is gone then).
+fn query_bar_node<'a>(h: &'a Harness<'_, App>) -> egui_kittest::Node<'a> {
+    let typed = demo_view_mut_ref(h).network.query_text().to_string();
+    h.get_by(move |node| {
+        node.role() == Role::TextInput
+            && if typed.is_empty() {
+                node.placeholder().is_some_and(|p| p.starts_with("Query the traffic"))
+            } else {
+                node.value().as_deref() == Some(typed.as_str())
+            }
+    })
+}
+
+fn demo_view_mut_ref<'a>(h: &'a Harness<'_, App>) -> &'a kaleido::app::ClusterView {
+    &h.state().clusters[kaleido::demo::CLUSTER_ID]
+}
+
+#[test]
+fn the_query_bar_suggests_fields_and_values_as_you_type() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    let bar = query_bar_node;
+    bar(&h).click();
+    settle(&mut h);
+    bar(&h).type_text("sta");
+    settle(&mut h);
+    assert!(
+        h.query_by_label("Suggestion status:").is_some(),
+        "typing `sta` suggests status:"
+    );
+    assert!(h.query_by_label("Suggestion method:").is_none());
+
+    // Tab takes the first suggestion, and the caret goes after it.
+    h.key_press(egui::Key::Tab);
+    settle(&mut h);
+    assert_eq!(demo_view_mut(&mut h).network.query_text(), "status:");
+    // Values follow the field, and a click takes one.
+    bar(&h).type_text("4");
+    settle(&mut h);
+    assert!(h.query_by_label("Suggestion status:4xx").is_some());
+    h.get_by_label("Suggestion status:4xx").click();
+    settle(&mut h);
+    assert_eq!(demo_view_mut(&mut h).network.query_text(), "status:4xx ");
+    assert!(traffic_rows(&h) > 0 && demo_view_mut(&mut h).network.query_problem().is_none());
+
+    // Names in the capture are offered too.
+    bar(&h).type_text("dst:chec");
+    settle(&mut h);
+    assert!(
+        h.query_all_by_label_contains("Suggestion dst:checkout")
+            .next()
+            .is_some(),
+        "the capture's own names are suggested"
+    );
 }

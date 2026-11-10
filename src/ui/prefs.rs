@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::{Action, App};
 use crate::catalog;
+use crate::k8s::istioctl;
 use crate::settings::Settings;
 use crate::theme;
 use crate::theme::Palette;
@@ -58,7 +59,7 @@ impl Section {
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
             Section::Helm => {
-                "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions."
+                "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions. Kaleido finds istioctl by itself, and can install it."
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
@@ -367,6 +368,15 @@ fn logs(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     changed
 }
 
+/// What the Preferences page knows about `istioctl` on this machine, and an install in progress.
+#[derive(Default)]
+pub struct IstioctlSetup {
+    /// The version to install; empty for the newest release.
+    version: String,
+    found: super::helm::Loadable<Vec<istioctl::Found>>,
+    install: super::helm::Loadable<(String, std::path::PathBuf)>,
+}
+
 fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "", |ui| {
@@ -377,19 +387,110 @@ fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             ui,
             p,
             "Istioctl binary",
-            "A name on PATH, or a full path. An Istio upgrade needs the istioctl of the version you are moving to.",
+            "Leave empty and Kaleido picks the istioctl that matches the Istio version an upgrade moves to, \
+             from PATH and the usual folders. Or give a full path.",
             |ui| {
                 super::text_field(
                     ui,
                     &mut app.settings.istioctl_path,
-                    "istioctl (from PATH)",
+                    "found automatically",
                     CONTROL_WIDTH,
                 )
                 .changed()
             },
         );
     });
+    istioctl_install(ui, app, p);
     changed
+}
+
+/// The istioctl programs Kaleido can see, and a way to install one when none fits.
+fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
+    let ctx = ui.ctx().clone();
+    let setup = &mut app.istioctl_setup;
+    setup.found.poll();
+    if setup.install.poll() && matches!(setup.install.value, Some(Ok(_))) {
+        // The new program shows in the list.
+        setup.found = super::helm::Loadable::default();
+    }
+    if setup.found.idle() {
+        setup.found.start(&ctx, async { Ok(istioctl::scan().await) });
+    }
+    let installing = setup.install.loading();
+    group(ui, p, "Istioctl on this computer", |ui| {
+        match &setup.found.value {
+            Some(Ok(found)) if !found.is_empty() => {
+                for f in found {
+                    row(
+                        ui,
+                        p,
+                        |ui| {
+                            ui.label(RichText::new(format!("istioctl {}", f.version)).semibold());
+                            ui.label(RichText::new(f.path.display().to_string()).size(12.0).color(p.muted));
+                        },
+                        |_| false,
+                    );
+                }
+            }
+            Some(_) => {
+                setting(
+                    ui,
+                    p,
+                    "None found",
+                    "Neither PATH nor the usual folders have an istioctl that runs. Install one below.",
+                    |_| false,
+                );
+            }
+            None => {
+                row(
+                    ui,
+                    p,
+                    |ui| {
+                        lead(ui);
+                        ui.label(RichText::new("Looking for istioctl…").color(p.muted));
+                    },
+                    |_| false,
+                );
+            }
+        }
+        setting(
+            ui,
+            p,
+            "Install istioctl",
+            "Downloads the release from github.com/istio/istio into Kaleido's own folder and checks its \
+             SHA-256. An upgrade needs the version it moves to; leave the version empty for the newest.",
+            |ui| {
+                // Right to left: the button comes first, then the version beside it.
+                let go = ui
+                    .add_enabled(!installing, super::Button::new("Install", p).primary())
+                    .clicked();
+                if installing {
+                    ui.add(egui::Spinner::new());
+                }
+                super::text_field(ui, &mut setup.version, "newest", 130.0);
+                if go {
+                    let version = setup.version.clone();
+                    setup.install.start(&ctx, async move {
+                        tokio::task::spawn_blocking(move || istioctl::install(&version)).await?
+                    });
+                }
+                false
+            },
+        );
+    });
+    match &setup.install.value {
+        Some(Ok((version, path))) => {
+            ui.label(
+                RichText::new(format!("Installed istioctl {version} at {}", path.display()))
+                    .color(p.ok)
+                    .size(12.0),
+            );
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
+        }
+        None => {}
+    }
 }
 
 fn traffic(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {

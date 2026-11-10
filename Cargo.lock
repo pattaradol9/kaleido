@@ -2771,6 +2771,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "open",
  "portable-pty",
+ "regex",
  "rfd",
  "semver",
  "serde",
