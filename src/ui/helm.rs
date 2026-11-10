@@ -95,8 +95,32 @@ struct ReleaseDetail {
     target: String,
     /// The version a running upgrade moves the release to; `None` while Save applies values.
     upgrading_to: Option<String>,
+    /// The values a running Save sent. Once helm has taken them they are what the release holds.
+    saving_values: Option<String>,
     /// Set when the release's chart changed, so the list behind the panel is reloaded.
     chart_changed: bool,
+    /// Something outside the panel changed the release (a rollback): what was read from it is
+    /// read again.
+    stale: bool,
+}
+
+impl ReleaseDetail {
+    /// Reads the release again: its values now, and the rest when its tab is next opened.
+    fn reload(&mut self, ctx: &egui::Context, h: &Helm) {
+        self.history = Loadable::default();
+        self.notes = Loadable::default();
+        self.manifest = Loadable::default();
+        self.values
+            .start(ctx, h.clone().values(self.namespace.clone(), self.name.clone(), false));
+    }
+}
+
+/// The values a release holds once helm has applied `sent`. Until this is the panel's "original",
+/// Save stays lit and an upgrade to another chart version would put the old values back.
+fn saved_values(sent: Option<String>, values: &mut Loadable<String>) {
+    if let Some(sent) = sent {
+        values.value = Some(Ok(sent));
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +133,8 @@ struct ChartDetail {
     /// The README as the viewer is given it, prepared once when it arrives.
     readme_text: String,
     install: Option<InstallForm>,
+    /// A release was installed from here, so the Releases page has to read its list again.
+    installed: bool,
 }
 
 #[derive(Default)]
@@ -123,7 +149,8 @@ struct InstallForm {
 #[derive(Default)]
 pub struct HelmState {
     releases: Loadable<Vec<Release>>,
-    pub refresh_after_op: bool,
+    /// The list is out of date: it is read again the next time the Releases page is drawn.
+    refresh_after_op: bool,
     release: Option<ReleaseDetail>,
     charts: Loadable<Vec<Chart>>,
     charts_query: String,
@@ -131,6 +158,17 @@ pub struct HelmState {
     repo_op: Loadable<String>,
     new_repo: (String, String),
     chart: Option<ChartDetail>,
+}
+
+impl HelmState {
+    /// An uninstall or a rollback has ended: the list is read again, and so is the release whose
+    /// panel is open, which a rollback gave other values and another revision.
+    pub fn op_finished(&mut self) {
+        self.refresh_after_op = true;
+        if let Some(detail) = &mut self.release {
+            detail.stale = true;
+        }
+    }
 }
 
 pub(super) fn error_or_spinner<T>(ui: &mut egui::Ui, l: &Loadable<T>, p: &Palette) -> bool {
@@ -165,6 +203,9 @@ pub fn releases(
     }
 
     if let Some(detail) = &mut state.release {
+        if std::mem::take(&mut detail.stale) {
+            detail.reload(&ctx, &h);
+        }
         let mut close = false;
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
@@ -396,11 +437,13 @@ fn release_detail(
     d.versions.poll();
     if d.upgrade.poll() {
         let target = d.upgrading_to.take();
+        let sent = d.saving_values.take();
         match &d.upgrade.value {
             Some(Ok(_)) => {
                 d.history = Loadable::default();
                 d.notes = Loadable::default();
                 d.manifest = Loadable::default();
+                saved_values(sent, &mut d.values);
                 match target {
                     Some(version) => {
                         actions.push(Action::Toast(
@@ -482,6 +525,7 @@ fn release_detail(
                         let (chart, version) = helm::split_chart(&d.chart);
                         let (h, ns, name, values) =
                             (h.clone(), d.namespace.clone(), d.name.clone(), d.values_text.clone());
+                        d.saving_values = Some(values.clone());
                         d.upgrade.start(&ctx, async move {
                             let chart_ref = h.clone().resolve_chart(chart, version.clone()).await?;
                             h.upgrade_values(ns, name, chart_ref, version, values).await
@@ -644,6 +688,9 @@ pub fn charts(
                 chart_detail(ui, detail, &h, &default_ns, p, actions, &mut close);
             });
         });
+        if std::mem::take(&mut detail.installed) {
+            state.refresh_after_op = true;
+        }
         if close {
             state.chart = None;
         }
@@ -852,6 +899,7 @@ fn chart_detail(
             match &form.result.value {
                 Some(Ok(_)) => {
                     actions.push(Action::Toast(format!("Installed release {}", form.name), false));
+                    d.installed = true;
                 }
                 Some(Err(e)) => actions.push(Action::Toast(format!("Install failed: {e}"), true)),
                 None => {}
@@ -1042,5 +1090,29 @@ mod tests {
     #[test]
     fn comments_are_dropped() {
         assert_eq!(strip_html_comments("a<!-- x -->b"), "ab");
+    }
+
+    #[test]
+    fn saved_values_become_what_the_release_holds() {
+        let mut values = Loadable::<String> {
+            value: Some(Ok("replicas: 1\n".into())),
+            ..Default::default()
+        };
+        // An upgrade to another chart version sends nothing new: the values stay.
+        saved_values(None, &mut values);
+        assert_eq!(values.value, Some(Ok("replicas: 1\n".into())));
+        // After Save, the Upgrade tab and the "modified" check go by what was saved.
+        saved_values(Some("replicas: 3\n".into()), &mut values);
+        assert_eq!(values.value, Some(Ok("replicas: 3\n".into())));
+    }
+
+    #[test]
+    fn a_finished_operation_reloads_the_list_and_the_open_release() {
+        let mut state = HelmState::default();
+        state.op_finished();
+        assert!(state.refresh_after_op);
+        state.release = Some(ReleaseDetail::default());
+        state.op_finished();
+        assert!(state.release.as_ref().unwrap().stale);
     }
 }

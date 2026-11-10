@@ -349,9 +349,13 @@ fn terminal(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
 fn logs(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "", |ui| {
-        changed |= setting(ui, p, "Lines to load first", "The rest loads as you scroll up", |ui| {
-            super::number_field(ui, &mut app.settings.log_tail_lines, 10..=100_000, 50.0, 120.0, p).changed()
-        });
+        changed |= setting(
+            ui,
+            p,
+            "Lines to load first",
+            "Raise Tail in a log tab to load more",
+            |ui| super::number_field(ui, &mut app.settings.log_tail_lines, 10..=100_000, 50.0, 120.0, p).changed(),
+        );
         changed |= setting(ui, p, "Font size", "In points", |ui| {
             font_size(
                 ui,
@@ -648,7 +652,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                     Some(asset) if crate::update::can_install(asset) => {
                         format!("Version {} can be installed here.", r.version)
                     }
-                    Some(_) => format!("Version {} can be downloaded.", r.version),
+                    Some(asset) => format!("Version {} can be downloaded: {}", r.version, asset.name),
                     None => format!("Version {} has no build for this platform yet.", r.version),
                 },
             ),
@@ -733,6 +737,11 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                         }
                     }
                     State::Downloaded(path) => {
+                        if path.extension().is_some_and(|ext| ext == "dmg")
+                            && super::primary_button(ui, "Open installer", p).clicked()
+                        {
+                            actions.push(Action::OpenUrl(path.display().to_string()));
+                        }
                         if super::primary_button(ui, "Show in folder", p).clicked() {
                             let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
                             actions.push(Action::OpenUrl(dir));

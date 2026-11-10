@@ -25,6 +25,12 @@ use crate::theme::Weight as _;
 /// How often the agent's rollout is checked while it isn't fully ready.
 const STATUS_POLL: Duration = Duration::from_secs(2);
 
+/// How long an uninstall is waited on before the page shows whatever the cluster still says.
+const REMOVAL_WAIT: Duration = Duration::from_secs(120);
+
+/// Shared right-hand column for the two header actions.
+const HEADER_ACTION_WIDTH: f32 = 104.0;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Side {
     #[default]
@@ -61,6 +67,9 @@ pub struct NetworkState {
     status_at: Option<Instant>,
     /// Install or uninstall in progress, with its label.
     busy: Option<(&'static str, Task<()>)>,
+    /// When an uninstall was accepted. The agent's DaemonSet outlives that call for a moment, so
+    /// the status is read again until it is gone, instead of taking the first answer for good.
+    removing: Option<Instant>,
     starting: Option<Task<(Vec<AgentPod>, Vec<String>)>>,
     /// What the capture is limited to, if anything.
     scope: Option<Scope>,
@@ -209,14 +218,15 @@ pub fn show(
 
     poll(state, &ctx, conn, actions);
     if !state.fixed && state.busy.is_none() {
-        let due = state.status_at.is_none_or(|at| {
-            let installing = matches!(&state.status, Some(Ok(s)) if s.rolling_out());
-            installing && at.elapsed() >= STATUS_POLL
-        });
+        if state.removing.is_some_and(|since| since.elapsed() >= REMOVAL_WAIT) {
+            state.removing = None;
+        }
+        let waiting = state.removing.is_some() || matches!(&state.status, Some(Ok(s)) if s.rolling_out());
+        let due = state.status_at.is_none_or(|at| waiting && at.elapsed() >= STATUS_POLL);
         if state.status_task.is_none() && (state.status.is_none() || due) {
             refresh_status(state, &ctx, conn);
         }
-        if matches!(&state.status, Some(Ok(s)) if s.rolling_out()) {
+        if waiting {
             ctx.request_repaint_after(STATUS_POLL);
         }
     }
@@ -258,17 +268,59 @@ pub fn show(
 
     if !status.installed {
         state.want_start = false;
+        state.removing = None;
         install_card(ui, state, conn, settings, &status, p);
+        return;
+    }
+    if state.removing.is_some() {
+        // Uninstalled, but the cluster has not let go of the DaemonSet yet.
+        centered(ui, |ui| {
+            ui.add(egui::Spinner::new());
+            ui.add_space(space::S);
+            ui.label(RichText::new("Removing the agent…").color(p.muted));
+        });
         return;
     }
     if state.want_start && status.ready > 0 && state.capture.is_none() && state.starting.is_none() {
         state.want_start = false;
         start_capture(state, &ctx, conn);
     }
-    // The controls, the query and its quick filters stack with one gap between them.
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = space::S;
+    super::card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = space::M;
         toolbar(ui, state, conn, &status, p);
+        if state.confirm_uninstall {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Remove the traffic agent? This deletes the {NAMESPACE} namespace."
+                    ))
+                    .color(p.warning),
+                );
+                if super::danger_button(ui, "Remove agent", p).clicked() {
+                    state.confirm_uninstall = false;
+                    let conn = conn.clone();
+                    state.busy = Some((
+                        "Removing the agent…",
+                        Task::spawn(&ctx, async move { observe::uninstall(conn).await }),
+                    ));
+                }
+                if super::tool_button(ui, "Cancel", p).clicked() {
+                    state.confirm_uninstall = false;
+                }
+            });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Filter traffic").semibold().color(p.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Type to search · Ctrl+Space for suggestions")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            });
+        });
         query_bar(ui, state, p);
     });
     // With the line gap the ui adds after it, this makes the block's gap below one `space::M`.
@@ -570,6 +622,7 @@ fn query_field(
     text: &mut String,
     width: f32,
     id: egui::Id,
+    completion_open: bool,
     p: &Palette,
 ) -> (egui::text_edit::TextEditOutput, egui::Rect) {
     let frame = egui::Frame::new()
@@ -586,11 +639,14 @@ fn query_field(
                 let clear = 16.0 + space::S;
                 let out = egui::TextEdit::singleline(text)
                     .id(id)
+                    .event_filter(egui::EventFilter {
+                        tab: completion_open,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: completion_open,
+                    })
                     .font(egui::TextStyle::Monospace)
-                    .hint_text(
-                        RichText::new("Query the traffic: status:>=500 dst:payments latency:>250ms -path:/health*")
-                            .color(p.muted),
-                    )
+                    .hint_text(RichText::new("Query the traffic… e.g. status:5xx dst:checkout").color(p.muted))
                     .frame(egui::Frame::NONE)
                     .desired_width((ui.available_width() - clear).max(40.0))
                     .show(ui);
@@ -625,6 +681,9 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
         .suggest_area
         .zip(ctx.input(|i| i.pointer.hover_pos()))
         .is_some_and(|(area, pos)| area.contains(pos));
+    if focused && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) {
+        state.suggest_closed = None;
+    }
     let closed = state
         .suggest_closed
         .as_ref()
@@ -636,7 +695,9 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
         });
     }
     let count = suggestions.items.len();
-    if state.suggest_pick.is_some_and(|i| i >= count) {
+    if count > 0 && state.suggest_pick.is_none_or(|i| i >= count) {
+        state.suggest_pick = Some(0);
+    } else if count == 0 {
         state.suggest_pick = None;
     }
     let mut accept = None;
@@ -670,7 +731,14 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
         // Right to left: the button sits against the edge, and the field takes what is left.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             syntax_help(ui, &mut example, p);
-            let (out, rect) = query_field(ui, &mut state.query, ui.available_width().max(200.0), id, p);
+            let (out, rect) = query_field(
+                ui,
+                &mut state.query,
+                ui.available_width().max(200.0),
+                id,
+                !suggestions.items.is_empty(),
+                p,
+            );
             field_rect = rect;
             if out.response.has_focus()
                 && let Some(range) = out.cursor_range
@@ -683,14 +751,16 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
     // The list of suggestions, under the field.
     state.suggest_area = None;
     let mut clicked = None;
-    if count > 0 {
+    if !suggestions.items.is_empty() {
         let list = egui::Area::new(id.with("suggestions"))
             .order(egui::Order::Foreground)
             .fixed_pos(field_rect.left_bottom() + egui::vec2(0.0, space::XS))
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width((field_rect.width() * 0.6).min(520.0));
+                    ui.set_width(field_rect.width().min(620.0));
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new("Suggestions").size(11.0).color(p.muted));
+                    ui.add_space(space::XS);
                     for (i, item) in suggestions.items.iter().enumerate() {
                         let (rect, response) =
                             ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
@@ -715,7 +785,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
                             p.text,
                         );
                         if !item.help.is_empty() {
-                            ui.painter().text(
+                            ui.painter().with_clip_rect(rect.shrink(space::XS)).text(
                                 egui::pos2(rect.left() + space::S + width + space::M, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 &item.help,
@@ -727,6 +797,13 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
                             clicked = Some(i);
                         }
                     }
+                    ui.add_space(space::S);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("↑ ↓ navigate    Enter / Tab insert    Esc dismiss")
+                            .size(11.0)
+                            .color(p.muted),
+                    );
                 });
             });
         state.suggest_area = Some(list.response.rect);
@@ -774,6 +851,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
+        ui.label(RichText::new("Quick filters").size(12.0).color(p.muted));
         for (label, term) in CHIPS {
             let on = term_position(&state.query, term).is_some();
             if chip(ui, label, on, p).on_hover_text(term).clicked() {
@@ -824,7 +902,7 @@ fn chip(ui: &mut egui::Ui, label: &str, on: bool, p: &Palette) -> egui::Response
 
 /// The Syntax button and the list of what a query can say. Clicking an example uses it.
 fn syntax_help(ui: &mut egui::Ui, example: &mut Option<String>, p: &Palette) {
-    let button = ui.add(super::Button::new("Syntax", p));
+    let button = ui.add(super::Button::new("Syntax", p).min_width(HEADER_ACTION_WIDTH));
     egui::Popup::menu(&button).width(600.0).show(|ui| {
         egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
             let note = |ui: &mut egui::Ui, text: &str| {
@@ -892,9 +970,12 @@ fn poll(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Connection>, a
             Ok(()) => {
                 actions.push(Action::Toast("Traffic agent removed".into(), false));
                 state.capture = None;
+                state.starting = None;
+                state.want_start = false;
                 state.recording = None;
                 state.selected = None;
                 state.shown = None;
+                state.removing = Some(Instant::now());
             }
             Err(err) => actions.push(Action::Toast(
                 format!("{} failed: {err:#}", if installing { "Install" } else { "Uninstall" }),
@@ -974,6 +1055,10 @@ fn session_line(ui: &mut egui::Ui, state: &mut NetworkState, ctx: &egui::Context
             if super::mini_close(ui, "Capture all traffic again", p) {
                 state.scope = None;
                 state.capture = None;
+                // A capture still starting was asked for this scope: left to finish, it would
+                // capture for the scope with nothing on the page saying so.
+                state.starting = None;
+                state.want_start = false;
                 state.shown = None;
                 state.selected = None;
             }
@@ -1158,12 +1243,18 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
     let ctx = ui.ctx().clone();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
+        let compact = ui.available_width() < 800.0;
+        ui.label(RichText::new("Capture session").semibold().color(p.text));
+        let capturing = state.capture.is_some();
+        super::pill(
+            ui,
+            if capturing { "Live" } else { "Paused" },
+            if capturing { p.ok } else { p.muted },
+            p,
+        );
         let ready = status.settled();
         let (color, text) = if ready {
-            (
-                p.ok,
-                format!("Agent ready on {} node{}", status.ready, plural(status.ready)),
-            )
+            (p.ok, format!("{} agent{} ready", status.ready, plural(status.ready)))
         } else {
             (
                 p.pending,
@@ -1177,85 +1268,72 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
         if status.mesh {
             hover.push_str(" · reading inside mesh pods");
         }
-        super::pill(ui, &text, color, p).on_hover_text(hover);
-
-        if state.capture.is_some() {
-            if ui
-                .add(super::Button::new("Stop capture", p).icon(super::Icon::Close))
-                .clicked()
-            {
-                state.capture = None;
-                state.selected = None;
-                state.shown = None;
-            }
-        } else {
-            let starting = state.starting.is_some();
-            let label = if starting { "Starting…" } else { "Start capture" };
-            if ui
-                .add_enabled(
-                    !starting && status.ready > 0,
-                    super::Button::new(label, p).primary().icon(super::Icon::Pulse),
-                )
-                .on_disabled_hover_text("Wait for an agent to become ready")
-                .clicked()
-            {
-                start_capture(state, &ctx, conn);
-            }
-        }
-        if let Some(capture) = &state.capture
-            && super::tool_button(ui, "Clear", p).clicked()
-        {
-            capture.feed.lock().unwrap().clear();
-            state.selected = None;
-        }
-
-        if state.recording.is_some() {
-            if super::tool_button(ui, "Stop pcap", p).clicked() {
-                state.recording = None;
-            }
-        } else {
-            let busy = state.rec_pick.is_some() || state.rec_start.is_some();
-            if ui
-                .add_enabled(!busy && status.ready > 0, super::Button::new("pcap", p))
-                .on_hover_text("Record the packets to a file you can open in Wireshark")
-                .clicked()
-            {
-                let name = format!("kaleido-{}.pcap", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
-                state.rec_pick = Some(Task::spawn(&ctx, async move {
-                    let picked = rfd::AsyncFileDialog::new()
-                        .set_title("Record packets to")
-                        .set_file_name(name)
-                        .add_filter("Packet capture", &["pcap"])
-                        .save_file()
-                        .await;
-                    Ok(picked.map(|file| file.path().to_path_buf()))
-                }));
-            }
+        if !compact {
+            super::pill(ui, &text, color, p).on_hover_text(hover);
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if state.confirm_uninstall {
-                if super::danger_button(ui, "Remove agent", p).clicked() {
-                    state.confirm_uninstall = false;
-                    let conn = conn.clone();
-                    state.busy = Some((
-                        "Removing the agent…",
-                        Task::spawn(&ctx, async move { observe::uninstall(conn).await }),
-                    ));
-                }
-                if super::tool_button(ui, "Cancel", p).clicked() {
-                    state.confirm_uninstall = false;
-                }
-                ui.label(
-                    RichText::new(format!("Deletes the {NAMESPACE} namespace:"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-            } else if super::tool_button(ui, "Uninstall", p)
+            if ui
+                .add(super::Button::new("Uninstall", p).min_width(HEADER_ACTION_WIDTH))
                 .on_hover_text(format!("Remove the agent by deleting the {NAMESPACE} namespace"))
                 .clicked()
             {
-                state.confirm_uninstall = true;
+                state.confirm_uninstall = !state.confirm_uninstall;
+            }
+            ui.add_space(space::M);
+            if state.recording.is_some() {
+                if super::tool_button(ui, "Stop pcap", p).clicked() {
+                    state.recording = None;
+                }
+            } else {
+                let busy = state.rec_pick.is_some() || state.rec_start.is_some();
+                if ui
+                    .add_enabled(!busy && status.ready > 0, super::Button::new("pcap", p))
+                    .on_hover_text("Record the packets to a file you can open in Wireshark")
+                    .clicked()
+                {
+                    let name = format!("kaleido-{}.pcap", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
+                    state.rec_pick = Some(Task::spawn(&ctx, async move {
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Record packets to")
+                            .set_file_name(name)
+                            .add_filter("Packet capture", &["pcap"])
+                            .save_file()
+                            .await;
+                        Ok(picked.map(|file| file.path().to_path_buf()))
+                    }));
+                }
+            }
+
+            if let Some(capture) = &state.capture
+                && super::tool_button(ui, "Clear", p).clicked()
+            {
+                capture.feed.lock().unwrap().clear();
+                state.selected = None;
+            }
+
+            if state.capture.is_some() {
+                if ui
+                    .add(super::Button::new("Stop capture", p).icon(super::Icon::Close))
+                    .clicked()
+                {
+                    state.capture = None;
+                    state.selected = None;
+                    state.shown = None;
+                }
+            } else {
+                let starting = state.starting.is_some();
+                let label = if starting { "Starting…" } else { "Start capture" };
+                if ui
+                    .add_enabled(
+                        !starting && status.ready > 0,
+                        super::Button::new(label, p).primary().icon(super::Icon::Pulse),
+                    )
+                    .on_disabled_hover_text("Wait for an agent to become ready")
+                    .clicked()
+                {
+                    start_capture(state, &ctx, conn);
+                }
             }
         });
     });
@@ -1284,34 +1362,46 @@ fn node_notes(
         line.push_str(&format!(" · {lagged} dropped (too fast to keep up)"));
     }
     ui.label(RichText::new(line).size(12.0).color(p.muted));
-    // What each agent said about itself; the same for every node is said once.
-    let mut said: Vec<(&String, Vec<&String>)> = Vec::new();
-    let nodes_total = notes
-        .keys()
-        .map(|(n, _)| n)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    for ((node, _), note) in notes {
-        match said.iter_mut().find(|(n, _)| *n == note) {
-            Some((_, nodes)) => nodes.push(node),
-            None => said.push((note, vec![node])),
-        }
-    }
-    for (note, on) in said {
-        let text = if on.len() == nodes_total {
-            note.clone()
+    if !notes.is_empty() {
+        let attention = notes.values().any(|note| note.contains("is off"));
+        egui::CollapsingHeader::new(if attention {
+            "Agent details · attention needed"
         } else {
-            format!("{note} (on {} of {} nodes)", on.len(), nodes_total)
-        };
-        let bad = text.contains("is off");
-        ui.add(
-            egui::Label::new(
-                RichText::new(text)
-                    .size(12.0)
-                    .color(if bad { p.warning } else { p.muted }),
-            )
-            .wrap(),
-        );
+            "Agent details"
+        })
+        .default_open(attention)
+        .id_salt("traffic-agent-details")
+        .show(ui, |ui| {
+            // What each agent said about itself; the same for every node is said once.
+            let mut said: Vec<(&String, Vec<&String>)> = Vec::new();
+            let nodes_total = notes
+                .keys()
+                .map(|(n, _)| n)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            for ((node, _), note) in notes {
+                match said.iter_mut().find(|(n, _)| *n == note) {
+                    Some((_, nodes)) => nodes.push(node),
+                    None => said.push((note, vec![node])),
+                }
+            }
+            for (note, on) in said {
+                let text = if on.len() == nodes_total {
+                    note.clone()
+                } else {
+                    format!("{note} (on {} of {} nodes)", on.len(), nodes_total)
+                };
+                let bad = text.contains("is off");
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text)
+                            .size(12.0)
+                            .color(if bad { p.warning } else { p.muted }),
+                    )
+                    .wrap(),
+                );
+            }
+        });
     }
     for (node, state) in nodes {
         if let NodeState::Failed(why) = state {

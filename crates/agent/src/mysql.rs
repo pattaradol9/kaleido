@@ -77,7 +77,7 @@ fn lenenc(b: &[u8]) -> Option<(u64, usize)> {
         n @ 0..=250 => Some((u64::from(n), 1)),
         0xfc => Some((u64::from(u16::from_le_bytes([*b.get(1)?, *b.get(2)?])), 3)),
         0xfd => Some((
-            u64::from(b[1]) | u64::from(*b.get(2)?) << 8 | u64::from(*b.get(3)?) << 16,
+            u64::from(*b.get(1)?) | u64::from(*b.get(2)?) << 8 | u64::from(*b.get(3)?) << 16,
             4,
         )),
         0xfe => {
@@ -337,7 +337,11 @@ impl Mysql {
             // Something we have no command for (the reply to one sent before the capture began).
             return;
         }
-        let first = p.first().copied().unwrap_or(0);
+        // No reply is an empty packet: the framing is lost, and reading on would only misreport.
+        let Some(&first) = p.first() else {
+            self.dead = true;
+            return;
+        };
         match &mut self.reply {
             Reply::First => match first {
                 0x00 => {
@@ -369,7 +373,7 @@ impl Mysql {
                             self.reply = Reply::Skip(skip, id);
                         }
                     } else {
-                        let affected = lenenc(&p[1..]).map_or(0, |(n, _)| n);
+                        let affected = p.get(1..).and_then(lenenc).map_or(0, |(n, _)| n);
                         let result = if affected == 0 {
                             "OK".to_string()
                         } else {
@@ -728,6 +732,36 @@ mod tests {
         m.feed(true, &pkt(0, &[0x19, 9, 0, 0, 0]), 5); // close statement
         m.feed(true, &query("SELECT 1"), 6);
         assert_eq!(m.feed(false, &result_set(1), 7)[0].operation, "SELECT");
+    }
+
+    #[test]
+    fn packets_cut_short_or_empty_never_panic() {
+        // Each length prefix with the bytes after it missing.
+        for cut in [
+            &[0xfc][..],
+            &[0xfc, 1],
+            &[0xfd],
+            &[0xfd, 1],
+            &[0xfd, 1, 2],
+            &[0xfe, 1, 2, 3],
+        ] {
+            assert_eq!(lenenc(cut), None, "{cut:?}");
+        }
+        assert_eq!(lenenc(&[0xfd, 1, 2, 3]), Some((0x03_02_01, 4)));
+
+        // An OK whose row count is cut off still answers its command.
+        let mut m = opened(CAPS);
+        m.feed(true, &query("UPDATE t SET a = 1"), 10);
+        assert_eq!(m.feed(false, &pkt(1, &[0, 0xfd]), 20)[0].result, "OK");
+        // An empty packet where a reply should be is not a reply: the connection is let go.
+        m.feed(true, &query("SELECT 1"), 30);
+        assert!(m.feed(false, &pkt(1, &[]), 40).is_empty());
+        assert!(m.is_dead());
+
+        // A query whose attribute count is cut off (the client's side).
+        let mut m = opened(CAPS | CLIENT_QUERY_ATTRIBUTES);
+        m.feed(true, &pkt(0, &[0x03, 0xfd]), 50);
+        assert!(m.is_dead());
     }
 
     #[test]

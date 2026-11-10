@@ -370,7 +370,7 @@ pub fn show(
                             .windows(2)
                             .map(|w| distance_to_segment(ptr, w[0], w[1]))
                             .fold(f32::MAX, f32::min);
-                        if near < 7.0 {
+                        if near < 7.0 && hovered.is_none_or(|(_, best)| near < best) {
                             hovered = Some((i, near));
                         }
                     }

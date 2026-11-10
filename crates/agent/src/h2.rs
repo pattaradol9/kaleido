@@ -388,14 +388,19 @@ impl H2Flow {
                 .collect()
         };
         let mut request_headers = shown(s.req.headers.clone(), self.redact);
-        if let Some(authority) = authority {
-            request_headers.insert(0, ("host".into(), authority));
+        if let Some(authority) = &authority {
+            request_headers.insert(0, ("host".into(), authority.clone()));
         }
+        // The call itself goes into the id, as for HTTP/1: stream numbers start again with every
+        // connection, and a client's port is soon used for another one.
         let id = fnv(&[
             b"h2",
             &ip_bytes(self.client.0),
             &self.client.1.to_be_bytes(),
             &stream.to_be_bytes(),
+            method.as_bytes(),
+            path.as_bytes(),
+            authority.as_deref().unwrap_or("").as_bytes(),
         ]);
         Some(HttpExchange {
             id,

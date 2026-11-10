@@ -86,6 +86,9 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
                     actions.push(Action::OpenUrl(release.page.clone()));
                 }
             });
+            if let Some(asset) = &release.archive {
+                muted(ui, &asset.name, p);
+            }
         }
         State::Downloading(release, _) => {
             let name = release.archive.as_ref().map_or("the update", |a| a.name.as_str());
@@ -122,9 +125,21 @@ fn status(ui: &mut egui::Ui, state: &State, p: &Palette, actions: &mut Vec<Actio
             ui.add_space(space::XS);
             ui.add(egui::Label::new(RichText::new(format!("Saved to {}", path.display())).color(p.muted)).wrap());
             ui.add_space(space::XS);
-            muted(ui, "Install it the way you installed Kaleido, then restart the app.", p);
+            if path.extension().is_some_and(|ext| ext == "dmg") {
+                muted(
+                    ui,
+                    "Open the installer, quit Kaleido, then drag Kaleido into Applications to replace it.",
+                    p,
+                );
+            } else {
+                muted(ui, "Install it the way you installed Kaleido, then restart the app.", p);
+            }
             ui.add_space(space::S);
             ui.horizontal(|ui| {
+                if path.extension().is_some_and(|ext| ext == "dmg") && primary_button(ui, "Open installer", p).clicked()
+                {
+                    actions.push(Action::OpenUrl(path.display().to_string()));
+                }
                 if primary_button(ui, "Show in folder", p).clicked() {
                     actions.push(Action::OpenUrl(dir));
                 }

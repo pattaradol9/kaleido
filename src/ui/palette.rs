@@ -171,6 +171,9 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
                 |area, ui| {
                     area.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = space::XXS;
+                        // A pointer left resting on the list must not take the selection back from
+                        // the arrow keys on every frame.
+                        let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
                         for (i, item) in filtered.iter().enumerate().take(200) {
                             let selected = i == state.selected;
                             let (rect, r) =
@@ -198,7 +201,7 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
                             if selected {
                                 r.scroll_to_me(None);
                             }
-                            if r.hovered() && !selected {
+                            if r.hovered() && !selected && pointer_moved {
                                 state.selected = i;
                             }
                             if r.clicked() {

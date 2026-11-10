@@ -294,6 +294,15 @@ pub struct Toast {
     pub at: Instant,
 }
 
+/// A cluster-changing operation under way; a toast says how it ended.
+struct PendingOp {
+    label: String,
+    task: Task<String>,
+    /// The cluster whose Helm releases the operation changes. Its list is read again once the
+    /// operation has ended: read while helm still runs, it would show the release as it was.
+    helm: Option<String>,
+}
+
 pub struct App {
     pub settings: Settings,
     pub catalog: Catalog,
@@ -308,7 +317,7 @@ pub struct App {
     pub istioctl_setup: ui::prefs::IstioctlSetup,
     pub forwards: Vec<Forward>,
     pending_forwards: Vec<(Task<Forward>, bool)>,
-    ops: Vec<(String, Task<String>)>,
+    ops: Vec<PendingOp>,
     pub catalog_view: ui::catalog::CatalogView,
     pub command_palette: Option<ui::palette::PaletteState>,
     /// Theme shown while the palette highlights a theme entry; reverted if the palette is dismissed.
@@ -644,11 +653,8 @@ impl App {
         {
             view.parked.retain(|_, (obj, _)| !objs.contains(obj));
         }
-        if matches!(op, Op::HelmUninstall { .. } | Op::HelmRollback { .. })
-            && let Some(view) = self.active_view()
-        {
-            view.helm.refresh_after_op = true;
-        }
+        let helm_cluster =
+            matches!(op, Op::HelmUninstall { .. } | Op::HelmRollback { .. }).then(|| conn.entry.id.clone());
         let (label, task): (String, Task<String>) = match op {
             Op::Delete(objs) => {
                 let label = if objs.len() == 1 {
@@ -759,7 +765,11 @@ impl App {
                 }),
             ),
         };
-        self.ops.push((label, task));
+        self.ops.push(PendingOp {
+            label,
+            task,
+            helm: helm_cluster,
+        });
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
@@ -1019,19 +1029,29 @@ impl App {
             }
         }
 
+        // The check made at launch, and any made since: without this the top bar would only learn
+        // of an update once About or Preferences had been opened.
+        self.update.poll();
+
         let mut finished = Vec::new();
-        self.ops.retain(|(label, task)| match task.take() {
+        self.ops.retain_mut(|op| match op.task.take() {
             Some(result) => {
-                finished.push(match result {
+                let label = &op.label;
+                let toast = match result {
                     Ok(msg) => (format!("{label}: {msg}"), false),
                     Err(err) => (format!("{label} failed: {err:#}"), true),
-                });
+                };
+                finished.push((toast, op.helm.take()));
                 false
             }
             None => true,
         });
-        for (text, error) in finished {
+        for ((text, error), helm) in finished {
             self.toast(text, error);
+            // Also after a failure: helm may have changed part of the release before it gave up.
+            if let Some(view) = helm.and_then(|id| self.clusters.get_mut(&id)) {
+                view.helm.op_finished();
+            }
         }
 
         let mut started = Vec::new();

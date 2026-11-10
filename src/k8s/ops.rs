@@ -116,11 +116,16 @@ pub async fn drain(conn: Arc<Connection>, node: String) -> Result<usize> {
         let (Some(ns), Some(name)) = (pod.metadata.namespace, pod.metadata.name) else {
             continue;
         };
-        Api::<Pod>::namespaced(conn.client.clone(), &ns)
+        let eviction = Api::<Pod>::namespaced(conn.client.clone(), &ns)
             .evict(&name, &EvictParams::default())
-            .await
-            .with_context(|| format!("evicting {ns}/{name}"))?;
-        evicted += 1;
+            .await;
+        match eviction {
+            Ok(_) => evicted += 1,
+            // Gone since the list was read (its Job finished, someone deleted it): nothing is
+            // left of it to evict, and the rest of the node still has to be drained.
+            Err(kube::Error::Api(status)) if status.is_not_found() => {}
+            Err(err) => return Err(err).with_context(|| format!("evicting {ns}/{name}")),
+        }
     }
     Ok(evicted)
 }

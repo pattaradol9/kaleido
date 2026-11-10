@@ -60,15 +60,14 @@ fn crd_for(conn: &Connection, key: &str) -> Option<Arc<DynamicObject>> {
         .find(|crd| kind_key(util::str_at(crd, "/spec/group"), util::str_at(crd, "/spec/names/kind")) == key)
 }
 
-fn is_builtin(key: &str) -> bool {
-    let group = key.split_once('.').map(|(_, g)| g).unwrap_or("");
-    group.is_empty() || !group.contains('.') || group.ends_with(".k8s.io") || key == CRD_KEY
-}
-
 fn build(conn: &Connection, key: &str, view: &ClusterView, sort: (usize, bool), cache_key: CacheKey) -> RowCache {
     let info = conn.resource(key);
     let namespaced = info.is_some_and(|i| i.namespaced);
-    let crd = if is_builtin(key) { None } else { crd_for(conn, key) };
+    let crd = if columns::has_own_columns(key) {
+        None
+    } else {
+        crd_for(conn, key)
+    };
     let cols = columns::columns_for(key, namespaced, crd.as_deref());
     let metrics = conn.metrics.read().unwrap();
     let ctx = Ctx { metrics: &metrics };
@@ -262,9 +261,21 @@ pub fn show(
                     .iter()
                     .map(|(ns, name)| ObjRef::new(key, ns, name))
                     .collect();
+                // Several objects are listed in the dialog. One is named in its text, as it may be
+                // a row the search or the namespace filter has since taken out of view.
+                let (title, message) = match objs.as_slice() {
+                    [one] => (
+                        format!("Delete {}?", one.key.split('.').next().unwrap_or("object")),
+                        format!("{} will be deleted. This cannot be undone.", one.label()),
+                    ),
+                    _ => (
+                        format!("Delete {n} {}?", kinds::title_for(key)),
+                        "They are removed from the cluster. This can't be undone.".to_string(),
+                    ),
+                };
                 actions.push(Action::Confirm {
-                    title: format!("Delete {n} {}?", kinds::title_for(key)),
-                    message: "They are removed from the cluster. This can't be undone.".into(),
+                    title,
+                    message,
                     op: Op::Delete(objs),
                 });
             }

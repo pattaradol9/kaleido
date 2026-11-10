@@ -240,35 +240,48 @@ impl Form {
 
 impl ContainerForm {
     /// The container spec `c` with this form's values written over it; every other field is kept.
-    fn apply(&self, mut c: Value) -> Value {
+    fn apply(&self, base: &Self, mut c: Value) -> Value {
         let Some(spec) = c.as_object_mut() else { return c };
-        spec.insert("image".into(), json!(self.image.trim()));
-        let env: Vec<Value> = self
-            .env
-            .iter()
-            .filter(|e| !e.name.trim().is_empty())
-            .map(|e| match &e.from {
-                Some(from) => json!({"name": e.name.trim(), "valueFrom": from}),
-                None => json!({"name": e.name.trim(), "value": e.value}),
-            })
-            .collect();
-        if env.is_empty() {
-            spec.remove("env");
-        } else {
-            spec.insert("env".into(), Value::Array(env));
+        if self.image != base.image {
+            spec.insert("image".into(), json!(self.image.trim()));
+        }
+        if self.env != base.env {
+            let env: Vec<Value> = self
+                .env
+                .iter()
+                .filter(|e| !e.name.trim().is_empty())
+                .map(|e| match &e.from {
+                    Some(from) => json!({"name": e.name.trim(), "valueFrom": from}),
+                    None => json!({"name": e.name.trim(), "value": e.value}),
+                })
+                .collect();
+            if env.is_empty() {
+                spec.remove("env");
+            } else {
+                spec.insert("env".into(), Value::Array(env));
+            }
         }
         let mut resources = spec
             .get("resources")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        for (field, values) in [("requests", &self.requests), ("limits", &self.limits)] {
+        for (field, values, original) in [
+            ("requests", &self.requests, &base.requests),
+            ("limits", &self.limits, &base.limits),
+        ] {
             let mut map: Map<String, Value> = resources
                 .get(field)
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            for (name, value) in [("cpu", &values.cpu), ("memory", &values.memory)] {
+            for (name, value, old) in [
+                ("cpu", &values.cpu, &original.cpu),
+                ("memory", &values.memory, &original.memory),
+            ] {
+                if value == old {
+                    continue;
+                }
                 match value.trim() {
                     "" => map.remove(name),
                     v => map.insert(name.into(), json!(v)),
@@ -435,7 +448,10 @@ impl Editor {
                 .iter()
                 .map(
                     |c| match self.form.containers.iter().find(|f| f.name == vstr(c, "/name")) {
-                        Some(form) => form.apply(c.clone()),
+                        Some(form) => match self.base.containers.iter().find(|b| b.name == form.name) {
+                            Some(base) => form.apply(base, c.clone()),
+                            None => c.clone(),
+                        },
                         None => c.clone(),
                     },
                 )
@@ -1080,5 +1096,30 @@ mod tests {
         editor.form.containers[0].image = "nginx:2".into();
         newer.data["spec"]["replicas"] = json!(6);
         assert!(editor.sync(&newer), "edits must survive a change on the cluster");
+    }
+
+    #[test]
+    fn editing_one_field_keeps_other_fields_changed_in_the_cluster() {
+        let mut obj = deployment();
+        obj.data["spec"]["template"]["spec"]["containers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "sidecar", "image": "proxy:1"}));
+        let mut editor = Editor::new("Deployment.apps", &obj);
+        editor.form.containers[0].limits.memory = "256Mi".into();
+        let mut newer = obj.clone();
+        let containers = &mut newer.data["spec"]["template"]["spec"]["containers"];
+        containers[0]["image"] = json!("nginx:2");
+        containers[0]["env"][0]["value"] = json!("staging");
+        containers[0]["resources"]["requests"]["cpu"] = json!("200m");
+        containers[1]["image"] = json!("proxy:2");
+        assert!(editor.sync(&newer));
+        let patch = editor.patch(&newer);
+        let patched = &patch["spec"]["template"]["spec"]["containers"];
+        assert_eq!(patched[0]["image"], "nginx:2");
+        assert_eq!(patched[0]["env"][0]["value"], "staging");
+        assert_eq!(patched[0]["resources"]["requests"]["cpu"], "200m");
+        assert_eq!(patched[0]["resources"]["limits"]["memory"], "256Mi");
+        assert_eq!(patched[1]["image"], "proxy:2");
     }
 }

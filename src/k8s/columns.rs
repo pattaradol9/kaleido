@@ -676,9 +676,22 @@ pub fn json_path(root: &Value, path: &str) -> Option<Value> {
     let mut rest = path.trim_start_matches('$');
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix('.') {
-            let end = r.find(['.', '[']).unwrap_or(r.len());
-            let field = &r[..end];
-            current = current.iter().filter_map(|v| v.get(field).cloned()).collect();
+            // A backslash keeps the next character in the name, which is how a label or annotation
+            // is reached: `.metadata.labels.topology\.kubernetes\.io/zone`.
+            let mut field = String::new();
+            let mut end = r.len();
+            let mut chars = r.char_indices();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => field.extend(chars.next().map(|(_, escaped)| escaped)),
+                    '.' | '[' => {
+                        end = i;
+                        break;
+                    }
+                    _ => field.push(c),
+                }
+            }
+            current = current.iter().filter_map(|v| v.get(field.as_str()).cloned()).collect();
             rest = &r[end..];
         } else {
             let r = rest.strip_prefix('[')?;
@@ -698,6 +711,12 @@ pub fn json_path(root: &Value, path: &str) -> Option<Value> {
                     .iter()
                     .flat_map(|v| v.as_array().cloned().unwrap_or_default())
                     .collect();
+            } else if let Some(key) = ['\'', '"']
+                .into_iter()
+                .find_map(|quote| inner.strip_prefix(quote)?.strip_suffix(quote))
+            {
+                // `['a.b/c']`, the other way to name a field with dots in it.
+                current = current.iter().filter_map(|v| v.get(key).cloned()).collect();
             } else {
                 let index: usize = inner.parse().ok()?;
                 current = current.iter().filter_map(|v| v.get(index).cloned()).collect();
@@ -711,6 +730,13 @@ pub fn json_path(root: &Value, path: &str) -> Option<Value> {
             current.iter().map(|v| scalar(Some(v))).collect::<Vec<_>>().join(", "),
         )),
     }
+}
+
+/// Whether the kind has columns of its own here besides Name, Namespace and Age. One that has none
+/// is listed with the printer columns of its CRD, when it is a custom resource: going by the API
+/// group instead would take the Gateway API and the other CRDs under `k8s.io` for built-in kinds.
+pub fn has_own_columns(key: &str) -> bool {
+    !kind_columns(key).is_empty() || status_column(key).is_some()
 }
 
 /// Full column set for a list: Name, Namespace (when namespaced), kind columns, Age, Status.
@@ -769,6 +795,37 @@ mod tests {
         assert_eq!(json_path(&v, ".spec.items[1].name"), Some(json!("b")));
         assert_eq!(json_path(&v, ".spec.items[*].name"), Some(json!("a, b")));
         assert_eq!(json_path(&v, ".missing"), None);
+    }
+
+    #[test]
+    fn json_path_reaches_names_with_dots_in_them() {
+        let v = json!({"metadata": {"labels": {"topology.kubernetes.io/zone": "eu-1a", "app": "web"}}});
+        assert_eq!(
+            json_path(&v, r".metadata.labels.topology\.kubernetes\.io/zone"),
+            Some(json!("eu-1a"))
+        );
+        assert_eq!(
+            json_path(&v, "{.metadata.labels['topology.kubernetes.io/zone']}"),
+            Some(json!("eu-1a"))
+        );
+        assert_eq!(json_path(&v, r#".metadata["labels"].app"#), Some(json!("web")));
+        // A trailing backslash escapes nothing and must not panic.
+        assert_eq!(json_path(&v, ".metadata.labels.app\\"), Some(json!("web")));
+    }
+
+    #[test]
+    fn custom_resources_under_k8s_io_are_not_taken_for_built_in_kinds() {
+        assert!(has_own_columns("Pod"));
+        assert!(has_own_columns("Service"));
+        assert!(has_own_columns(crate::k8s::kinds::CRD_KEY));
+        for key in [
+            "HTTPRoute.gateway.networking.k8s.io",
+            "VerticalPodAutoscaler.autoscaling.k8s.io",
+            "VolumeSnapshot.snapshot.storage.k8s.io",
+            "VirtualService.networking.istio.io",
+        ] {
+            assert!(!has_own_columns(key), "{key} must get its CRD's printer columns");
+        }
     }
 
     #[test]

@@ -637,8 +637,12 @@ fn deployment_schema() -> std::sync::Arc<serde_json::Value> {
 
 #[test]
 fn edit_tab_shows_the_type_of_the_object() {
-    kaleido::k8s::schema::remember("apps/v1", Some(deployment_schema()));
     let mut h = harness(1440.0, 900.0);
+    demo_view_mut_ref(&h)
+        .conn()
+        .unwrap()
+        .schemas
+        .remember("apps/v1", Some(deployment_schema()));
     let view = h
         .state_mut()
         .clusters
@@ -683,8 +687,12 @@ fn pod_schema() -> std::sync::Arc<serde_json::Value> {
 fn create_tab_completes_field_names() {
     // The editor fetches schemas on the runtime, so the typing steps run inside it too.
     let _runtime = runtime().enter();
-    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
+    demo_view_mut_ref(&h)
+        .conn()
+        .unwrap()
+        .schemas
+        .remember("v1", Some(pod_schema()));
     let view = h
         .state_mut()
         .clusters
@@ -703,8 +711,12 @@ fn create_tab_completes_field_names() {
 #[test]
 fn enter_takes_the_completion_and_then_indents() {
     let _runtime = runtime().enter();
-    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
+    demo_view_mut_ref(&h)
+        .conn()
+        .unwrap()
+        .schemas
+        .remember("v1", Some(pod_schema()));
     let view = h
         .state_mut()
         .clusters
@@ -738,8 +750,12 @@ fn enter_takes_the_completion_and_then_indents() {
 #[test]
 fn tab_indents_in_the_editor() {
     let _runtime = runtime().enter();
-    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
+    demo_view_mut_ref(&h)
+        .conn()
+        .unwrap()
+        .schemas
+        .remember("v1", Some(pod_schema()));
     let view = h
         .state_mut()
         .clusters
@@ -761,8 +777,12 @@ fn tab_indents_in_the_editor() {
 #[test]
 fn shift_tab_outdents_the_line() {
     let _runtime = runtime().enter();
-    kaleido::k8s::schema::remember("v1", Some(pod_schema()));
     let mut h = harness(1440.0, 900.0);
+    demo_view_mut_ref(&h)
+        .conn()
+        .unwrap()
+        .schemas
+        .remember("v1", Some(pod_schema()));
     let view = h
         .state_mut()
         .clusters
@@ -2014,4 +2034,59 @@ fn the_query_bar_suggests_fields_and_values_as_you_type() {
             .is_some(),
         "the capture's own names are suggested"
     );
+}
+
+#[test]
+fn traffic_header_actions_align_at_every_window_size() {
+    for width in [1024.0, 1440.0, 1920.0] {
+        let mut h = harness(width, 900.0);
+        go(&mut h, Page::Traffic);
+        let syntax = h.get_by_label("Syntax").rect();
+        let uninstall = h.get_by_label("Uninstall").rect();
+        assert!(
+            (syntax.width() - uninstall.width()).abs() < 0.1,
+            "unequal actions at {width}"
+        );
+        assert!(
+            (syntax.right() - uninstall.right()).abs() < 0.1,
+            "unaligned actions at {width}"
+        );
+        assert!(syntax.right() <= width && uninstall.right() <= width);
+        assert!(h.get_by_label("Stop capture").rect().left() > h.get_by_label("Capture session").rect().right());
+        assert!(h.query_by_label("Filter traffic").is_some());
+        h.get_by_label("Uninstall").click();
+        settle(&mut h);
+        assert!(h.get_by_label("Remove agent").rect().right() <= width);
+        h.get_by_label("Cancel").click();
+        settle(&mut h);
+        assert!(h.query_by_label("Remove agent").is_none());
+    }
+}
+
+#[test]
+fn traffic_header_query_completion_opens_on_focus_and_accepts_enter() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Traffic);
+    query_bar_node(&h).click();
+    settle(&mut h);
+    assert!(h.query_by_label("Suggestion status:").is_some());
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(demo_view_mut_ref(&h).network.query_text(), "status:");
+    query_bar_node(&h).type_text("4");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(demo_view_mut_ref(&h).network.query_text(), "status:4xx ");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.query_by_label("Suggestion method:").is_none());
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Space);
+    settle(&mut h);
+    assert!(h.query_by_label("Suggestion method:").is_some());
+    h.key_press(egui::Key::ArrowDown);
+    h.key_press(egui::Key::Tab);
+    settle(&mut h);
+    assert_eq!(demo_view_mut_ref(&h).network.query_text(), "status:4xx method:");
+    h.snapshot("traffic_header_autocomplete");
 }

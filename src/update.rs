@@ -18,6 +18,52 @@ pub const REPO: &str = "pattaradol9/kaleido";
 const TARGET: &str = env!("KALEIDO_TARGET");
 const USER_AGENT: &str = concat!("kaleido/", env!("CARGO_PKG_VERSION"));
 
+/// Prefer the native Apple Silicon package even when this copy is an Intel build under Rosetta.
+fn update_target() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        let translated = if cfg!(target_arch = "x86_64") {
+            unsafe extern "C" {
+                fn sysctlbyname(
+                    name: *const std::ffi::c_char,
+                    old: *mut std::ffi::c_void,
+                    len: *mut usize,
+                    new: *mut std::ffi::c_void,
+                    new_len: usize,
+                ) -> std::ffi::c_int;
+            }
+            let mut value: std::ffi::c_int = 0;
+            let mut len = std::mem::size_of_val(&value);
+            // Apple's documented Rosetta check. Older Intel systems do not have this key.
+            let result = unsafe {
+                sysctlbyname(
+                    c"sysctl.proc_translated".as_ptr(),
+                    (&mut value as *mut std::ffi::c_int).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            result == 0 && value == 1
+        } else {
+            false
+        };
+        native_update_target(TARGET, translated)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        native_update_target(TARGET, false)
+    }
+}
+
+fn native_update_target(build: &str, translated: bool) -> &str {
+    if build == "x86_64-apple-darwin" && translated {
+        "aarch64-apple-darwin"
+    } else {
+        build
+    }
+}
+
 /// An HTTP client that gives up on a stalled network instead of leaving the About dialog
 /// "Checking…" or "Downloading…" forever. `whole` bounds the entire exchange, body included.
 fn agent(whole: Duration) -> ureq::Agent {
@@ -150,6 +196,10 @@ fn fetch_latest() -> Result<Release> {
 
 /// Reads GitHub's `releases/latest` response.
 fn parse(text: &str) -> Result<Release> {
+    parse_for_target(text, update_target())
+}
+
+fn parse_for_target(text: &str, target: &str) -> Result<Release> {
     #[derive(Deserialize)]
     struct Json {
         tag_name: String,
@@ -164,18 +214,33 @@ fn parse(text: &str) -> Result<Release> {
         digest: Option<String>,
     }
 
-    let json: Json = serde_json::from_str(text).context("GitHub sent a release we can't read")?;
+    let mut json: Json = serde_json::from_str(text).context("GitHub sent a release we can't read")?;
     let version = Version::parse(json.tag_name.trim_start_matches('v'))
         .with_context(|| format!("the release tag {} isn't a version", json.tag_name))?;
-    let archive = json
-        .assets
-        .into_iter()
-        .find(|a| a.name.contains(TARGET) && (a.name.ends_with(".tar.gz") || a.name.ends_with(".zip")))
-        .map(|a| Asset {
-            name: a.name,
-            url: a.browser_download_url,
-            digest: a.digest,
-        });
+    // macOS users need an app bundle installer, rather than the bare executable in the tarball.
+    // Match full release names so another architecture or an unrelated asset cannot win by order.
+    let dmg_arch = match target {
+        "aarch64-apple-darwin" => Some("aarch64"),
+        "x86_64-apple-darwin" => Some("x64"),
+        _ => None,
+    };
+    let dmg = dmg_arch.and_then(|arch| {
+        json.assets
+            .iter()
+            .position(|a| a.name.eq_ignore_ascii_case(&format!("Kaleido_{version}_{arch}.dmg")))
+    });
+    let extension = if target.ends_with("windows-msvc") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let archive_name = format!("kaleido-{}-{target}.{extension}", json.tag_name);
+    let selected = dmg.or_else(|| json.assets.iter().position(|a| a.name == archive_name));
+    let archive = selected.map(|i| json.assets.swap_remove(i)).map(|a| Asset {
+        name: a.name,
+        url: a.browser_download_url,
+        digest: a.digest,
+    });
     Ok(Release {
         version,
         page: json.html_url,
@@ -208,6 +273,15 @@ fn fetch(asset: &Asset, dir: &Path) -> Result<PathBuf> {
         .context("the download was interrupted")
         .and_then(|_| file.sync_all().context("couldn't finish writing the download"));
     drop(file);
+    let copied = copied.and_then(|()| {
+        if let Some(digest) = &asset.digest {
+            let expected = digest
+                .strip_prefix("sha256:")
+                .context("unsupported download checksum")?;
+            verify_checksum(&part, expected)?;
+        }
+        Ok(())
+    });
     if let Err(err) = copied {
         // A partial file is of no use and would only collect in the Downloads folder.
         let _ = std::fs::remove_file(&part);
@@ -258,6 +332,13 @@ fn install_now(asset: &Asset) -> Result<PathBuf> {
 }
 
 fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
+    verify_checksum(archive, expected)?;
+
+    // Take the `kaleido` binary out of the tarball into a file next to the running one.
+    unpack_and_replace(archive, dir, exe)
+}
+
+fn verify_checksum(archive: &Path, expected: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(archive).context("couldn't read the download")?;
     let mut hasher = Sha256::new();
@@ -266,8 +347,10 @@ fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) ->
     if !actual.eq_ignore_ascii_case(expected) {
         anyhow::bail!("the download doesn't match GitHub's checksum, so it was thrown away");
     }
+    Ok(())
+}
 
-    // Take the `kaleido` binary out of the tarball into a file next to the running one.
+fn unpack_and_replace(archive: &Path, dir: &Path, exe: &Path) -> Result<PathBuf> {
     let staged = dir.join(".kaleido-update");
     let mut found = false;
     let file = std::fs::File::open(archive).context("couldn't read the download")?;
@@ -320,14 +403,20 @@ mod tests {
     use super::*;
 
     fn release_json(tag: &str) -> String {
+        let target = update_target();
+        let extension = if target.ends_with("windows-msvc") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
         format!(
             r#"{{
                 "tag_name": "{tag}",
                 "html_url": "https://github.com/{REPO}/releases/tag/{tag}",
                 "body": "Faster logs.",
                 "assets": [
-                    {{ "name": "kaleido-{tag}-x86_64-pc-windows-msvc.zip", "browser_download_url": "https://example.test/win" }},
-                    {{ "name": "kaleido-{tag}-{TARGET}.tar.gz", "browser_download_url": "https://example.test/mine" }}
+                    {{ "name": "kaleido-{tag}-unsupported-target.zip", "browser_download_url": "https://example.test/other" }},
+                    {{ "name": "kaleido-{tag}-{target}.{extension}", "browser_download_url": "https://example.test/mine" }}
                 ]
             }}"#
         )
@@ -344,7 +433,7 @@ mod tests {
 
     #[test]
     fn a_release_without_this_platform_has_no_archive() {
-        let text = release_json("v0.2.0").replace(TARGET, "riscv64gc-unknown-linux-gnu");
+        let text = release_json("v0.2.0").replace(update_target(), "riscv64gc-unknown-linux-gnu");
         assert!(parse(&text).unwrap().archive.is_none());
     }
 
@@ -358,6 +447,112 @@ mod tests {
     fn a_tag_that_is_not_a_version_is_an_error() {
         assert!(parse(&release_json("nightly")).is_err());
     }
+
+    fn packages(names: &[&str]) -> String {
+        serde_json::json!({
+            "tag_name": "v1.0.32", "html_url": "https://example.test/release", "body": null,
+            "assets": names.iter().map(|name| serde_json::json!({
+                "name": name, "browser_download_url": format!("https://example.test/{name}")
+            })).collect::<Vec<_>>()
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn mac_updates_pick_the_matching_dmg_regardless_of_asset_order() {
+        let mut names = [
+            "Kaleido_1.0.32_x64.dmg",
+            "kaleido-v1.0.32-aarch64-apple-darwin.tar.gz",
+            "Kaleido_1.0.32_aarch64.dmg",
+            "kaleido-v1.0.32-x86_64-apple-darwin.tar.gz",
+        ];
+        for _ in 0..names.len() {
+            for (target, expected) in [
+                ("aarch64-apple-darwin", "Kaleido_1.0.32_aarch64.dmg"),
+                ("x86_64-apple-darwin", "Kaleido_1.0.32_x64.dmg"),
+            ] {
+                assert_eq!(
+                    parse_for_target(&packages(&names), target)
+                        .unwrap()
+                        .archive
+                        .unwrap()
+                        .name,
+                    expected
+                );
+            }
+            names.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn rosetta_updates_migrate_to_apple_silicon() {
+        assert_eq!(
+            native_update_target("x86_64-apple-darwin", true),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            native_update_target("x86_64-apple-darwin", false),
+            "x86_64-apple-darwin"
+        );
+        assert_eq!(
+            native_update_target("aarch64-apple-darwin", false),
+            "aarch64-apple-darwin"
+        );
+        assert_eq!(
+            native_update_target("x86_64-unknown-linux-gnu", true),
+            "x86_64-unknown-linux-gnu"
+        );
+    }
+
+    #[test]
+    fn mac_updates_never_fall_back_to_another_architecture() {
+        assert!(
+            parse_for_target(
+                &packages(&["Kaleido_1.0.32_x64.dmg", "kaleido-v1.0.32-x86_64-apple-darwin.tar.gz"]),
+                "aarch64-apple-darwin"
+            )
+            .unwrap()
+            .archive
+            .is_none()
+        );
+        let legacy = "kaleido-v1.0.32-aarch64-apple-darwin.tar.gz";
+        assert_eq!(
+            parse_for_target(&packages(&[legacy]), "aarch64-apple-darwin")
+                .unwrap()
+                .archive
+                .unwrap()
+                .name,
+            legacy
+        );
+    }
+
+    #[test]
+    fn windows_and_linux_keep_their_matching_archives() {
+        let names = [
+            "kaleido-v1.0.32-x86_64-pc-windows-msvc.zip",
+            "kaleido-v1.0.32-aarch64-pc-windows-msvc.zip",
+            "kaleido-v1.0.32-x86_64-unknown-linux-gnu.tar.gz",
+            "kaleido-v1.0.32-aarch64-unknown-linux-gnu.tar.gz",
+        ];
+        for (target, name) in [
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ]
+        .iter()
+        .zip(names)
+        {
+            assert_eq!(
+                parse_for_target(&packages(&names), target)
+                    .unwrap()
+                    .archive
+                    .unwrap()
+                    .name,
+                name
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +565,75 @@ mod install_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn download_asset(
+        body: &'static [u8],
+        declared_len: usize,
+        digest: String,
+    ) -> (Asset, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/update", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            socket.write_all(body).unwrap();
+        });
+        (
+            Asset {
+                name: "Kaleido_1.0.32_aarch64.dmg".into(),
+                url,
+                digest: Some(format!("sha256:{digest}")),
+            },
+            server,
+        )
+    }
+
+    #[test]
+    fn downloads_verify_the_checksum_before_saving_the_installer() {
+        let dir = scratch("download-good");
+        let body = b"installer";
+        let (asset, server) = download_asset(body, body.len(), format!("{:x}", Sha256::digest(body)));
+        let path = fetch(&asset, &dir).unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
+        assert!(!dir.join(format!("{}.part", asset.name)).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_downloads_keep_the_previous_installer_and_remove_the_partial_file() {
+        let dir = scratch("download-bad");
+        let (asset, server) = download_asset(b"corrupt", 7, "0".repeat(64));
+        std::fs::write(dir.join(&asset.name), b"previous").unwrap();
+        assert!(fetch(&asset, &dir).unwrap_err().to_string().contains("checksum"));
+        server.join().unwrap();
+        assert_eq!(std::fs::read(dir.join(&asset.name)).unwrap(), b"previous");
+        assert!(!dir.join(format!("{}.part", asset.name)).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_downloads_never_look_complete() {
+        let dir = scratch("download-interrupted");
+        let (asset, server) = download_asset(b"partial", 100, "0".repeat(64));
+        assert!(fetch(&asset, &dir).is_err());
+        server.join().unwrap();
+        assert!(!dir.join(&asset.name).exists());
+        assert!(!dir.join(format!("{}.part", asset.name)).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Writes a gzipped tarball holding one file, and returns its SHA-256.
@@ -401,8 +665,11 @@ mod install_tests {
         let sum = tarball(&archive, "kaleido", &elf());
         assert_eq!(verify_and_replace(&archive, &sum, &dir, &exe).unwrap(), exe);
         assert_eq!(std::fs::read(&exe).unwrap(), elf());
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

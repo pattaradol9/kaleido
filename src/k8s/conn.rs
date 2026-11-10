@@ -107,6 +107,13 @@ async fn discover(client: &Client, group_timeout: Duration) -> Result<Vec<(ApiRe
     Ok(kinds)
 }
 
+/// Whether metrics-server answered this round of polling. `pods` is `None` on the rounds that
+/// leave the pod list out (see [`POD_METRICS_EVERY`]): such a round is judged by the nodes alone,
+/// or a metrics-server that is down would count as up on three rounds of four.
+fn metrics_answered(pods: Option<bool>, nodes: bool) -> bool {
+    pods == Some(true) || nodes
+}
+
 #[derive(Default)]
 pub struct Metrics {
     /// Usage summed over all nodes at each poll, oldest first, one every [`METRICS_INTERVAL`].
@@ -126,6 +133,7 @@ pub struct Connection {
     /// Discovered kinds keyed by [`kind_key`].
     pub resources: BTreeMap<String, ResourceInfo>,
     pub default_namespace: String,
+    pub schemas: super::schema::Cache,
     stores: Mutex<HashMap<String, Arc<Store>>>,
     pub metrics: Arc<RwLock<Metrics>>,
     metrics_task: Mutex<Option<JoinHandle<()>>>,
@@ -180,6 +188,7 @@ impl Connection {
             server_version: version.git_version,
             resources,
             default_namespace,
+            schemas: Default::default(),
             stores: Mutex::new(HashMap::new()),
             metrics: Arc::new(RwLock::new(Metrics::default())),
             metrics_task: Mutex::new(None),
@@ -215,6 +224,7 @@ impl Connection {
             server_version: server_version.to_string(),
             resources,
             default_namespace: "default".into(),
+            schemas: Default::default(),
             stores: Mutex::new(stores),
             metrics: Arc::new(RwLock::new(metrics)),
             metrics_task: Mutex::new(None),
@@ -319,7 +329,8 @@ impl Connection {
                 let nodes = list(&node_res).await;
                 {
                     let mut m = metrics.write().unwrap();
-                    m.available = Some(pods.as_ref().is_none_or(|p| p.is_ok()) || nodes.is_ok());
+                    let nodes_ok = nodes.is_ok();
+                    m.available = Some(metrics_answered(pods.as_ref().map(|p| p.is_ok()), nodes_ok));
                     if let Some(Ok(list)) = pods {
                         m.pods = list
                             .items
@@ -349,7 +360,9 @@ impl Connection {
                             })
                             .collect();
                     }
-                    if !m.nodes.is_empty() {
+                    // A poll that failed adds no sample: repeating the last figures would graph usage
+                    // nobody measured.
+                    if nodes_ok && !m.nodes.is_empty() {
                         let total = m.nodes.values().fold(Usage::default(), |acc, u| Usage {
                             cpu: acc.cpu + u.cpu,
                             memory: acc.memory + u.memory,
@@ -425,6 +438,16 @@ mod tests {
                 let _ = socket.write_all(response.as_bytes()).await;
             });
         }
+    }
+
+    #[test]
+    fn a_round_without_a_pod_list_is_judged_by_the_nodes() {
+        // metrics-server is down: no round may report it as there, with or without the pod list.
+        assert!(!metrics_answered(Some(false), false));
+        assert!(!metrics_answered(None, false));
+        assert!(metrics_answered(None, true));
+        assert!(metrics_answered(Some(true), false));
+        assert!(metrics_answered(Some(false), true));
     }
 
     #[tokio::test]

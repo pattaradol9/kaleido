@@ -2371,8 +2371,12 @@ impl Hints {
 
         self.workloads = ["Deployment.apps", "StatefulSet.apps", "DaemonSet.apps"]
             .iter()
-            .flat_map(|key| objects(key, here))
-            .map(|o| workload_info(&o))
+            .flat_map(|key| {
+                // The kind is that of the list being read: the objects of a watch's first list
+                // don't carry their own.
+                let kind = key.split('.').next().unwrap_or(key);
+                objects(key, here).into_iter().map(move |o| workload_info(&o, kind))
+            })
             .collect();
 
         self.services = objects("Service", here)
@@ -2454,8 +2458,8 @@ impl Hints {
     }
 }
 
-fn workload_info(o: &DynamicObject) -> WorkloadInfo {
-    let kind = o.types.as_ref().map_or_else(String::new, |t| t.kind.clone());
+fn workload_info(o: &DynamicObject, kind: &str) -> WorkloadInfo {
+    let kind = kind.to_string();
     let labels = util::get(o, "/spec/selector/matchLabels")
         .and_then(Json::as_object)
         .map(|m| {

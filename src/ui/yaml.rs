@@ -9,10 +9,10 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Galley, Key, Margin, Modifiers, Rect, Sense, Stroke, TextBuffer,
     text::{CCursor, CCursorRange, LayoutJob, TextFormat},
 };
-use kube::Client;
 use serde_json::Value;
 
 use super::radius;
+use crate::k8s::conn::Connection;
 use crate::k8s::schema::{self, Seg};
 use crate::task::Task;
 use crate::theme::Palette;
@@ -78,17 +78,17 @@ impl Editor {
     /// Draws the editor over `text`, with line numbers in every case. The schema for its apiVersion
     /// is fetched on first use. When `editable` is false the text is shown read-only: it can still
     /// be selected and copied, but no key or completion changes it.
-    pub fn show(&mut self, ui: &mut egui::Ui, text: &mut String, client: &Client, editable: bool, p: &Palette) {
+    pub fn show(&mut self, ui: &mut egui::Ui, text: &mut String, conn: &Connection, editable: bool, p: &Palette) {
         let ctx = ui.ctx().clone();
         let id = self.id;
-        self.poll_schema(&ctx, text, client);
+        self.poll_schema(&ctx, text, conn);
 
         let focused = editable && ui.memory(|m| m.has_focus(id));
         let caret = egui::TextEdit::load_state(&ctx, id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| r.primary.index.0);
         if focused {
-            self.take_keys(ui, text, id, caret);
+            self.take_keys(ui, text, id, caret, &conn.schemas);
         }
 
         let mut layout = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| highlighted(ui, buf.as_str(), wrap, p);
@@ -115,7 +115,7 @@ impl Editor {
             .filter(|_| focused)
             .map(|c| output.galley.pos_from_cursor(CCursor::new(c)));
         paint_lines(ui, &output, caret_rect, p);
-        self.refresh(text, caret.filter(|_| focused));
+        self.refresh(text, caret.filter(|_| focused), &conn.schemas);
 
         let mut picked = None;
         if let (Some(open), Some(caret)) = (&self.open, caret) {
@@ -156,28 +156,36 @@ impl Editor {
     }
 
     /// Fetches the schema for the document's apiVersion, unless it is cached.
-    fn poll_schema(&mut self, ctx: &egui::Context, text: &str, client: &Client) {
+    fn poll_schema(&mut self, ctx: &egui::Context, text: &str, conn: &Connection) {
         if let Some(result) = self.fetching.as_ref().and_then(|(_, task)| task.take())
             && let Some((api, _)) = self.fetching.take()
         {
-            schema::remember(&api, result.ok());
+            conn.schemas.remember(&api, result.ok());
         }
         if self.fetching.is_none()
+            && !conn.is_offline()
             && let Some(api) = top_value(text, "apiVersion")
-            && schema::cached(&api).is_none()
+            && conn.schemas.cached(&api).is_none()
         {
-            let fetch = schema::fetch(client.clone(), api.clone());
+            let fetch = schema::fetch(conn.client.clone(), api.clone());
             self.fetching = Some((api, Task::spawn(ctx, fetch)));
         }
     }
 
     /// Takes the keys the completion list and the indent rule need before the text edit sees them.
-    fn take_keys(&mut self, ui: &mut egui::Ui, text: &mut String, id: egui::Id, caret: Option<usize>) {
+    fn take_keys(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &mut String,
+        id: egui::Id,
+        caret: Option<usize>,
+        schemas: &schema::Cache,
+    ) {
         let ctx = ui.ctx().clone();
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Space)) {
             self.manual = true;
             self.dismissed = None;
-            self.refresh(text, caret);
+            self.refresh(text, caret, schemas);
         }
 
         let mut accept = None;
@@ -215,14 +223,14 @@ impl Editor {
 
     /// Recomputes the list for the caret after this frame's edits. `caret` is `None` when the
     /// editor has no focus.
-    fn refresh(&mut self, text: &str, caret: Option<usize>) {
+    fn refresh(&mut self, text: &str, caret: Option<usize>, schemas: &schema::Cache) {
         let selected = self.open.as_ref().map_or(0, |o| o.selected);
         self.open = None;
         let Some(caret) = caret else { return };
         if self.dismissed == Some((caret, text.len())) {
             return;
         }
-        let Some(completion) = complete(text, caret) else {
+        let Some(completion) = complete(text, caret, schemas) else {
             return;
         };
         if completion.items.is_empty() || (completion.empty && !self.manual) {
@@ -288,10 +296,10 @@ fn row(ui: &mut egui::Ui, item: &Item, selected: bool, p: &Palette) -> egui::Res
 
 /// The suggestions for the caret in `text`, from the schema of the document's kind. `None` when
 /// the schema is not loaded or the caret is not where a field name or value goes.
-pub fn complete(text: &str, caret: usize) -> Option<Completion> {
+pub fn complete(text: &str, caret: usize, schemas: &schema::Cache) -> Option<Completion> {
     let api = top_value(text, "apiVersion")?;
     let kind = top_value(text, "kind")?;
-    let doc = schema::cached(&api)??;
+    let doc = schemas.cached(&api)??;
     let root = schema::kind_schema(&doc, &api, &kind)?;
     let spot = spot(text, caret)?;
     if spot.on_value {
@@ -768,6 +776,37 @@ mod tests {
     /// The caret at the end of `text`.
     fn end(text: &str) -> usize {
         text.chars().count()
+    }
+
+    #[tokio::test]
+    async fn offline_editors_never_start_a_schema_request() {
+        let ctx = egui::Context::default();
+        let conn = crate::demo::connection(ctx.clone()).unwrap();
+        let mut editor = Editor::default();
+        editor.poll_schema(&ctx, "apiVersion: apps/v1\nkind: Deployment\n", &conn);
+        assert!(editor.fetching.is_none());
+    }
+
+    #[test]
+    fn completion_uses_the_schema_of_its_connection() {
+        let a = schema::Cache::default();
+        let b = schema::Cache::default();
+        let doc = |field: &str| {
+            Arc::new(serde_json::json!({
+                "components": {"schemas": {"Widget": {
+                    "x-kubernetes-group-version-kind": [{"group": "example.io", "version": "v1", "kind": "Widget"}],
+                    "properties": {"spec": {"properties": {field: {"type": "string"}}}}
+                }}}
+            }))
+        };
+        a.remember("example.io/v1", Some(doc("alpha")));
+        b.remember("example.io/v1", Some(doc("beta")));
+        let text = "apiVersion: example.io/v1\nkind: Widget\nspec:\n  ";
+        assert_eq!(complete(text, end(text), &a).unwrap().items[0].label, "alpha");
+        assert_eq!(complete(text, end(text), &b).unwrap().items[0].label, "beta");
+        b.remember("example.io/v1", None);
+        assert!(complete(text, end(text), &b).is_none());
+        assert_eq!(complete(text, end(text), &a).unwrap().items[0].label, "alpha");
     }
 
     #[test]

@@ -98,7 +98,15 @@ impl Redirects {
             if self.dialled.len() >= MAX_REDIRECTS {
                 self.dialled.clear();
             }
-            self.dialled.entry((src, sport)).or_insert(None);
+            // A SYN opens a new connection from this port. What an earlier one from the same port
+            // dialled says nothing about it: kept, the new replies would not be paired, and the
+            // call would be reported against the old destination.
+            let opens = packet.get(ihl + 13).is_some_and(|flags| flags & 0x12 == 0x02);
+            if opens {
+                self.dialled.insert((src, sport), None);
+            } else {
+                self.dialled.entry((src, sport)).or_insert(None);
+            }
             return;
         }
         if src.is_loopback() {
@@ -748,6 +756,32 @@ mod tests {
         let mut again = tcp(SERVICE, APP, 520, 0x10, b"x");
         r.fix(&mut again);
         assert_eq!(crate::packet::parse(&again).unwrap().src_port, 15001);
+    }
+
+    #[test]
+    fn a_port_used_again_forgets_what_the_last_connection_dialled() {
+        use crate::packet::build::tcp;
+        let other: (Ipv4Addr, u16) = (Ipv4Addr::new(10, 96, 7, 7), 8080);
+        let app = Endpoint {
+            ip: APP.0.to_string(),
+            port: APP.1,
+        };
+        let mut r = Redirects::default();
+        r.fix(&mut tcp(APP, ENVOY, 100, 0x02, b""));
+        r.fix(&mut tcp(SERVICE, APP, 500, 0x12, b""));
+        assert_eq!(r.dialled(&app).unwrap().ip, "10.96.3.9");
+        // The same source port opens a connection to another service.
+        r.fix(&mut tcp(APP, ENVOY, 9_000, 0x02, b""));
+        assert_eq!(r.dialled(&app), None, "not known again until a reply shows it");
+        let mut reply = tcp(other, APP, 7_000, 0x12, b"");
+        r.fix(&mut reply);
+        let parsed = crate::packet::parse(&reply).unwrap();
+        assert_eq!((parsed.src, parsed.src_port), (IpAddr::V4(ENVOY.0), ENVOY.1));
+        let dialled = r.dialled(&app).unwrap();
+        assert_eq!((dialled.ip.as_str(), dialled.port), ("10.96.7.7", 8080));
+        // Later packets of the connection don't forget it again.
+        r.fix(&mut tcp(APP, ENVOY, 9_001, 0x18, b"GET / HTTP/1.1\r\n\r\n"));
+        assert_eq!(r.dialled(&app).unwrap().ip, "10.96.7.7");
     }
 
     #[test]

@@ -61,34 +61,7 @@ impl LogStream {
         let task = tokio::spawn(async move {
             let result = async {
                 let stream = api.log_stream(&query.pod, &params).await?;
-                let mut lines = lossy_lines(Box::pin(stream));
-                let mut batch = Vec::new();
-                loop {
-                    // Drain whatever is immediately available, then publish it in one lock.
-                    let next = lines.next().await;
-                    let done = next.is_none();
-                    if let Some(line) = next {
-                        batch.push(line?);
-                    }
-                    while batch.len() < 2000 {
-                        match futures::FutureExt::now_or_never(lines.next()) {
-                            Some(Some(line)) => batch.push(line?),
-                            _ => break,
-                        }
-                    }
-                    {
-                        let mut buf = out.lock().unwrap();
-                        buf.lines.extend(batch.drain(..));
-                        let excess = buf.lines.len().saturating_sub(MAX_LINES);
-                        buf.lines.drain(..excess);
-                        buf.revision += 1;
-                    }
-                    ctx.request_repaint();
-                    if done {
-                        break;
-                    }
-                }
-                anyhow::Ok(())
+                pump(lossy_lines(Box::pin(stream)), &out, || ctx.request_repaint()).await
             }
             .await;
             let mut buf = out.lock().unwrap();
@@ -100,6 +73,50 @@ impl LogStream {
             ctx.request_repaint();
         });
         Self { buffer, task }
+    }
+}
+
+/// Moves the lines of a log into `out` until the log ends or fails, publishing whatever has
+/// arrived together under one lock.
+///
+/// The stream's last word, its end or an error, is kept until what came before it is published,
+/// and the stream is not asked again after it: the end often arrives along with the last lines (a
+/// short log, a container that has exited), and a finished [`lossy_lines`] panics when polled.
+async fn pump(
+    mut lines: impl Stream<Item = std::io::Result<String>> + Unpin,
+    out: &Mutex<LogBuffer>,
+    repaint: impl Fn(),
+) -> anyhow::Result<()> {
+    let mut batch = Vec::new();
+    loop {
+        let mut ended = match lines.next().await {
+            Some(Ok(line)) => {
+                batch.push(line);
+                None
+            }
+            Some(Err(err)) => Some(Err(err)),
+            None => Some(Ok(())),
+        };
+        // Drain whatever else is immediately available.
+        while ended.is_none() && batch.len() < 2000 {
+            match futures::FutureExt::now_or_never(lines.next()) {
+                Some(Some(Ok(line))) => batch.push(line),
+                Some(Some(Err(err))) => ended = Some(Err(err)),
+                Some(None) => ended = Some(Ok(())),
+                None => break,
+            }
+        }
+        {
+            let mut buf = out.lock().unwrap();
+            buf.lines.extend(batch.drain(..));
+            let excess = buf.lines.len().saturating_sub(MAX_LINES);
+            buf.lines.drain(..excess);
+            buf.revision += 1;
+        }
+        repaint();
+        if let Some(result) = ended {
+            return result.map_err(Into::into);
+        }
     }
 }
 
@@ -134,5 +151,41 @@ mod tests {
         let reader = futures::io::Cursor::new(b"first\r\nbad \xff\xfe byte\nlast".to_vec());
         let lines: Vec<String> = lossy_lines(reader).map(Result::unwrap).collect().await;
         assert_eq!(lines, ["first", "bad \u{fffd}\u{fffd} byte", "last"]);
+    }
+
+    #[tokio::test]
+    async fn a_log_whose_end_arrives_with_its_last_lines_finishes_cleanly() {
+        // Lines and end are all there at once, so the end is met while draining.
+        let reader = futures::io::Cursor::new(b"one\ntwo\nthree\n".to_vec());
+        let out = Mutex::new(LogBuffer::default());
+        pump(lossy_lines(reader), &out, || {}).await.unwrap();
+        assert_eq!(out.lock().unwrap().lines, ["one", "two", "three"]);
+
+        let empty = futures::io::Cursor::new(Vec::new());
+        pump(lossy_lines(empty), &out, || {}).await.unwrap();
+        assert_eq!(out.lock().unwrap().lines.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn lines_read_before_a_failure_are_kept() {
+        let lines = futures::stream::iter(vec![
+            Ok("one".to_string()),
+            Ok("two".to_string()),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        let out = Mutex::new(LogBuffer::default());
+        let err = pump(lines, &out, || {}).await.unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
+        assert_eq!(out.lock().unwrap().lines, ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_lines_are_kept() {
+        let lines = futures::stream::iter((0..MAX_LINES + 5).map(|n| Ok(n.to_string())));
+        let out = Mutex::new(LogBuffer::default());
+        pump(lines, &out, || {}).await.unwrap();
+        let buf = out.lock().unwrap();
+        assert_eq!(buf.lines.len(), MAX_LINES);
+        assert_eq!(buf.lines.front().map(String::as_str), Some("5"));
     }
 }

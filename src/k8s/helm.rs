@@ -298,6 +298,8 @@ impl Helm {
     /// used, and guessing could upgrade the release with another publisher's chart: that is an
     /// error rather than a pick.
     pub async fn resolve_chart(self, chart: String, version: String) -> Result<String> {
+        // The name is read from the release, which the cluster supplies: see `positional`.
+        positional(&chart, "the chart")?;
         let text = self
             .run(&["search", "repo", &chart, "--versions", "--output", "json"])
             .await?;

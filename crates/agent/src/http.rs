@@ -73,6 +73,8 @@ struct Open {
     encoded: bool,
     started_us: u64,
     offset: u64,
+    /// Already handed over by [`Parser::take_started`]: the rest is read past, not reported again.
+    reported: bool,
 }
 
 enum Phase {
@@ -138,6 +140,13 @@ impl Parser {
                         Head::Open(open) => {
                             self.phase = Phase::Body(open);
                         }
+                        Head::Upgraded(open) => {
+                            // The answer to the upgrade is reported; what follows it is another
+                            // protocol (a WebSocket, say), which this parser can't follow.
+                            done.push(self.finish(*open, now_us));
+                            self.die();
+                            break;
+                        }
                     }
                 }
                 Phase::Body(_) => {
@@ -150,16 +159,48 @@ impl Parser {
         done
     }
 
-    /// The connection ended: a response that runs until close is now complete.
+    /// The connection ended: a response that runs until close is now complete. Nothing else
+    /// changes: a dead parser stays dead, and a message cut short is not made whole.
     pub fn close(&mut self, now_us: u64) -> Option<Message> {
+        if !matches!(&self.phase, Phase::Body(open) if matches!(open.framing, Framing::UntilClose)) {
+            return None;
+        }
         let Phase::Body(open) = std::mem::replace(&mut self.phase, Phase::Head) else {
             return None;
         };
-        if matches!(open.framing, Framing::UntilClose) {
-            Some(self.finish(*open, now_us))
-        } else {
-            None
+        let reported = open.reported;
+        let message = self.finish(*open, now_us);
+        (!reported).then_some(message)
+    }
+
+    /// The message being read, as far as it has come: its head and the start of its body. For a
+    /// response that began long ago and still runs (a stream of events, a slow download), whose
+    /// request would otherwise count as unanswered. Returns it once; the rest of the message is
+    /// then read past without being reported again.
+    pub fn take_started(&mut self, now_us: u64) -> Option<Message> {
+        let Phase::Body(open) = &mut self.phase else {
+            return None;
+        };
+        if std::mem::replace(&mut open.reported, true) {
+            return None;
         }
+        let so_far = Open {
+            start: open.start.clone(),
+            headers: open.headers.clone(),
+            framing: Framing::Length(0),
+            body: open.body.clone(),
+            size: open.size,
+            encoded: open.encoded,
+            started_us: open.started_us,
+            offset: open.offset,
+            reported: true,
+        };
+        Some(self.finish(so_far, now_us))
+    }
+
+    /// Stops following the stream, for when its other direction can no longer be read.
+    pub fn stop(&mut self) {
+        self.die();
     }
 
     fn die(&mut self) {
@@ -210,22 +251,25 @@ impl Parser {
         // The next message, if its bytes are already here, started with this delivery.
         self.since_us = now_us;
 
+        // `101 Switching Protocols` is the last HTTP on the connection, and has no body.
+        let upgraded = matches!(&start, StartLine::Response { status: 101, .. });
         let framing = match &start {
             StartLine::Request { .. } => request_framing(&headers),
             StartLine::Response { status, .. } => {
-                if (100..200).contains(status) {
-                    if *status == 101 {
-                        return Head::Bad;
-                    }
+                if (100..200).contains(status) && !upgraded {
                     // `100 Continue` and friends come before the real response.
                     return Head::Skipped;
                 }
                 let head_request = self.head_requests.pop_front().unwrap_or(false);
-                response_framing(*status, head_request, &headers)
+                if upgraded {
+                    Framing::Length(0)
+                } else {
+                    response_framing(*status, head_request, &headers)
+                }
             }
         };
         let encoded = header(&headers, "content-encoding").is_some_and(|v| !v.eq_ignore_ascii_case("identity"));
-        Head::Open(Box::new(Open {
+        let open = Box::new(Open {
             start,
             headers,
             framing,
@@ -234,7 +278,13 @@ impl Parser {
             encoded,
             started_us,
             offset,
-        }))
+            reported: false,
+        });
+        if upgraded {
+            Head::Upgraded(open)
+        } else {
+            Head::Open(open)
+        }
     }
 
     /// Reads body bytes. Returns whether it made progress and should be called again.
@@ -285,7 +335,9 @@ impl Parser {
             let Phase::Body(open) = std::mem::replace(&mut self.phase, Phase::Head) else {
                 return false;
             };
-            done.push(self.finish(*open, now_us));
+            if !open.reported {
+                done.push(self.finish(*open, now_us));
+            }
             return true;
         }
         progressed
@@ -322,6 +374,8 @@ enum Head {
     /// An informational response that was read and dropped.
     Skipped,
     Open(Box<Open>),
+    /// `101 Switching Protocols`: reported, and the end of what can be read.
+    Upgraded(Box<Open>),
 }
 
 fn partial(buffered: usize) -> Head {
@@ -623,11 +677,58 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_stops_following_the_stream() {
+    fn an_upgrade_is_reported_and_then_the_stream_is_let_go() {
         let mut p = responses();
         p.head_requests.push_back(false);
-        assert!(p.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n", 1).is_empty());
+        // The first WebSocket frame comes right behind the answer.
+        let msgs = p.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x05hello",
+            1,
+        );
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(msgs[0].start, StartLine::Response { status: 101, .. }));
+        assert_eq!(msgs[0].body.size, 0);
         assert!(p.is_dead());
+        assert!(p.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 2).is_empty());
+    }
+
+    #[test]
+    fn a_response_still_running_is_handed_over_once_and_not_reported_again() {
+        let mut p = responses();
+        p.head_requests.push_back(false);
+        p.head_requests.push_back(false);
+        assert!(p.take_started(1).is_none(), "nothing has started yet");
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(p.feed(head, 10).is_empty());
+        assert!(p.feed(b"6\r\ndata:1\r\n", 20).is_empty());
+        let so_far = p.take_started(30).expect("the response has begun");
+        assert!(matches!(so_far.start, StartLine::Response { status: 200, .. }));
+        assert_eq!((so_far.body.text.as_str(), so_far.started_us), ("data:1", 10));
+        assert!(p.take_started(31).is_none(), "handed over once");
+        // The stream goes on to its end without a second report, and the next response is read.
+        let rest = p.feed(b"6\r\ndata:2\r\n0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", 40);
+        assert_eq!(rest.len(), 1);
+        assert!(matches!(rest[0].start, StartLine::Response { status: 204, .. }));
+    }
+
+    #[test]
+    fn closing_leaves_a_dead_parser_dead_and_a_cut_message_unreported() {
+        let mut p = responses();
+        p.feed(b"\x16\x03\x01 not http", 1);
+        assert!(p.is_dead());
+        assert!(p.close(2).is_none());
+        assert!(p.is_dead());
+
+        let mut p = responses();
+        p.head_requests.push_back(false);
+        p.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", 1);
+        assert!(p.close(2).is_none(), "seven bytes never came");
+        // Handed over while it ran, a response that ends at the close is not reported twice.
+        let mut p = responses();
+        p.head_requests.push_back(false);
+        p.feed(b"HTTP/1.0 200 OK\r\n\r\nabc", 1);
+        assert!(p.take_started(2).is_some());
+        assert!(p.close(3).is_none());
     }
 
     #[test]

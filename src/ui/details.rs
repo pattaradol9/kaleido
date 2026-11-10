@@ -303,7 +303,7 @@ fn contents(
                         if summary_first {
                             metadata(ui, view, conn, &obj, p, actions);
                         }
-                        events(ui, conn, &obj, p);
+                        events(ui, conn, &target.key, &obj, p);
                     }
                     Tab::Configure => {}
                     Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
@@ -2259,9 +2259,10 @@ fn volume(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
     });
 }
 
-fn events(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette) {
+fn events(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &DynamicObject, p: &Palette) {
     let uid = util::uid(obj);
-    if uid.is_empty() || obj.types.as_ref().is_some_and(|t| t.kind == "Event") {
+    // By the kind's key, not the object's own type: objects of a watch's first list carry none.
+    if uid.is_empty() || key == "Event" {
         return;
     }
     let Some(store) = conn.store("Event") else { return };

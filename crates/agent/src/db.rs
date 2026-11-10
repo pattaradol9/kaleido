@@ -120,6 +120,11 @@ pub fn sniff(held: &[u8]) -> Sniff {
     // Redis: an array of bulk strings, `*2\r\n$3\r\nGET...`.
     if held.first() == Some(&b'*') {
         let digits = held[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        // A command has at most 1024 arguments. Do not keep buffering an unbounded count
+        // while the connection is still being identified.
+        if digits > 4 {
+            return Sniff::No;
+        }
         let after = 1 + digits;
         if digits == 0 {
             return if held.len() < 2 { Sniff::Need } else { Sniff::No };
@@ -153,8 +158,9 @@ pub fn sniff(held: &[u8]) -> Sniff {
             return Sniff::Is(Proto::Mysql, false);
         }
     }
-    let early = held.len() < 8 && (held.iter().all(|b| *b == 0) || held.first() == Some(&b'*'));
-    if early { Sniff::Need } else { Sniff::No }
+    // A length or greeting may be split at any byte, including after the nonzero part of
+    // its length. Neither protocol can be ruled out from a partial header alone.
+    if held.len() < 8 { Sniff::Need } else { Sniff::No }
 }
 
 /// The first word of a statement, upper-cased: `SELECT`, `INSERT`, `WITH`.
@@ -190,6 +196,29 @@ pub fn redact_sql(sql: &str) -> String {
     while i < chars.len() {
         let c = chars[i];
         match c {
+            '$' if i == 0 || !ident(chars[i - 1]) => {
+                let start = i;
+                let mut end = i + 1;
+                if chars.get(end).is_some_and(|c| c.is_alphabetic() || *c == '_') {
+                    end += 1;
+                    while chars.get(end).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                        end += 1;
+                    }
+                }
+                if chars.get(end) == Some(&'$') {
+                    let delimiter = &chars[start..=end];
+                    i = end + 1;
+                    while i + delimiter.len() <= chars.len() && &chars[i..i + delimiter.len()] != delimiter {
+                        i += 1;
+                    }
+                    i = (i + delimiter.len()).min(chars.len());
+                    out.push('?');
+                } else {
+                    // $1 is a placeholder, and a lone $ is not a quoted string.
+                    out.push(c);
+                    i += 1;
+                }
+            }
             '\'' => {
                 i += 1;
                 while i < chars.len() {
@@ -279,6 +308,16 @@ mod tests {
     }
 
     #[test]
+    fn dollar_quoted_literals_are_redacted_but_placeholders_stay() {
+        assert_eq!(
+            redact_sql("SELECT $$secret$$, $tag$private 'text'$tag$, $1"),
+            "SELECT ?, ?, $1"
+        );
+        assert_eq!(redact_sql("SELECT $tag$unfinished secret"), "SELECT ?");
+        assert_eq!(redact_sql("SELECT column$name, $1, $2"), "SELECT column$name, $1, $2");
+    }
+
+    #[test]
     fn connections_are_recognised_from_their_first_bytes() {
         assert_eq!(sniff(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"), Sniff::Is(Proto::Redis, true));
         assert_eq!(sniff(b"*2\r\n"), Sniff::Need);
@@ -296,5 +335,26 @@ mod tests {
         assert_eq!(sniff(&my), Sniff::Is(Proto::Mysql, false));
         assert_eq!(sniff(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc"), Sniff::No);
         assert_eq!(sniff(b"GET / HTTP/1.1\r\n"), Sniff::No);
+    }
+
+    #[test]
+    fn split_database_greetings_wait_for_enough_bytes() {
+        assert_eq!(
+            sniff(b"*12345"),
+            Sniff::No,
+            "an invalid Redis count must not grow without a limit"
+        );
+        for (head, expected) in [
+            (
+                &b"\x00\x00\x00\x28\x00\x03\x00\x00"[..],
+                Sniff::Is(Proto::Postgres, true),
+            ),
+            (&b"\x4a\x00\x00\x00\x0a8"[..], Sniff::Is(Proto::Mysql, false)),
+        ] {
+            for end in 0..head.len() {
+                assert_eq!(sniff(&head[..end]), Sniff::Need, "prefix {:?}", &head[..end]);
+            }
+            assert_eq!(sniff(head), expected);
+        }
     }
 }

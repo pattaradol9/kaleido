@@ -497,7 +497,29 @@ fn lex(text: &str) -> Result<Vec<Lexed>, ParseError> {
             (v, true)
         } else {
             let mut j = i;
-            while c.get(j).is_some_and(|ch| !ch.is_whitespace() && *ch != ')') {
+            let regex = c.get(i) == Some(&'~');
+            let mut groups = 0usize;
+            let mut classes = 0usize;
+            while let Some(&ch) = c.get(j) {
+                if ch.is_whitespace() {
+                    break;
+                }
+                if regex && ch == '\\' {
+                    j = (j + 2).min(c.len());
+                    continue;
+                }
+                if regex {
+                    match ch {
+                        '[' => classes += 1,
+                        ']' => classes = classes.saturating_sub(1),
+                        '(' if classes == 0 => groups += 1,
+                        ')' if classes == 0 && groups > 0 => groups -= 1,
+                        ')' if classes == 0 => break,
+                        _ => {}
+                    }
+                } else if ch == ')' {
+                    break;
+                }
                 j += 1;
             }
             let v: String = c[i..j].iter().collect();
@@ -682,6 +704,9 @@ impl Parser {
         } else {
             vec![value]
         };
+        if parts.is_empty() {
+            return Err(err("provide at least one value between the commas", start, end));
+        }
         let mut any = Vec::new();
         for part in parts {
             any.push(test_for(field, part, quoted).map_err(|m| err(m, start, end))?);
@@ -1078,13 +1103,21 @@ fn texts<'a>(field: Field, row: &'a Row) -> Vec<Cow<'a, str>> {
 fn haystack<'a>(t: &'a Traffic, row: &'a Row) -> Vec<Cow<'a, str>> {
     let b = Cow::Borrowed;
     let mut out: Vec<Cow<'a, str>> = match t {
-        Traffic::Http(h) => vec![
-            b(h.method.as_str()),
-            b(h.path.as_str()),
-            b(h.host().unwrap_or("")),
-            Cow::Owned(h.status.to_string()),
-            b(h.reason.as_str()),
-        ],
+        Traffic::Http(h) => {
+            let mut v = vec![
+                b(h.method.as_str()),
+                b(h.path.as_str()),
+                b(h.host().unwrap_or("")),
+                Cow::Owned(h.status.to_string()),
+                b(h.reason.as_str()),
+                b(h.request_body.text.as_str()),
+                b(h.response_body.text.as_str()),
+            ];
+            for (name, value) in h.request_headers.iter().chain(&h.response_headers) {
+                v.extend([b(name.as_str()), b(value.as_str())]);
+            }
+            v
+        }
         Traffic::Dns(d) => {
             let mut v = vec![
                 b(d.name.as_str()),
@@ -1098,6 +1131,7 @@ fn haystack<'a>(t: &'a Traffic, row: &'a Row) -> Vec<Cow<'a, str>> {
             b(q.protocol.as_str()),
             b(q.operation.as_str()),
             b(q.statement.as_str()),
+            b(q.result.as_str()),
             b(q.database.as_deref().unwrap_or("")),
             b(q.user.as_deref().unwrap_or("")),
         ],
@@ -1174,7 +1208,22 @@ pub fn suggest(text: &str, caret: usize, dynamic: &dyn Fn(Field) -> Vec<String>)
     match rest.split_once(':') {
         None => {
             if rest.is_empty() {
-                return Suggestions::default();
+                let items = [
+                    Field::Status,
+                    Field::Method,
+                    Field::Dst,
+                    Field::Proto,
+                    Field::Latency,
+                    Field::Age,
+                ]
+                .into_iter()
+                .filter_map(info_of)
+                .map(|i| Suggestion {
+                    insert: format!("{minus}{}:", i.name),
+                    help: i.help.to_string(),
+                })
+                .collect();
+                return Suggestions { start, end, items };
             }
             let lower = rest.to_lowercase();
             for i in FIELDS {
@@ -1479,6 +1528,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_alternatives_are_reported_instead_of_hiding_every_row() {
+        for query in ["status:,,,", "method:,", "proto:,,"] {
+            assert!(Query::parse(query).is_err(), "accepted {query}");
+        }
+    }
+
+    #[test]
+    fn regex_parentheses_and_escaped_delimiters_stay_in_the_value() {
+        assert!(check("path:~^/(orders|users)$", &http("GET", "/orders", 200, 1)));
+        assert!(check(
+            "(path:~^/(orders|users)$ OR path:/health) status:200",
+            &http("GET", "/users", 200, 1)
+        ));
+        assert!(check(r"path:~^/a\)b$", &http("GET", "/a)b", 200, 1)));
+        assert!(check("(path:~^/[)]$)", &http("GET", "/)", 200, 1)));
+    }
+
+    #[test]
+    fn bare_words_search_headers_bodies_and_database_results() {
+        let t = http("GET", "/", 200, 1);
+        for word in ["order_id", "application/json", "Authorization"] {
+            assert!(check(word, &t), "did not find {word}");
+        }
+        let mut t = sql("INSERT INTO orders VALUES (1)", false);
+        if let Traffic::Query(q) = &mut t {
+            q.result = "duplicate key".into();
+        }
+        assert!(check("\"duplicate key\"", &t));
+    }
+
+    #[test]
     fn a_colon_in_text_needs_quotes_only_after_a_name() {
         // Starts with a digit: not a field.
         let t = http("GET", "/", 200, 1);
@@ -1540,8 +1620,10 @@ mod tests {
         let s = suggest("method:GET me", 13, &no_dynamic);
         assert_eq!((s.start, s.end), (11, 13));
         assert_eq!(s.items[0].insert, "method:");
-        assert!(suggest("", 0, &no_dynamic).items.is_empty());
-        assert!(suggest("method:GET ", 11, &no_dynamic).items.is_empty());
+        assert_eq!(suggest("", 0, &no_dynamic).items[0].insert, "status:");
+        let next = suggest("method:GET ", 11, &no_dynamic);
+        assert_eq!((next.start, next.end), (11, 11));
+        assert_eq!(next.items[0].insert, "status:");
         // Aliases lead to the field.
         assert!(suggest("dest", 4, &no_dynamic).items.iter().any(|i| i.insert == "dst:"));
         // A minus keeps itself.

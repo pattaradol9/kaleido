@@ -194,6 +194,7 @@ impl TermSession {
             "clear; command -v bash >/dev/null 2>&1 && exec bash || exec sh",
         ];
         let mut process = api.exec(&pod, command, &params).await?;
+        let repaint = ctx.clone();
         Self::from_attached(&mut process, ctx).map(|mut s| {
             let exited = s.exited.clone();
             let status = process.take_status();
@@ -209,6 +210,8 @@ impl TermSession {
                 // Keep the process (and its websocket) alive until the remote side is done.
                 let _ = process.join().await;
                 *exited.lock().unwrap() = Some(reason);
+                // Nothing else is drawn when a shell ends: say so now, not at the next repaint.
+                repaint.request_repaint();
             }));
             s
         })

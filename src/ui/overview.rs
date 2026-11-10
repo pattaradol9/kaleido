@@ -101,6 +101,9 @@ struct Key {
     stores: [u64; 4],
     metrics: u64,
     namespaces: BTreeSet<String>,
+    /// The half minute, so the ages in the warnings keep counting on a cluster where nothing
+    /// changes and no metrics arrive.
+    tick: i64,
 }
 
 fn revision(conn: &Connection, kind: &str) -> u64 {
@@ -112,6 +115,7 @@ fn summary_key(conn: &Connection, view: &ClusterView) -> Key {
         stores: ["Node", "Pod", "Event", "Namespace"].map(|kind| revision(conn, kind)),
         metrics: conn.metrics.read().unwrap().revision,
         namespaces: view.namespaces.clone(),
+        tick: util::now().as_second() / 30,
     }
 }
 

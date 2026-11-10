@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
 pub const RST: u8 = 0x04;
+pub const ACK: u8 = 0x10;
 
 #[derive(Debug, PartialEq)]
 pub enum Transport<'a> {
@@ -42,7 +43,7 @@ pub fn parse(data: &[u8]) -> Option<Packet<'_>> {
 fn parse_v4(data: &[u8]) -> Option<Packet<'_>> {
     let header_len = usize::from(data[0] & 0x0f) * 4;
     let total = usize::from(be16(data, 2)?);
-    if header_len < 20 || data.len() < header_len {
+    if header_len < 20 || total < header_len || data.len() < total {
         return None;
     }
     // A fragment other than the first has no transport header, and later ones can't be rebuilt here.
@@ -53,8 +54,7 @@ fn parse_v4(data: &[u8]) -> Option<Packet<'_>> {
     let src = IpAddr::V4(Ipv4Addr::from(be32(data, 12)?));
     let dst = IpAddr::V4(Ipv4Addr::from(be32(data, 16)?));
     // Trailing padding (the Ethernet minimum frame size) isn't part of the packet.
-    let end = total.min(data.len()).max(header_len);
-    transport(src, dst, data[9], &data[header_len..end])
+    transport(src, dst, data[9], &data[header_len..total])
 }
 
 fn parse_v6(data: &[u8]) -> Option<Packet<'_>> {
@@ -68,7 +68,8 @@ fn parse_v6(data: &[u8]) -> Option<Packet<'_>> {
     dst.copy_from_slice(&data[24..40]);
     let mut next = data[6];
     let mut at = 40;
-    let end = (40 + payload_len).min(data.len());
+    let end = 40 + payload_len;
+    let data = data.get(..end)?;
     // Skip hop-by-hop, routing and destination option headers.
     while matches!(next, 0 | 43 | 60) {
         let len = (usize::from(*data.get(at + 1)?) + 1) * 8;
@@ -107,13 +108,15 @@ fn transport(src: IpAddr, dst: IpAddr, proto: u8, seg: &[u8]) -> Option<Packet<'
         }
         17 => {
             let len = usize::from(be16(seg, 4)?);
-            let end = len.clamp(8, seg.len());
+            if len < 8 || len > seg.len() {
+                return None;
+            }
             Some(Packet {
                 src,
                 src_port: be16(seg, 0)?,
                 dst,
                 dst_port: be16(seg, 2)?,
-                transport: Transport::Udp { payload: &seg[8..end] },
+                transport: Transport::Udp { payload: &seg[8..len] },
             })
         }
         _ => None,
@@ -207,6 +210,35 @@ mod tests {
     }
 
     #[test]
+    fn rejects_every_truncated_tcp_and_udp_packet() {
+        for raw in [build::tcp(A, B, 1, 0x18, b"hello"), build::udp(A, B, b"hello")] {
+            for end in 0..raw.len() {
+                assert!(parse(&raw[..end]).is_none(), "accepted {end} of {} bytes", raw.len());
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_short_udp_headers_and_invalid_lengths() {
+        for len in 0..8 {
+            let mut raw = build::udp(A, B, b"");
+            raw.truncate(20 + len);
+            raw[2..4].copy_from_slice(&((20 + len) as u16).to_be_bytes());
+            assert!(parse(&raw).is_none());
+        }
+        for len in [0u16, 7, 9, u16::MAX] {
+            let mut raw = build::udp(A, B, b"");
+            raw[24..26].copy_from_slice(&len.to_be_bytes());
+            assert!(parse(&raw).is_none(), "accepted UDP length {len}");
+        }
+        for len in [0u16, 19, u16::MAX] {
+            let mut raw = build::udp(A, B, b"");
+            raw[2..4].copy_from_slice(&len.to_be_bytes());
+            assert!(parse(&raw).is_none(), "accepted IP length {len}");
+        }
+    }
+
+    #[test]
     fn parses_ipv6_tcp() {
         let mut seg = vec![
             0x1f, 0x90, 0x00, 0x50, 0, 0, 0, 7, 0, 0, 0, 0, 0x50, 0x18, 0, 0, 0, 0, 0, 0,
@@ -218,6 +250,9 @@ mod tests {
         p.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         p.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         p.extend(seg);
+        for end in 0..p.len() {
+            assert!(parse(&p[..end]).is_none(), "accepted {end} of {} IPv6 bytes", p.len());
+        }
         let parsed = parse(&p).unwrap();
         assert_eq!(parsed.src_port, 8080);
         assert!(matches!(

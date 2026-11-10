@@ -3,27 +3,26 @@
 //! retry on every frame.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use kube::Client;
 use serde_json::Value;
 
-/// Documents by apiVersion. `None` records a fetch that failed.
-type Cache = Mutex<HashMap<String, Option<Arc<Value>>>>;
+/// Documents by apiVersion for one connection. Clusters may serve different schemas for the
+/// same version, and a failed fetch on one cluster must not disable completion on another.
+#[derive(Default)]
+pub struct Cache(Mutex<HashMap<String, Option<Arc<Value>>>>);
 
-fn cache() -> &'static Cache {
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
+impl Cache {
+    /// `None` before a fetch has finished; `Some(None)` after one failed.
+    pub fn cached(&self, api_version: &str) -> Option<Option<Arc<Value>>> {
+        self.0.lock().unwrap().get(api_version).cloned()
+    }
 
-/// `None` before a fetch has finished; `Some(None)` after one failed.
-pub fn cached(api_version: &str) -> Option<Option<Arc<Value>>> {
-    cache().lock().unwrap().get(api_version).cloned()
-}
-
-pub fn remember(api_version: &str, doc: Option<Arc<Value>>) {
-    cache().lock().unwrap().insert(api_version.to_string(), doc);
+    pub fn remember(&self, api_version: &str, doc: Option<Arc<Value>>) {
+        self.0.lock().unwrap().insert(api_version.to_string(), doc);
+    }
 }
 
 /// Fetches the OpenAPI v3 document for `api_version`, such as `apps/v1` or `v1`.
@@ -174,5 +173,16 @@ mod tests {
     #[test]
     fn a_kind_from_another_group_is_not_found() {
         assert!(kind_schema(&doc(), "v1", "Deployment").is_none());
+    }
+
+    #[test]
+    fn connection_caches_keep_schemas_and_failures_apart() {
+        let a = Cache::default();
+        let b = Cache::default();
+        a.remember("example.io/v1", Some(Arc::new(json!({"cluster": "a"}))));
+        assert!(b.cached("example.io/v1").is_none());
+        b.remember("example.io/v1", None);
+        assert_eq!(a.cached("example.io/v1").flatten().unwrap()["cluster"], "a");
+        assert_eq!(b.cached("example.io/v1"), Some(None));
     }
 }

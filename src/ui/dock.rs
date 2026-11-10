@@ -101,6 +101,25 @@ impl Dock {
         self.active = self.tabs.len() - 1;
         self.open = true;
     }
+
+    /// Closes tab `index`. The tab that was active stays active: a tab closed to its left moves it
+    /// one place down, and closing the active tab itself hands over to the one that takes its place.
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+        if self.tabs.is_empty() {
+            self.open = false;
+            self.maximized = false;
+        }
+    }
 }
 
 impl DockKind {
@@ -339,14 +358,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                 });
             });
         if let Some(i) = close {
-            dock.tabs.remove(i);
-            if dock.active >= dock.tabs.len() {
-                dock.active = dock.tabs.len().saturating_sub(1);
-            }
-            if dock.tabs.is_empty() {
-                dock.open = false;
-                dock.maximized = false;
-            }
+            dock.close_tab(i);
         }
         if !dock.open || dock.tabs.is_empty() {
             return;
@@ -715,7 +727,7 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
     }
     super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
         area.show(ui, |ui| {
-            e.editor.show(ui, &mut e.text, &conn.client, editable, p);
+            e.editor.show(ui, &mut e.text, conn, editable, p);
         })
     });
 }
@@ -774,7 +786,51 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
     let editable = c.creating.is_none();
     super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
         area.show(ui, |ui| {
-            c.editor.show(ui, &mut c.text, &conn.client, editable, p);
+            c.editor.show(ui, &mut c.text, conn, editable, p);
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dock(titles: &[&str], active: usize) -> Dock {
+        let mut dock = Dock::default();
+        for title in titles {
+            dock.open_tab(DockKind::create("default".into()));
+            dock.tabs.last_mut().unwrap().title = (*title).to_string();
+        }
+        dock.active = active;
+        dock
+    }
+
+    fn active(dock: &Dock) -> &str {
+        &dock.tabs[dock.active].title
+    }
+
+    #[test]
+    fn closing_another_tab_keeps_the_active_one() {
+        // To the left of the active tab: the active one moves down a place with the rest.
+        let mut d = dock(&["a", "b", "c"], 1);
+        d.close_tab(0);
+        assert_eq!(active(&d), "b");
+        // To its right: nothing moves.
+        let mut d = dock(&["a", "b", "c"], 1);
+        d.close_tab(2);
+        assert_eq!(active(&d), "b");
+    }
+
+    #[test]
+    fn closing_the_active_tab_hands_over_to_its_neighbour() {
+        let mut d = dock(&["a", "b", "c"], 1);
+        d.close_tab(1);
+        assert_eq!(active(&d), "c");
+        d.close_tab(1);
+        assert_eq!(active(&d), "a");
+        d.close_tab(0);
+        assert!(d.tabs.is_empty() && !d.open && d.active == 0);
+        // Nothing left to close.
+        d.close_tab(0);
+    }
 }

@@ -9,7 +9,7 @@ use crate::db::{self, Proto, Reader, Sniff};
 use crate::dns;
 use crate::h2::{self, H2Flow};
 use crate::http::{self, Message, Parser, Role, StartLine};
-use crate::packet::{self, FIN, RST, SYN, Transport};
+use crate::packet::{self, ACK, FIN, RST, SYN, Transport};
 use crate::reassembly::Reassembler;
 
 /// A request nobody answered is reported after this long.
@@ -251,11 +251,21 @@ impl Engine {
 
     fn tcp_packet(&mut self, src: Addr, dst: Addr, seq: u32, flags: u8, payload: &[u8], now_us: u64) -> Vec<Event> {
         let (key, dir) = if src <= dst { ((src, dst), 0) } else { ((dst, src), 1) };
+        let mut out = Vec::new();
+        // A SYN that opens a connection, on a pair of addresses still being followed: the end of
+        // the earlier connection went unseen. Its sequence numbers and half-read messages mean
+        // nothing to the new one, so what it still owed is reported and the new one starts clean.
+        if flags & SYN != 0
+            && flags & ACK == 0
+            && let Some(mut old) = self.flows.remove(&key)
+        {
+            out.extend(flush_flow(&mut old, &self.node));
+        }
         if !self.flows.contains_key(&key) {
             // A new connection is tracked from its SYN, which pins the sequence numbers; one we join
             // late from its first data. A bare ACK or FIN isn't worth a slot.
             if (payload.is_empty() && flags & SYN == 0) || self.flows.len() >= MAX_FLOWS {
-                return Vec::new();
+                return self.dedupe(out, now_us);
             }
             self.flows.insert(
                 key,
@@ -275,7 +285,6 @@ impl Engine {
         let flow = self.flows.get_mut(&key).expect("flow was just inserted");
         flow.last_us = now_us;
 
-        let mut out = Vec::new();
         if matches!(flow.kind, Kind::Other) {
             // Nothing to read, but still watch for the end of the connection.
         } else {
@@ -447,9 +456,16 @@ fn expire_flow(flow: &mut Flow, now_us: u64, node: &str) -> Vec<Event> {
                 .front()
                 .is_some_and(|req| now_us.saturating_sub(req.finished_us) > UNANSWERED_US)
             {
-                let req = http.waiting.pop_front();
-                http.responses.head_requests.pop_front();
-                out.extend(unanswered(http, req, node));
+                let Some(req) = http.waiting.pop_front() else { break };
+                // Responses come in the order of their requests, so one being read now answers
+                // this request: a stream of events or a slow download was answered, and is
+                // reported with what has come of it rather than as a request nobody answered.
+                let started = http.responses.take_started(now_us);
+                if started.is_none() {
+                    // Never answered: its place among the responses still expected goes with it.
+                    http.responses.head_requests.pop_front();
+                }
+                out.push(build(http, req, started, node));
             }
         }
         _ => {}
@@ -578,6 +594,11 @@ fn on_data(http: &mut HttpFlow, from_client: bool, bytes: &[u8], now_us: u64, no
         for resp in http.responses.feed(bytes, now_us) {
             out.extend(exchange(http, Some(resp), node));
         }
+        // Once the responses can't be read (the connection became a WebSocket, or went out of
+        // step), later requests could only ever be reported as unanswered: stop reading them too.
+        if http.responses.is_dead() {
+            http.requests.stop();
+        }
     }
     out
 }
@@ -586,10 +607,6 @@ fn on_data(http: &mut HttpFlow, from_client: bool, bytes: &[u8], now_us: u64, no
 fn exchange(http: &mut HttpFlow, resp: Option<Message>, node: &str) -> Option<Event> {
     let req = http.waiting.pop_front()?;
     Some(build(http, req, resp, node))
-}
-
-fn unanswered(http: &HttpFlow, req: Option<Message>, node: &str) -> Option<Event> {
-    Some(build(http, req?, None, node))
 }
 
 /// Reports every request still waiting, without a response.
@@ -618,11 +635,23 @@ fn build(http: &HttpFlow, req: Message, resp: Option<Message>, node: &str) -> Ev
         ),
         _ => (0, String::new(), Vec::new(), Body::default(), 0),
     };
+    // What was asked goes into the id with where in the connection it was asked. The place alone
+    // is not enough: a client's port is soon used for another connection, whose first request sits
+    // at the same offset, and would be dropped as a second sighting of the earlier one. The
+    // request reads the same at every capture point, which only differ in the addresses.
+    let host = req
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map_or("", |(_, value)| value.as_str());
     let id = fnv(&[
         b"http",
         &ip_bytes(http.client.0),
         &http.client.1.to_be_bytes(),
         &req.offset.to_be_bytes(),
+        method.as_bytes(),
+        path.as_bytes(),
+        host.as_bytes(),
     ]);
     Event::Http(Box::new(HttpExchange {
         id,
@@ -744,6 +773,20 @@ mod tests {
     }
 
     #[test]
+    fn a_port_used_again_for_another_request_is_not_taken_for_a_second_sighting() {
+        let mut e = Engine::new("n", true);
+        let other = (Ipv4Addr::new(10, 0, 3, 3), 8080);
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        // Two connections from the same port to two services, each with one request at offset 0.
+        e.packet(&tcp(C, S, 1, PSH, b"GET /cart HTTP/1.1\r\nHost: cart\r\n\r\n"), 1);
+        let first = http_events(e.packet(&tcp(S, C, 1, PSH, resp), 2));
+        e.packet(&tcp(C, other, 1, PSH, b"GET /cart HTTP/1.1\r\nHost: orders\r\n\r\n"), 3);
+        let second = http_events(e.packet(&tcp(other, C, 1, PSH, resp), 4));
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first[0].id, second[0].id);
+    }
+
+    #[test]
     fn unanswered_requests_are_reported_after_a_timeout() {
         let mut e = Engine::new("n", true);
         e.packet(&tcp(C, S, 1, PSH, b"GET /slow HTTP/1.1\r\n\r\n"), 1_000);
@@ -752,6 +795,62 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].status, 0);
         assert_eq!(got[0].path, "/slow");
+    }
+
+    #[test]
+    fn a_response_still_streaming_is_reported_with_its_status_not_as_unanswered() {
+        let mut e = Engine::new("n", true);
+        e.packet(&tcp(C, S, 1, PSH, b"GET /events HTTP/1.1\r\n\r\n"), 1_000);
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata:1\r\n";
+        assert!(http_events(e.packet(&tcp(S, C, 1, PSH, head), 3_000)).is_empty());
+        // Long after the request, the stream still runs.
+        let got = http_events(e.sweep(40_000_000));
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].path.as_str(), got[0].status), ("/events", 200));
+        assert_eq!(got[0].latency_us, 2_000);
+        assert_eq!(got[0].response_body.text, "data:1");
+        // Its end, and the close of the connection, report nothing more.
+        let end = b"0\r\n\r\n";
+        assert!(http_events(e.packet(&tcp(S, C, 1 + head.len() as u32, PSH, end), 41_000_000)).is_empty());
+        assert!(
+            http_events(e.packet(&tcp(S, C, 1 + (head.len() + end.len()) as u32, RST, b""), 41_000_001)).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_websocket_upgrade_is_reported_as_answered() {
+        let mut e = Engine::new("n", true);
+        let req = b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        e.packet(&tcp(C, S, 1, PSH, req), 1_000);
+        let resp = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        let got = http_events(e.packet(&tcp(S, C, 1, PSH, resp), 2_000));
+        assert_eq!((got.len(), got[0].status), (1, 101));
+        // The frames that follow are not HTTP, and nothing more comes of the connection.
+        let frame = b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58";
+        assert!(e.packet(&tcp(C, S, 1 + req.len() as u32, PSH, frame), 3_000).is_empty());
+        assert!(
+            e.packet(&tcp(S, C, 1 + resp.len() as u32, PSH, b"\x81\x02hi"), 4_000)
+                .is_empty()
+        );
+        assert!(e.sweep(60_000_000).is_empty());
+    }
+
+    #[test]
+    fn a_new_connection_on_the_same_addresses_starts_clean() {
+        let mut e = Engine::new("n", true);
+        // The first connection still owes a response, and its close is never seen.
+        e.packet(&tcp(C, S, 1_000, PSH, b"GET /old HTTP/1.1\r\n\r\n"), 1_000);
+        // Later the same ports open a new connection, with sequence numbers of its own.
+        let later = 90_000_000;
+        let got = http_events(e.packet(&tcp(C, S, 700_000, SYN, b""), later));
+        assert_eq!((got.len(), got[0].path.as_str(), got[0].status), (1, "/old", 0));
+        e.packet(&tcp(S, C, 5_000_000, SYN | ACK, b""), later + 1);
+        e.packet(&tcp(C, S, 700_001, PSH, b"GET /new HTTP/1.1\r\n\r\n"), later + 2);
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let got = http_events(e.packet(&tcp(S, C, 5_000_001, PSH, resp), later + 3));
+        assert_eq!((got.len(), got[0].path.as_str(), got[0].status), (1, "/new", 200));
+        assert_eq!(e.flow_count(), 1);
     }
 
     #[test]

@@ -198,10 +198,15 @@ where
 
 pub async fn install(conn: Arc<Connection>, opts: InstallOptions) -> Result<()> {
     let namespaces: Api<Namespace> = Api::all(conn.client.clone());
-    if let Some(existing) = namespaces.get_opt(NAMESPACE).await?
-        && !is_ours(&existing)
-    {
-        bail!("the namespace {NAMESPACE} already exists and wasn't created by Kaleido");
+    if let Some(existing) = namespaces.get_opt(NAMESPACE).await? {
+        if !is_ours(&existing) {
+            bail!("the namespace {NAMESPACE} already exists and wasn't created by Kaleido");
+        }
+        // Nothing can be created in a namespace that is on its way out, and the API server's own
+        // refusal doesn't say that waiting is all it takes.
+        if existing.metadata.deletion_timestamp.is_some() {
+            bail!("the namespace {NAMESPACE} is still being removed after an uninstall; try again in a moment");
+        }
     }
     apply(&namespaces, NAMESPACE, &namespace_manifest())
         .await
@@ -827,9 +832,12 @@ impl Resolver {
                 }
             }
         }
+        // A pod that has finished keeps its address in its status, though the cluster has given
+        // it to another pod since: only pods that still run (or are about to) name an address.
         let runnable: Vec<&Arc<kube::api::DynamicObject>> = pods
             .iter()
             .filter(|pod| pod.data["spec"]["hostNetwork"].as_bool() != Some(true))
+            .filter(|pod| !matches!(pod.data["status"]["phase"].as_str(), Some("Succeeded" | "Failed")))
             .collect();
         for svc in services {
             let namespace = svc.metadata.namespace.clone().unwrap_or_default();
@@ -1216,6 +1224,20 @@ mod tests {
         let r = Resolver::from_objects(&[], &[], &[pod("cart-7d9f-abc", "10.0.0.7", owner)], &[]);
         assert_eq!(r.group("10.0.0.7").unwrap().key(), "shop/cart");
         assert_eq!(r.group("10.0.0.7").unwrap().kind, "Deployment");
+    }
+
+    #[test]
+    fn a_finished_pod_does_not_name_the_address_it_left_behind() {
+        let job = json!({"kind": "Job", "name": "backup", "controller": true, "apiVersion": "batch/v1", "uid": "j"});
+        let rs =
+            json!({"kind": "ReplicaSet", "name": "cart-7d9f", "controller": true, "apiVersion": "apps/v1", "uid": "u"});
+        // The Job's pod finished and the address went to a pod of cart. `zz-` sorts last, which is
+        // the order the pods are read in.
+        let mut done = pod("zz-backup-1", "10.0.0.7", job);
+        Arc::get_mut(&mut done).unwrap().data["status"]["phase"] = json!("Succeeded");
+        let r = Resolver::from_objects(&[], &[], &[pod("cart-7d9f-abc", "10.0.0.7", rs), done], &[]);
+        assert_eq!(r.get("10.0.0.7").unwrap().name, "cart-7d9f-abc");
+        assert_eq!(r.group("10.0.0.7").unwrap().key(), "shop/cart");
     }
 
     #[test]

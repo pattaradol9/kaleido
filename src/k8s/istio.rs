@@ -161,9 +161,8 @@ pub fn revision_of(labels: &BTreeMap<String, String>) -> String {
 
 /// The version in an image reference: `docker.io/istio/pilot:1.24.0-distroless` is `1.24.0`.
 pub fn image_version(image: &str) -> Option<String> {
-    if image.contains('@') && !image.contains(':') {
-        return None;
-    }
+    // A digest pins the image without saying its version; a tag in front of it still does.
+    let image = image.split_once('@').map_or(image, |(name, _)| name);
     // A registry port (`host:5000/img`) is not a tag.
     let tag = image.rsplit_once(':').map(|(_, t)| t).filter(|t| !t.contains('/'))?;
     let tag = tag
@@ -1897,6 +1896,11 @@ mod tests {
             Some("1.24.0")
         );
         assert_eq!(image_version("registry:5000/istio/pilot").as_deref(), None);
+        assert_eq!(
+            image_version("docker.io/istio/pilot:1.24.0@sha256:0f1e2d3c").as_deref(),
+            Some("1.24.0")
+        );
+        assert_eq!(image_version("docker.io/istio/pilot@sha256:0f1e2d3c").as_deref(), None);
         assert_eq!(
             image_version("registry:5000/istio/pilot:1.20.1").as_deref(),
             Some("1.20.1")
