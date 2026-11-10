@@ -74,6 +74,7 @@ enum ReleaseTab {
     History,
     Notes,
     Manifest,
+    Upgrade,
 }
 
 #[derive(Default)]
@@ -88,6 +89,14 @@ struct ReleaseDetail {
     notes: Loadable<String>,
     manifest: Loadable<String>,
     upgrade: Loadable<String>,
+    /// The `repo/chart` the release is upgraded from, and the versions that repository offers.
+    versions: Loadable<(String, Vec<Chart>)>,
+    /// The version picked on the Upgrade tab.
+    target: String,
+    /// The version a running upgrade moves the release to; `None` while Save applies values.
+    upgrading_to: Option<String>,
+    /// Set when the release's chart changed, so the list behind the panel is reloaded.
+    chart_changed: bool,
 }
 
 #[derive(Default)]
@@ -165,6 +174,9 @@ pub fn releases(
                 release_detail(ui, detail, &h, p, actions, &mut close);
             });
         });
+        if std::mem::take(&mut detail.chart_changed) {
+            state.refresh_after_op = true;
+        }
         if close {
             state.release = None;
         }
@@ -174,10 +186,11 @@ pub fn releases(
     // line below only shows before the first list has arrived.
     let busy = state.releases.loading();
     let label = if busy { "Refreshing…" } else { "Refresh" };
-    if ui
-        .add_enabled(!busy, super::Button::new(label, p).icon(super::Icon::Reload))
-        .clicked()
-    {
+    let refresh = super::toolbar(ui, |ui| {
+        ui.add_enabled(!busy, super::Button::new(label, p).icon(super::Icon::Reload))
+            .clicked()
+    });
+    if refresh {
         state.releases.start(&ctx, h.clone().releases());
     }
     if error_or_spinner(ui, &state.releases, p) {
@@ -252,6 +265,117 @@ pub fn releases(
     }
 }
 
+/// The Upgrade tab: pick a chart version from the repository and apply it, reapplying the values
+/// the release was installed with.
+fn upgrade_tab(ui: &mut egui::Ui, d: &mut ReleaseDetail, h: &Helm, p: &Palette) {
+    let ctx = ui.ctx().clone();
+    let (chart, current) = helm::split_chart(&d.chart);
+    if d.versions.idle() {
+        let (h, chart, current) = (h.clone(), chart.clone(), current.clone());
+        d.versions.start(&ctx, async move {
+            let chart_ref = h.clone().resolve_chart(chart, current).await?;
+            let versions = h.chart_versions(chart_ref.clone()).await?;
+            Ok((chart_ref, versions))
+        });
+    }
+    if error_or_spinner(ui, &d.versions, p) {
+        return;
+    }
+    let Some(Ok((chart_ref, versions))) = &d.versions.value else {
+        return;
+    };
+    if versions.is_empty() {
+        ui.label(RichText::new(format!("{chart_ref} has no versions in the repository index.")).color(p.muted));
+        return;
+    }
+    if !versions.iter().any(|v| v.version == d.target) {
+        d.target = versions[0].version.clone();
+    }
+    // The values the release holds now. Unsaved edits on the Values tab are not applied.
+    let values = match &d.values.value {
+        Some(Ok(v)) if v.trim() != "null" => Some(v.clone()),
+        Some(Ok(_)) => Some(String::new()),
+        _ => None,
+    };
+    let busy = d.upgrade.loading();
+    egui::Grid::new("upgrade")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Chart");
+            ui.label(RichText::new(chart_ref).color(p.muted));
+            ui.end_row();
+            ui.label("Current version");
+            ui.label(&current);
+            ui.end_row();
+            ui.label("Upgrade to");
+            let shown = versions
+                .iter()
+                .find(|v| v.version == d.target)
+                .map(|v| format!("{} (app {})", v.version, v.app_version))
+                .unwrap_or_default();
+            ui.add_enabled_ui(!busy, |ui| {
+                super::select(ui, &shown, 260.0, p, |ui| {
+                    super::scroll_within(
+                        ui,
+                        f32::from(ui.spacing().menu_margin.right),
+                        egui::ScrollArea::vertical().max_height(380.0),
+                        |area, ui| {
+                            area.show(ui, |ui| {
+                                for v in versions.iter().take(100) {
+                                    let mut label = format!("{} (app {})", v.version, v.app_version);
+                                    if v.version == current {
+                                        label.push_str(" - current");
+                                    }
+                                    ui.selectable_value(&mut d.target, v.version.clone(), label);
+                                }
+                            })
+                        },
+                    );
+                });
+            });
+            ui.end_row();
+        });
+    ui.add_space(space::M);
+    ui.label(
+        RichText::new(
+            "The release's own values are applied again with the new chart version, so its configuration \
+             stays as it is. Values the new chart adds take that chart's defaults.",
+        )
+        .color(p.muted)
+        .size(12.0),
+    );
+    ui.add_space(space::M);
+    ui.horizontal(|ui| {
+        let same = d.target == current;
+        let ready = values.is_some() && !same && !busy;
+        let label = if same {
+            "Already on this version".to_string()
+        } else {
+            format!("Upgrade to {}", d.target)
+        };
+        if ui.add_enabled(ready, super::Button::new(&label, p).primary()).clicked()
+            && let Some(values) = values
+        {
+            let (h, ns, name, version, chart_ref) = (
+                h.clone(),
+                d.namespace.clone(),
+                d.name.clone(),
+                d.target.clone(),
+                chart_ref.clone(),
+            );
+            d.upgrading_to = Some(version.clone());
+            d.upgrade.start(&ctx, async move {
+                h.upgrade_values(ns, name, chart_ref, version, values).await
+            });
+        }
+        if busy {
+            ui.add(egui::Spinner::new());
+            ui.label(RichText::new("Upgrading…").color(p.muted));
+        }
+    });
+}
+
 fn release_detail(
     ui: &mut egui::Ui,
     d: &mut ReleaseDetail,
@@ -269,11 +393,25 @@ fn release_detail(
     d.history.poll();
     d.notes.poll();
     d.manifest.poll();
+    d.versions.poll();
     if d.upgrade.poll() {
+        let target = d.upgrading_to.take();
         match &d.upgrade.value {
             Some(Ok(_)) => {
-                actions.push(Action::Toast(format!("Release {} upgraded", d.name), false));
                 d.history = Loadable::default();
+                d.notes = Loadable::default();
+                d.manifest = Loadable::default();
+                match target {
+                    Some(version) => {
+                        actions.push(Action::Toast(
+                            format!("Release {} upgraded to {version}", d.name),
+                            false,
+                        ));
+                        d.chart = format!("{}-{version}", helm::split_chart(&d.chart).0);
+                        d.chart_changed = true;
+                    }
+                    None => actions.push(Action::Toast(format!("Release {} upgraded", d.name), false)),
+                }
             }
             Some(Err(e)) => actions.push(Action::Toast(format!("Upgrade failed: {e}"), true)),
             None => {}
@@ -306,6 +444,7 @@ fn release_detail(
     ui.horizontal(|ui| {
         for (tab, label) in [
             (ReleaseTab::Values, "Values"),
+            (ReleaseTab::Upgrade, "Upgrade"),
             (ReleaseTab::History, "History"),
             (ReleaseTab::Notes, "Notes"),
             (ReleaseTab::Manifest, "Manifest"),
@@ -344,14 +483,7 @@ fn release_detail(
                         let (h, ns, name, values) =
                             (h.clone(), d.namespace.clone(), d.name.clone(), d.values_text.clone());
                         d.upgrade.start(&ctx, async move {
-                            let found = h.clone().search(chart.clone()).await?;
-                            let chart_ref = found
-                                .into_iter()
-                                .find(|c| c.name.rsplit('/').next() == Some(chart.as_str()))
-                                .map(|c| c.name)
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("chart {chart} is not in any configured Helm repository")
-                                })?;
+                            let chart_ref = h.clone().resolve_chart(chart, version.clone()).await?;
                             h.upgrade_values(ns, name, chart_ref, version, values).await
                         });
                     }
@@ -360,15 +492,26 @@ fn release_detail(
                     }
                 });
             });
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut d.values_text)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(24),
-                );
-            });
+            super::scroll_within(
+                ui,
+                space::M,
+                egui::ScrollArea::both().auto_shrink([false, false]),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut d.values_text)
+                                // Per release: egui keeps undo history by id, and Ctrl+Z must not bring back
+                                // the values of the release that was open before (which Save would apply).
+                                .id(egui::Id::new(("helm-release-values", &d.namespace, &d.name)))
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(24),
+                        );
+                    })
+                },
+            );
         }
+        ReleaseTab::Upgrade => upgrade_tab(ui, d, h, p),
         ReleaseTab::History => {
             if d.history.idle() {
                 d.history
@@ -378,39 +521,49 @@ fn release_detail(
                 return;
             }
             let Some(Ok(revisions)) = &d.history.value else { return };
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("history")
-                    .num_columns(5)
-                    .striped(true)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        for t in ["Rev", "Status", "Chart", "Updated", ""] {
-                            ui.label(RichText::new(t).color(p.muted).semibold());
-                        }
-                        ui.end_row();
-                        for (i, r) in revisions.iter().enumerate() {
-                            ui.label(r.revision.to_string());
-                            ui.label(RichText::new(&r.status).color(p.health(util::status_health(&r.status))))
-                                .on_hover_text(&r.description);
-                            ui.label(&r.chart);
-                            ui.label(r.updated.split('.').next().unwrap_or(&r.updated));
-                            if i > 0 && super::small_button(ui, "Rollback", p).clicked() {
-                                actions.push(Action::Confirm {
-                                    title: format!("Rollback {} to revision {}?", d.name, r.revision),
-                                    message: format!("helm rollback {} {} -n {}", d.name, r.revision, d.namespace),
-                                    op: Op::HelmRollback {
-                                        namespace: d.namespace.clone(),
-                                        name: d.name.clone(),
-                                        revision: r.revision,
-                                    },
-                                });
-                            } else if i == 0 {
-                                ui.label(RichText::new("current").color(p.muted));
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
+            super::scroll_within(
+                ui,
+                space::M,
+                egui::ScrollArea::vertical().auto_shrink([false, false]),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        egui::Grid::new("history")
+                            .num_columns(5)
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for t in ["Rev", "Status", "Chart", "Updated", ""] {
+                                    ui.label(RichText::new(t).color(p.muted).semibold());
+                                }
+                                ui.end_row();
+                                for (i, r) in revisions.iter().enumerate() {
+                                    ui.label(r.revision.to_string());
+                                    ui.label(RichText::new(&r.status).color(p.health(util::status_health(&r.status))))
+                                        .on_hover_text(&r.description);
+                                    ui.label(&r.chart);
+                                    ui.label(r.updated.split('.').next().unwrap_or(&r.updated));
+                                    if i > 0 && super::small_button(ui, "Rollback", p).clicked() {
+                                        actions.push(Action::Confirm {
+                                            title: format!("Rollback {} to revision {}?", d.name, r.revision),
+                                            message: format!(
+                                                "helm rollback {} {} -n {}",
+                                                d.name, r.revision, d.namespace
+                                            ),
+                                            op: Op::HelmRollback {
+                                                namespace: d.namespace.clone(),
+                                                name: d.name.clone(),
+                                                revision: r.revision,
+                                            },
+                                        });
+                                    } else if i == 0 {
+                                        ui.label(RichText::new("current").color(p.muted));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    })
+                },
+            );
         }
         ReleaseTab::Notes | ReleaseTab::Manifest => {
             let (loadable, notes) = if d.tab == ReleaseTab::Notes {
@@ -431,13 +584,20 @@ fn release_detail(
             }
             if let Some(Ok(text)) = &loadable.value {
                 let mut t = text.clone();
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut t)
-                            .code_editor()
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+                super::scroll_within(
+                    ui,
+                    space::M,
+                    egui::ScrollArea::both().auto_shrink([false, false]),
+                    |area, ui| {
+                        area.show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut t)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY),
+                            );
+                        })
+                    },
+                );
             }
         }
     }
@@ -656,17 +816,24 @@ fn chart_detail(
         ui.label("Version");
         let before = d.version.clone();
         super::select(ui, &before, 220.0, p, |ui| {
-            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                if let Some(Ok(versions)) = &d.versions.value {
-                    for v in versions.iter().take(100) {
-                        ui.selectable_value(
-                            &mut d.version,
-                            v.version.clone(),
-                            format!("{} (app {})", v.version, v.app_version),
-                        );
-                    }
-                }
-            });
+            super::scroll_within(
+                ui,
+                f32::from(ui.spacing().menu_margin.right),
+                egui::ScrollArea::vertical().max_height(380.0),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        if let Some(Ok(versions)) = &d.versions.value {
+                            for v in versions.iter().take(100) {
+                                ui.selectable_value(
+                                    &mut d.version,
+                                    v.version.clone(),
+                                    format!("{} (app {})", v.version, v.app_version),
+                                );
+                            }
+                        }
+                    })
+                },
+            );
         });
         if before != d.version {
             d.readme
@@ -731,14 +898,23 @@ fn chart_detail(
             }
         });
         error_or_spinner(ui, &form.values, p);
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut form.values_text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(24),
-            );
-        });
+        super::scroll_within(
+            ui,
+            space::M,
+            egui::ScrollArea::both().auto_shrink([false, false]),
+            |area, ui| {
+                area.show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut form.values_text)
+                            // Per chart, so undo never brings back another chart's values.
+                            .id(egui::Id::new(("helm-install-values", &d.chart.name)))
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(24),
+                    );
+                })
+            },
+        );
         if cancel {
             d.install = None;
         }
@@ -749,9 +925,16 @@ fn chart_detail(
         return;
     }
     if let Some(Ok(_)) = &d.readme.value {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui_commonmark::CommonMarkViewer::new().show(ui, &mut d.markdown, &d.readme_text);
-        });
+        super::scroll_within(
+            ui,
+            space::M,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |area, ui| {
+                area.show(ui, |ui| {
+                    egui_commonmark::CommonMarkViewer::new().show(ui, &mut d.markdown, &d.readme_text);
+                })
+            },
+        );
     }
 }
 

@@ -18,9 +18,24 @@ use crate::k8s::conn::Connection;
 
 const SCROLLBACK: usize = 5_000;
 
+/// Feeds what the program printed to the screen model. The bytes are whatever the program sends;
+/// should vt100 panic on some sequence, the screen starts afresh instead. Left alone, the panic
+/// would poison the lock, and the next frame that draws the terminal would take the app down.
+fn feed(parser: &Mutex<vt100::Parser>, bytes: &[u8]) {
+    let mut parser = parser.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.process(bytes)));
+    if fed.is_err() {
+        tracing::warn!("the terminal screen could not follow the output; it was reset");
+        let (rows, cols) = parser.screen().size();
+        *parser = vt100::Parser::new(rows, cols, SCROLLBACK);
+    }
+}
+
 enum Resizer {
     Pty(Box<dyn MasterPty + Send>),
-    Kube(futures::channel::mpsc::Sender<TerminalSize>),
+    /// The latest size for the pod's terminal, which one task sends on in order (see
+    /// [`TermSession::from_attached`]).
+    Kube(tokio::sync::watch::Sender<(u16, u16)>),
     None,
 }
 
@@ -77,15 +92,7 @@ impl TermSession {
                 });
             }
             Resizer::Kube(tx) => {
-                let mut tx = tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx
-                        .send(TerminalSize {
-                            width: cols,
-                            height: rows,
-                        })
-                        .await;
-                });
+                let _ = tx.send((rows, cols));
             }
             Resizer::None => {}
         }
@@ -130,7 +137,7 @@ impl TermSession {
                 if n == 0 {
                     break;
                 }
-                out.lock().unwrap().process(&buf[..n]);
+                feed(&out, &buf[..n]);
                 repaint.request_repaint();
             }
         });
@@ -217,7 +224,29 @@ impl TermSession {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
         let mut stdout = process.stdout().context("exec has no stdout")?;
         let mut stdin = process.stdin().context("exec has no stdin")?;
-        let resizer = process.terminal_size().map(Resizer::Kube).unwrap_or(Resizer::None);
+        let mut tasks = Vec::new();
+        let resizer = match process.terminal_size() {
+            Some(mut sizes) => {
+                // One task sends the sizes, so they arrive in order and the last one wins when the
+                // window is dragged faster than they can be sent. It starts with the size the
+                // screen model has: until told, the pod's terminal has none, and full-screen
+                // programs draw for a 0 x 0 screen.
+                let (latest, mut changes) = tokio::sync::watch::channel((rows, cols));
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        let (height, width) = *changes.borrow_and_update();
+                        if sizes.send(TerminalSize { width, height }).await.is_err() {
+                            break;
+                        }
+                        if changes.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                Resizer::Kube(latest)
+            }
+            None => Resizer::None,
+        };
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         let out = parser.clone();
@@ -227,7 +256,7 @@ impl TermSession {
                 if n == 0 {
                     break;
                 }
-                out.lock().unwrap().process(&buf[..n]);
+                feed(&out, &buf[..n]);
                 ctx.request_repaint();
             }
         });
@@ -238,13 +267,14 @@ impl TermSession {
                 }
             }
         });
+        tasks.extend([reader, writer]);
         Ok(Self {
             parser,
             input: tx,
             resizer: Mutex::new(resizer),
             exited: Arc::new(Mutex::new(None)),
             size: Mutex::new((rows, cols)),
-            tasks: vec![reader, writer],
+            tasks,
             // Aborting the tasks closes the exec websocket, which ends the remote shell.
             killer: None,
         })

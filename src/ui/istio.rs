@@ -115,6 +115,7 @@ pub fn show(
     let helm = helm_for(settings, &conn.entry);
     let istioctl = Istioctl {
         binary: settings.istioctl().to_string(),
+        auto: settings.istioctl_path.is_empty(),
         entry: Some(conn.entry.clone()),
     };
     let state = &mut view.istio;
@@ -154,7 +155,7 @@ pub fn show(
         }
     }
 
-    ui.horizontal(|ui| {
+    super::toolbar(ui, |ui| {
         let refreshing = releases.loading();
         if ui
             .add_enabled(
@@ -167,7 +168,7 @@ pub fn show(
         }
         let can_start = !mesh.planes.is_empty() && wizard.is_none();
         if ui
-            .add_enabled(can_start, super::Button::new("Upgrade…", p).primary())
+            .add_enabled(can_start, super::Button::new("Upgrade", p).primary())
             .on_disabled_hover_text(if mesh.planes.is_empty() {
                 "No istiod was found in this cluster"
             } else {
@@ -575,24 +576,42 @@ fn setting(ui: &mut egui::Ui, label: &str, hint: &str, p: &Palette, add: impl Fn
 
 /// A page's scrolling body, which leaves the bottom of the panel for [`footer`].
 fn body(ui: &mut egui::Ui, id: &str, extra: f32, add: impl FnOnce(&mut egui::Ui)) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height((ui.available_height() - FOOTER_HEIGHT - extra).max(120.0))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(space::XS);
-            add(ui);
-            ui.add_space(space::M);
-        });
+    super::scroll_within(
+        ui,
+        space::M,
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .max_height((ui.available_height() - FOOTER_HEIGHT - extra).max(120.0)),
+        |area, ui| {
+            area.show(ui, |ui| {
+                ui.add_space(space::XS);
+                add(ui);
+                ui.add_space(space::M);
+            })
+        },
+    );
 }
 
 /// The bar at the bottom of a page: a way back on the left, the way forward on the right.
 fn footer(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
-    ui.separator();
-    ui.horizontal(|ui| {
-        left(ui);
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
+    let line = ui.separator().rect.center().y;
+    // The items are centred between the line and the bottom edge of the panel: the panel's own
+    // margin below the content counts as part of the bar, not as extra room under it.
+    let content = ui.max_rect();
+    let bottom = content.bottom() + space::M;
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(content.left(), line),
+        egui::pos2(content.right(), bottom.max(line + super::size::CONTROL)),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(bar)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            left(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), right);
+        },
+    );
 }
 
 /// What the wizard found, so the choices that follow make sense.
@@ -633,24 +652,23 @@ fn mesh_summary(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
             ui.label(format!("{injected} namespaces, {} proxies", mesh.proxies.len()));
         });
         super::kv_row(ui, "Installed with", p, |ui| {
-            ui.horizontal(|ui| {
-                let detected = mesh.driver();
-                let other = if w.cfg.driver == Driver::Helm {
-                    Driver::Istioctl
-                } else {
-                    Driver::Helm
-                };
-                ui.label(RichText::new(w.cfg.driver.label()).semibold());
-                let note = if w.cfg.driver == detected {
-                    "detected".to_string()
-                } else {
-                    format!("detected: {}", detected.label())
-                };
-                ui.label(RichText::new(note).color(p.muted).size(12.0));
-                if super::small_button(ui, &format!("Use {} instead", other.label()), p).clicked() {
-                    w.cfg.driver = other;
-                }
-            });
+            let detected = mesh.driver();
+            let drivers = [Driver::Helm, Driver::Istioctl];
+            let labels = drivers.map(Driver::label);
+            let selected = drivers.iter().position(|d| *d == w.cfg.driver).unwrap_or(0);
+            if let Some(index) = super::segmented(ui, &labels, selected, p) {
+                w.cfg.driver = drivers[index];
+            }
+            let note = if w.cfg.driver == detected {
+                format!("Detected in this cluster: {}", detected.label())
+            } else {
+                format!(
+                    "Detected in this cluster: {}. The steps use {} instead.",
+                    detected.label(),
+                    w.cfg.driver.label()
+                )
+            };
+            ui.add(egui::Label::new(RichText::new(note).color(p.muted).size(12.0)).wrap());
         });
     });
 }
@@ -780,14 +798,7 @@ fn basics(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, ctx: &egu
     super::card_rows(ui, p, |ui| match mode {
         Mode::InPlace | Mode::Canary => {
             setting(ui, "Upgrade to version", "", p, |ui| {
-                ui.horizontal(|ui| {
-                    if super::text_field(ui, &mut w.cfg.version, "e.g. 1.31.3", 120.0).changed() {
-                        auto_revision(w);
-                    }
-                    if w.cfg.driver == Driver::Helm {
-                        versions_picker(ui, w, helm, ctx, p);
-                    }
-                });
+                version_select(ui, w, helm, ctx, p);
             });
             if mode == Mode::Canary {
                 setting(
@@ -925,25 +936,31 @@ fn namespaces_section(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palett
                             w.cfg.namespaces.clear();
                         }
                     });
-                    egui::ScrollArea::vertical()
-                        .max_height(220.0)
-                        .id_salt("istio-config-ns")
-                        .show(ui, |ui| {
-                            for n in &injected {
-                                let mut on = w.cfg.namespaces.contains(&n.name);
-                                let label = format!("{}   {}", n.name, n.binding.label());
-                                if super::checkbox(ui, &mut on, &label, p).changed() {
-                                    if on {
-                                        w.cfg.namespaces.push(n.name.clone());
-                                    } else {
-                                        w.cfg.namespaces.retain(|x| x != &n.name);
+                    super::scroll_within(
+                        ui,
+                        0.0,
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .id_salt("istio-config-ns"),
+                        |area, ui| {
+                            area.show(ui, |ui| {
+                                for n in &injected {
+                                    let mut on = w.cfg.namespaces.contains(&n.name);
+                                    let label = format!("{}   {}", n.name, n.binding.label());
+                                    if super::checkbox(ui, &mut on, &label, p).changed() {
+                                        if on {
+                                            w.cfg.namespaces.push(n.name.clone());
+                                        } else {
+                                            w.cfg.namespaces.retain(|x| x != &n.name);
+                                        }
                                     }
                                 }
-                            }
-                            if injected.is_empty() {
-                                ui.label(RichText::new("No namespace is bound to a revision.").color(p.muted));
-                            }
-                        });
+                                if injected.is_empty() {
+                                    ui.label(RichText::new("No namespace is bound to a revision.").color(p.muted));
+                                }
+                            })
+                        },
+                    );
                 });
         });
     });
@@ -1035,50 +1052,91 @@ fn auto_revision(w: &mut Wizard) {
     }
 }
 
-fn versions_picker(ui: &mut egui::Ui, w: &mut Wizard, helm: &Helm, ctx: &egui::Context, p: &Palette) {
+/// Lists the released Istio versions from the Helm repository. The chart version is the Istio
+/// version, so the list serves both drivers.
+fn load_versions(w: &mut Wizard, helm: &Helm, ctx: &egui::Context) {
+    let h = helm.clone();
+    w.versions.start(ctx, async move {
+        istio::ensure_repo(&h, true).await?;
+        h.chart_versions(format!("{REPO_NAME}/istiod")).await
+    });
+}
+
+/// The newest release in the list: the highest stable SemVer. Pre-releases such as `1.32.0-rc.1`
+/// are left out.
+fn latest_version(list: &[Chart]) -> Option<String> {
+    list.iter()
+        .filter_map(|c| {
+            let v = semver::Version::parse(&c.version).ok()?;
+            v.pre.is_empty().then(|| (v, c.version.clone()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, text)| text)
+}
+
+/// The version to upgrade to, picked from the released versions. They load on their own when the
+/// settings open. If they cannot be listed, the error, a retry and a text field stand in.
+fn version_select(ui: &mut egui::Ui, w: &mut Wizard, helm: &Helm, ctx: &egui::Context, p: &Palette) {
+    if w.versions.idle() {
+        load_versions(w, helm, ctx);
+    }
     if w.versions.loading() {
-        ui.add(egui::Spinner::new());
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new());
+            ui.label(RichText::new("Loading versions…").color(p.muted));
+        });
         return;
     }
+    let mut picked = None;
+    let mut error = None;
     match &w.versions.value {
         Some(Ok(list)) if !list.is_empty() => {
-            let mut picked = None;
-            super::select(ui, "Versions", 120.0, p, |ui| {
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for chart in list.iter().take(60) {
-                        if ui
-                            .selectable_label(w.cfg.version == chart.version, &chart.version)
-                            .clicked()
-                        {
-                            picked = Some(chart.version.clone());
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            if let Some(v) = picked {
-                w.cfg.version = v;
-                auto_revision(w);
-            }
-        }
-        other => {
-            let error = match other {
-                Some(Err(e)) => Some(first_line(e).to_string()),
-                _ => None,
+            let label = if w.cfg.version.is_empty() {
+                "Choose a version"
+            } else {
+                w.cfg.version.as_str()
             };
-            if super::small_button(ui, "Load versions", p)
-                .on_hover_text("Adds the Istio Helm repository if needed and lists the released chart versions")
-                .clicked()
-            {
-                let h = helm.clone();
-                w.versions.start(ctx, async move {
-                    istio::ensure_repo(&h, true).await?;
-                    h.chart_versions(format!("{REPO_NAME}/istiod")).await
-                });
+            let newest = latest_version(list);
+            super::select(ui, label, 160.0, p, |ui| {
+                super::scroll_within(
+                    ui,
+                    f32::from(ui.spacing().menu_margin.right),
+                    egui::ScrollArea::vertical().max_height(320.0),
+                    |area, ui| {
+                        area.show(ui, |ui| {
+                            for chart in list.iter().take(60) {
+                                let text = if newest.as_deref() == Some(chart.version.as_str()) {
+                                    format!("{} (latest)", chart.version)
+                                } else {
+                                    chart.version.clone()
+                                };
+                                if ui.selectable_label(w.cfg.version == chart.version, text).clicked() {
+                                    picked = Some(chart.version.clone());
+                                    ui.close();
+                                }
+                            }
+                        })
+                    },
+                );
+            });
+        }
+        Some(Ok(_)) => error = Some("No Istio versions were listed".to_string()),
+        Some(Err(e)) => error = Some(first_line(e).to_string()),
+        None => {}
+    }
+    if let Some(v) = picked {
+        w.cfg.version = v;
+        auto_revision(w);
+    }
+    if let Some(e) = error {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(e).color(p.error).size(12.0));
+            if super::small_button(ui, "Retry", p).clicked() {
+                load_versions(w, helm, ctx);
             }
-            if let Some(e) = error {
-                ui.label(RichText::new(e).color(p.error).size(12.0));
-            }
+        });
+        if super::text_field(ui, &mut w.cfg.version, "e.g. 1.31.3", 120.0).changed() {
+            auto_revision(w);
         }
     }
 }
@@ -1120,48 +1178,56 @@ fn steps(
 
     let busy = w.runs.iter().any(|r| r.load.loading());
     let mut run_index = None;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (i, step) in planned_steps.iter().enumerate() {
-            // Results of a finished run.
-            if w.runs[i].load.poll() {
-                let run = &mut w.runs[i];
-                match &run.load.value {
-                    Some(Ok(out)) => {
-                        run.done = true;
-                        run.output = out.clone();
-                        actions.push(Action::Toast(format!("{}: done", step.title), false));
-                        *releases = Loadable::default();
+    super::scroll_within(
+        ui,
+        space::M,
+        egui::ScrollArea::vertical().auto_shrink([false, false]),
+        |area, ui| {
+            area.show(ui, |ui| {
+                for (i, step) in planned_steps.iter().enumerate() {
+                    // Results of a finished run.
+                    if w.runs[i].load.poll() {
+                        let run = &mut w.runs[i];
+                        match &run.load.value {
+                            Some(Ok(out)) => {
+                                run.done = true;
+                                run.output = out.clone();
+                                actions.push(Action::Toast(format!("{}: done", step.title), false));
+                                *releases = Loadable::default();
+                            }
+                            Some(Err(e)) => {
+                                actions.push(Action::Toast(format!("{} failed: {}", step.title, first_line(e)), true))
+                            }
+                            None => {}
+                        }
                     }
-                    Some(Err(e)) => {
-                        actions.push(Action::Toast(format!("{} failed: {}", step.title, first_line(e)), true))
-                    }
-                    None => {}
+                    let waiting_on_earlier = w.runs[..i].iter().any(|r| !r.done && !r.skipped);
+                    let blockers = step.retires.as_deref().map(|rev| mesh.in_use(rev)).unwrap_or_default();
+                    let run = &mut w.runs[i];
+                    super::card(ui, p, |ui| {
+                        step_card(
+                            ui,
+                            i,
+                            step,
+                            run,
+                            mesh,
+                            &w.cfg,
+                            waiting_on_earlier,
+                            busy,
+                            &blockers,
+                            p,
+                            &mut run_index,
+                            actions,
+                        );
+                    });
+                    ui.add_space(space::S);
                 }
-            }
-            let waiting_on_earlier = w.runs[..i].iter().any(|r| !r.done && !r.skipped);
-            let blockers = step.retires.as_deref().map(|rev| mesh.in_use(rev)).unwrap_or_default();
-            let run = &mut w.runs[i];
-            super::card(ui, p, |ui| {
-                step_card(
-                    ui,
-                    i,
-                    step,
-                    run,
-                    mesh,
-                    &w.cfg,
-                    waiting_on_earlier,
-                    busy,
-                    &blockers,
-                    p,
-                    &mut run_index,
-                );
-            });
-            ui.add_space(space::S);
-        }
-        if w.runs.iter().all(|r| r.done || r.skipped) {
-            ui.label(RichText::new("All steps are finished.").color(p.ok).semibold());
-        }
-    });
+                if w.runs.iter().all(|r| r.done || r.skipped) {
+                    ui.label(RichText::new("All steps are finished.").color(p.ok).semibold());
+                }
+            })
+        },
+    );
 
     if let Some(i) = run_index {
         let step = planned_steps[i].clone();
@@ -1191,6 +1257,7 @@ fn step_card(
     blockers: &[String],
     p: &Palette,
     run_index: &mut Option<usize>,
+    actions: &mut Vec<Action>,
 ) {
     let failed = matches!(run.load.value, Some(Err(_))) && !run.done && !run.load.loading();
     ui.horizontal(|ui| {
@@ -1302,6 +1369,16 @@ fn step_card(
         }
         if !waiting_on_earlier && !busy && super::small_button(ui, "Skip", p).clicked() {
             run.skipped = true;
+        }
+        // No istioctl, or one of another version: Preferences has the install.
+        let needs_istioctl = match &run.load.value {
+            Some(Err(e)) => {
+                e.contains("istioctl") && (e.contains("No istioctl was found") || e.contains("Preferences"))
+            }
+            _ => false,
+        };
+        if failed && needs_istioctl && ui.add(super::Button::new("Open Preferences", p).small()).clicked() {
+            actions.push(Action::ShowPreferences);
         }
     });
 }

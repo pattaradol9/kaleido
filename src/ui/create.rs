@@ -437,7 +437,12 @@ impl Draft {
             .env
             .iter()
             .filter(|e| !e.key.trim().is_empty())
-            .map(|e| Map::new().set("name", e.key.trim()).set("value", e.value.as_str()).into())
+            .map(|e| {
+                Map::new()
+                    .set("name", e.key.trim())
+                    .set("value", e.value.as_str())
+                    .into()
+            })
             .collect();
         if !env.is_empty() {
             c = c.set("env", env);
@@ -575,13 +580,10 @@ impl Draft {
             Err(_) => Map::new().set("name", i.port.trim()),
         };
         let path = if i.path.trim().is_empty() { "/" } else { i.path.trim() };
-        let path = Map::new()
-            .set("path", path)
-            .set("pathType", i.path_type.as_str())
-            .set(
-                "backend",
-                Map::new().set("service", Map::new().set("name", i.service.trim()).set("port", port)),
-            );
+        let path = Map::new().set("path", path).set("pathType", i.path_type.as_str()).set(
+            "backend",
+            Map::new().set("service", Map::new().set("name", i.service.trim()).set("port", port)),
+        );
         let rule = Map::new()
             .text("host", host)
             .set("http", Map::new().set("paths", vec![Yaml::from(path)]));
@@ -654,11 +656,21 @@ impl Draft {
         if name.is_empty() {
             out.push(format!("Give the {} a name", self.kind.short().to_lowercase()));
         } else if !valid_name(self.kind, name) {
-            out.push(
-                "Names are lowercase letters, digits and '-', and start and end with a letter or digit".into(),
-            );
+            out.push(if self.kind == FormKind::Service {
+                "Service names are lowercase letters, digits and '-', start with a letter and end with a letter or digit"
+                    .into()
+            } else {
+                "Names are lowercase letters, digits and '-', and start and end with a letter or digit".into()
+            });
         } else if self.kind == FormKind::CronJob && name.len() > 52 {
             out.push("Cron job names are at most 52 characters".into());
+        } else if matches!(self.kind, FormKind::Deployment | FormKind::Job) && name.len() > 63 {
+            // The name goes into a label (`app` for the Deployment's pods, `job-name` for a Job's),
+            // and label values stop at 63.
+            out.push(format!("{kind} names are at most 63 characters"));
+        } else if self.exposes() && !dns_1035_label(name) {
+            // Checked here so the Deployment isn't created and then its Service refused.
+            out.push("To expose it, the name must start with a letter and have no dots, as a Service name".into());
         } else if hints.taken(self.kind.key(), name) {
             let place = if self.kind.namespaced() {
                 format!(" in {}", self.namespace.trim())
@@ -667,7 +679,10 @@ impl Draft {
             };
             out.push(format!("A {kind} named {name} already exists{place}"));
         } else if self.exposes() && hints.taken("Service", name) {
-            out.push(format!("A Service named {name} already exists in {}", self.namespace.trim()));
+            out.push(format!(
+                "A Service named {name} already exists in {}",
+                self.namespace.trim()
+            ));
         }
         if self.kind.namespaced() {
             let ns = self.namespace.trim();
@@ -680,7 +695,12 @@ impl Draft {
         match self.kind {
             FormKind::Deployment | FormKind::Job | FormKind::CronJob => self.workload_problems(&mut out),
             FormKind::Service => {
-                let rows: Vec<&PortRow> = self.service.ports.iter().filter(|r| !r.port.trim().is_empty()).collect();
+                let rows: Vec<&PortRow> = self
+                    .service
+                    .ports
+                    .iter()
+                    .filter(|r| !r.port.trim().is_empty())
+                    .collect();
                 if rows.is_empty() {
                     out.push("Add a port".into());
                 }
@@ -736,7 +756,9 @@ impl Draft {
             if !valid_label_key(key) {
                 out.push(format!("{key} isn't a valid label key"));
             } else if !valid_label_value(pair.value.trim()) {
-                out.push(format!("The value of label {key} must be 63 letters, digits, '-', '_' or '.' at most"));
+                out.push(format!(
+                    "The value of label {key} must be 63 letters, digits, '-', '_' or '.' at most"
+                ));
             }
         }
         out
@@ -794,7 +816,9 @@ fn data_problems(pairs: &[Pair], out: &mut Vec<String>) {
             continue;
         }
         if !valid_data_key(key) {
-            out.push(format!("{key} isn't a valid key: use letters, digits, '-', '_' and '.'"));
+            out.push(format!(
+                "{key} isn't a valid key: use letters, digits, '-', '_' and '.'"
+            ));
         } else if !seen.insert(key) {
             out.push(format!("{key} is there twice"));
         }
@@ -859,7 +883,13 @@ pub fn open(view: &mut ClusterView) {
 }
 
 /// Draws the smart form over the cluster while it is open, and finishes its background work.
-pub fn show(ctx: &egui::Context, view: &mut ClusterView, conn: &Arc<Connection>, p: &Palette, actions: &mut Vec<Action>) {
+pub fn show(
+    ctx: &egui::Context,
+    view: &mut ClusterView,
+    conn: &Arc<Connection>,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
     let Some(form) = &mut view.smart_form else { return };
     if let Some(result) = task::poll(&mut form.creating) {
         match result {
@@ -903,33 +933,29 @@ pub fn show(ctx: &egui::Context, view: &mut ClusterView, conn: &Arc<Connection>,
             let mut yaml = String::new();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XL;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(form_width, body),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(form_width);
-                        ui.set_height(body);
-                        egui::ScrollArea::vertical()
-                            .id_salt("smart-form-fields")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(form_width, body), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_width(form_width);
+                    ui.set_height(body);
+                    super::scroll_within(
+                        ui,
+                        space::XL,
+                        egui::ScrollArea::vertical().id_salt("smart-form-fields"),
+                        |area, ui| {
+                            area.show(ui, |ui| {
                                 // Room for the scroll bar, so it never sits on the fields.
                                 ui.set_width(ui.available_width() - space::M);
                                 fields(ui, &mut form.draft, &form.hints, &mut form.focus_name, p);
                                 ui.add_space(space::L);
-                            });
-                    },
-                );
+                            })
+                        },
+                    );
+                });
                 yaml = form.draft.manifest();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(preview_width, body),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(preview_width);
-                        ui.set_height(body);
-                        preview(ui, &yaml, p);
-                    },
-                );
+                ui.allocate_ui_with_layout(egui::vec2(preview_width, body), Layout::top_down(Align::LEFT), |ui| {
+                    ui.set_width(preview_width);
+                    ui.set_height(body);
+                    preview(ui, &yaml, p);
+                });
             });
             if footer(ui, form, conn, &yaml, p) {
                 to_editor = Some(yaml);
@@ -959,8 +985,10 @@ fn header(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palett
     });
     ui.add_space(space::XS);
     ui.label(
-        RichText::new("Fill in the form; the fields suggest what this cluster already has. The YAML follows as you type.")
-            .color(p.muted),
+        RichText::new(
+            "Fill in the form; the fields suggest what this cluster already has. The YAML follows as you type.",
+        )
+        .color(p.muted),
     );
     ui.add_space(space::M);
     ui.horizontal_wrapped(|ui| {
@@ -1065,18 +1093,14 @@ fn save_manifest(ctx: &egui::Context, draft: &Draft, yaml: &str) -> Task<Option<
     })
 }
 
-fn write_manifest(path: &Path, text: &str, private: bool) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+fn write_manifest(path: &Path, text: &str, private: bool) -> anyhow::Result<()> {
     if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // A new file readable only by the user, renamed into place: the mode an existing file at
+        // the chosen path had (often readable by everyone) must not carry over to the secret.
+        return crate::catalog::write_private(path, text.as_bytes());
     }
-    #[cfg(not(unix))]
-    let _ = private;
-    options.open(path)?.write_all(text.as_bytes())
+    std::fs::write(path, text)?;
+    Ok(())
 }
 
 /// The manifest as it stands, highlighted, with a button to copy it.
@@ -1104,13 +1128,15 @@ fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
         .corner_radius(radius::M)
         .inner_margin(super::margin_xy(space::M, space::S))
         .show(ui, |ui| {
-            egui::ScrollArea::both()
-                .id_salt("smart-form-preview")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let galley = super::yaml::highlighted(ui, yaml, f32::INFINITY, p);
-                    ui.add(egui::Label::new(galley).extend());
-                });
+            super::scroll_within(
+                ui,
+                space::M,
+                egui::ScrollArea::both().id_salt("smart-form-preview"),
+                |area, ui| {
+                    // The same read-only view as the Yaml tab, with its line numbers.
+                    area.show(ui, |ui| super::yaml::view(ui, yaml, p))
+                },
+            );
         });
 }
 
@@ -1130,8 +1156,13 @@ fn kind_chip(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egu
         } else {
             (egui::Color32::TRANSPARENT, p.border)
         };
-        ui.painter()
-            .rect(rect, radius::M, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            radius::M,
+            fill,
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
         let at = rect.center() - galley.size() / 2.0;
         ui.painter().galley(at, galley, color);
     }
@@ -1154,7 +1185,16 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
     let name_width = if d.kind.namespaced() { half } else { width };
     row(ui, |ui| {
         field(ui, name_width, "Name", p, |ui| {
-            let name = combo(ui, "name", &mut d.name, name_hint(d.kind), name_width, &name_hints, false, p);
+            let name = combo(
+                ui,
+                "name",
+                &mut d.name,
+                name_hint(d.kind),
+                name_width,
+                &name_hints,
+                false,
+                p,
+            );
             if std::mem::take(focus_name) {
                 name.response.request_focus();
             }
@@ -1168,7 +1208,16 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
         });
         if d.kind.namespaced() {
             field(ui, half, "Namespace", p, |ui| {
-                combo(ui, "namespace", &mut d.namespace, "namespace", half, &h.namespaces, false, p);
+                combo(
+                    ui,
+                    "namespace",
+                    &mut d.namespace,
+                    "namespace",
+                    half,
+                    &h.namespaces,
+                    false,
+                    p,
+                );
             });
         }
     });
@@ -1192,14 +1241,25 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
                 field(ui, half, "Size", p, |ui| {
                     combo(ui, "size", &mut c.size, "e.g. 10Gi", half, &fixed(SIZES), true, p);
                 });
-                field(ui, half, "Access", p, |ui| choice(ui, &mut c.access, ACCESS_MODES, half, p));
+                field(ui, half, "Access", p, |ui| {
+                    choice(ui, &mut c.access, ACCESS_MODES, half, p)
+                });
             });
             let class_hint = match &h.default_storage_class {
                 Some(name) => format!("cluster default ({name})"),
                 None => "cluster default".into(),
             };
             field(ui, width, "Storage class", p, |ui| {
-                combo(ui, "storage-class", &mut c.class, &class_hint, width, &h.storage_classes, false, p);
+                combo(
+                    ui,
+                    "storage-class",
+                    &mut c.class,
+                    &class_hint,
+                    width,
+                    &h.storage_classes,
+                    false,
+                    p,
+                );
             });
         }
         FormKind::Namespace => {}
@@ -1211,7 +1271,11 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
             ui,
             &format!(
                 "Pods also get app: {}, which is what the selector matches.",
-                if d.name.trim().is_empty() { "<name>" } else { d.name.trim() }
+                if d.name.trim().is_empty() {
+                    "<name>"
+                } else {
+                    d.name.trim()
+                }
             ),
             p,
         );
@@ -1241,13 +1305,29 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
         });
     } else {
         field(ui, width, "Command", p, |ui| {
-            text(ui, "command", &mut w.command, "run with sh -c, e.g. echo hello", width, true);
+            text(
+                ui,
+                "command",
+                &mut w.command,
+                "run with sh -c, e.g. echo hello",
+                width,
+                true,
+            );
         });
     }
     if kind == FormKind::CronJob {
         row(ui, |ui| {
             field(ui, half, "Schedule", p, |ui| {
-                combo(ui, "schedule", &mut w.schedule, "0 * * * *", half, &fixed(SCHEDULES), true, p);
+                combo(
+                    ui,
+                    "schedule",
+                    &mut w.schedule,
+                    "0 * * * *",
+                    half,
+                    &fixed(SCHEDULES),
+                    true,
+                    p,
+                );
             });
             field(ui, half, "If the last run is still going", p, |ui| {
                 choice(ui, &mut w.concurrency, CONCURRENCY, half, p);
@@ -1259,7 +1339,9 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
     }
     if kind != FormKind::Deployment {
         row(ui, |ui| {
-            field(ui, half, "When it fails", p, |ui| choice(ui, &mut w.restart, RESTART, half, p));
+            field(ui, half, "When it fails", p, |ui| {
+                choice(ui, &mut w.restart, RESTART, half, p)
+            });
             field(ui, half, "Retries", p, |ui| {
                 super::number_field(ui, &mut w.backoff, 0..=100, 0.1, half, p);
             });
@@ -1280,7 +1362,16 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
             combo(ui, "cpu-limit", &mut w.cpu_limit, "none", half, &fixed(CPUS), true, p);
         });
         field(ui, half, "Memory limit", p, |ui| {
-            combo(ui, "memory-limit", &mut w.memory_limit, "none", half, &fixed(MEMORY), true, p);
+            combo(
+                ui,
+                "memory-limit",
+                &mut w.memory_limit,
+                "none",
+                half,
+                &fixed(MEMORY),
+                true,
+                p,
+            );
         });
     });
 
@@ -1292,7 +1383,11 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
     for (i, from) in w.env_from.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S;
-            let source = if from.secret { "All keys of secret" } else { "All keys of config map" };
+            let source = if from.secret {
+                "All keys of secret"
+            } else {
+                "All keys of config map"
+            };
             let lead = 150.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(lead, size::CONTROL),
@@ -1333,10 +1428,28 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
     let pull_secrets = h.secret_hints(|ty| ty == "kubernetes.io/dockerconfigjson" || ty == "kubernetes.io/dockercfg");
     row(ui, |ui| {
         field(ui, half, "Service account", p, |ui| {
-            combo(ui, "service-account", &mut w.service_account, "default", half, &h.service_accounts, false, p);
+            combo(
+                ui,
+                "service-account",
+                &mut w.service_account,
+                "default",
+                half,
+                &h.service_accounts,
+                false,
+                p,
+            );
         });
         field(ui, half, "Image pull secret", p, |ui| {
-            combo(ui, "pull-secret", &mut w.pull_secret, "none", half, &pull_secrets, false, p);
+            combo(
+                ui,
+                "pull-secret",
+                &mut w.pull_secret,
+                "none",
+                half,
+                &pull_secrets,
+                false,
+                p,
+            );
         });
     });
 
@@ -1373,7 +1486,9 @@ fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
                 }
             }
         });
-        field(ui, half, "Type", p, |ui| choice(ui, &mut s.kind, SERVICE_TYPES, half, p));
+        field(ui, half, "Type", p, |ui| {
+            choice(ui, &mut s.kind, SERVICE_TYPES, half, p)
+        });
     });
     ui.add_space(space::XS);
     caption(ui, "Selector", p);
@@ -1394,14 +1509,10 @@ fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
         for title in ["Name", "Port", "Sends to container port"] {
-            ui.allocate_ui_with_layout(
-                egui::vec2(column, 16.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(column);
-                    caption(ui, title, p);
-                },
-            );
+            ui.allocate_ui_with_layout(egui::vec2(column, 16.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_width(column);
+                caption(ui, title, p);
+            });
         }
     });
     let mut remove = None;
@@ -1415,7 +1526,16 @@ fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
             } else {
                 port_row.port.trim()
             };
-            combo(ui, ("target-port", i), &mut port_row.target, hint, column, &target_ports, true, p);
+            combo(
+                ui,
+                ("target-port", i),
+                &mut port_row.target,
+                hint,
+                column,
+                &target_ports,
+                true,
+                p,
+            );
             if super::icon_button(ui, Icon::Close, "Remove this port", p).clicked() {
                 remove = Some(i);
             }
@@ -1441,12 +1561,23 @@ fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
             None => "cluster default".into(),
         };
         field(ui, half, "Ingress class", p, |ui| {
-            combo(ui, "ingress-class", &mut i.class, &class_hint, half, &h.ingress_classes, false, p);
+            combo(
+                ui,
+                "ingress-class",
+                &mut i.class,
+                &class_hint,
+                half,
+                &h.ingress_classes,
+                false,
+                p,
+            );
         });
     });
     row(ui, |ui| {
         field(ui, half, "Path", p, |ui| text(ui, "path", &mut i.path, "/", half, true));
-        field(ui, half, "Path matches", p, |ui| choice(ui, &mut i.path_type, PATH_TYPES, half, p));
+        field(ui, half, "Path matches", p, |ui| {
+            choice(ui, &mut i.path_type, PATH_TYPES, half, p)
+        });
     });
     let services = h.service_hints();
     let ports = h
@@ -1472,7 +1603,16 @@ fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
     super::section(ui, "TLS", p);
     let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
     field(ui, width, "Certificate secret", p, |ui| {
-        combo(ui, "tls-secret", &mut i.tls_secret, "none: plain HTTP", width, &tls, false, p);
+        combo(
+            ui,
+            "tls-secret",
+            &mut i.tls_secret,
+            "none: plain HTTP",
+            width,
+            &tls,
+            false,
+            p,
+        );
     });
 }
 
@@ -1500,14 +1640,31 @@ fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: 
         SecretType::Registry => {
             row(ui, |ui| {
                 field(ui, half, "Registry", p, |ui| {
-                    combo(ui, "registry", &mut s.server, "Docker Hub", half, &h.registries, true, p);
+                    combo(
+                        ui,
+                        "registry",
+                        &mut s.server,
+                        "Docker Hub",
+                        half,
+                        &h.registries,
+                        true,
+                        p,
+                    );
                 });
-                field(ui, half, "Email", p, |ui| text(ui, "email", &mut s.email, "optional", half, false));
+                field(ui, half, "Email", p, |ui| {
+                    text(ui, "email", &mut s.email, "optional", half, false)
+                });
             });
             row(ui, |ui| {
-                field(ui, half, "Username", p, |ui| text(ui, "username", &mut s.username, "user", half, false));
+                field(ui, half, "Username", p, |ui| {
+                    text(ui, "username", &mut s.username, "user", half, false)
+                });
                 field(ui, half, "Password or token", p, |ui| {
-                    ui.add(super::text_edit(&mut s.password, "password", half).id_salt("password").password(true));
+                    ui.add(
+                        super::text_edit(&mut s.password, "password", half)
+                            .id_salt("password")
+                            .password(true),
+                    );
                 });
             });
         }
@@ -1521,9 +1678,15 @@ fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: 
         }
         SecretType::BasicAuth => {
             row(ui, |ui| {
-                field(ui, half, "Username", p, |ui| text(ui, "username", &mut s.username, "user", half, false));
+                field(ui, half, "Username", p, |ui| {
+                    text(ui, "username", &mut s.username, "user", half, false)
+                });
                 field(ui, half, "Password", p, |ui| {
-                    ui.add(super::text_edit(&mut s.password, "password", half).id_salt("password").password(true));
+                    ui.add(
+                        super::text_edit(&mut s.password, "password", half)
+                            .id_salt("password")
+                            .password(true),
+                    );
                 });
             });
         }
@@ -1603,7 +1766,14 @@ fn add_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> bool {
     ui.add(super::Button::new(label, p).small().icon(Icon::Plus)).clicked()
 }
 
-fn text(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, value: &mut String, hint: &str, width: f32, mono: bool) {
+fn text(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    mono: bool,
+) {
     let mut edit = super::text_edit(value, hint, width).id_salt(salt);
     if mono {
         edit = edit.font(egui::TextStyle::Monospace);
@@ -1612,20 +1782,24 @@ fn text(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, value: 
 }
 
 fn pem(ui: &mut egui::Ui, salt: &str, value: &mut String, hint: &str) {
-    egui::ScrollArea::vertical()
-        .id_salt((salt, "scroll"))
-        .max_height(140.0)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(value)
-                    .id_salt(salt)
-                    .hint_text(hint)
-                    .font(egui::TextStyle::Monospace)
-                    .margin(super::margin_xy(space::M, space::S))
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-        });
+    super::scroll_within(
+        ui,
+        f32::from(ui.spacing().menu_margin.right),
+        egui::ScrollArea::vertical().id_salt((salt, "scroll")).max_height(140.0),
+        |area, ui| {
+            area.show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(value)
+                        .id_salt(salt)
+                        .hint_text(hint)
+                        .font(egui::TextStyle::Monospace)
+                        .margin(super::margin_xy(space::M, space::S))
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+            })
+        },
+    );
 }
 
 /// A select over fixed `(value, label)` options.
@@ -1663,7 +1837,16 @@ fn pair_rows(
     for (i, pair) in rows.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S;
-            combo(ui, (salt, i, "key"), &mut pair.key, hints.0, key_width, key_hints, true, p);
+            combo(
+                ui,
+                (salt, i, "key"),
+                &mut pair.key,
+                hints.0,
+                key_width,
+                key_hints,
+                true,
+                p,
+            );
             text(ui, (salt, i, "value"), &mut pair.value, hints.1, value_width, mono);
             if super::icon_button(ui, Icon::Close, "Remove", p).clicked() {
                 remove = Some(i);
@@ -1691,21 +1874,31 @@ fn data_rows(ui: &mut egui::Ui, salt: &str, rows: &mut Vec<Pair>, secret: bool, 
                 remove = Some(i);
             }
         });
-        let hint = if secret { "secret value" } else { "value, or a whole file" };
-        egui::ScrollArea::vertical()
-            .id_salt((salt, i, "scroll"))
-            .max_height(160.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut pair.value)
-                        .id_salt((salt, i, "value"))
-                        .hint_text(hint)
-                        .font(egui::TextStyle::Monospace)
-                        .margin(super::margin_xy(space::M, space::S))
-                        .desired_rows(1)
-                        .desired_width(f32::INFINITY),
-                );
-            });
+        let hint = if secret {
+            "secret value"
+        } else {
+            "value, or a whole file"
+        };
+        super::scroll_within(
+            ui,
+            0.0,
+            egui::ScrollArea::vertical()
+                .id_salt((salt, i, "scroll"))
+                .max_height(160.0),
+            |area, ui| {
+                area.show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut pair.value)
+                            .id_salt((salt, i, "value"))
+                            .hint_text(hint)
+                            .font(egui::TextStyle::Monospace)
+                            .margin(super::margin_xy(space::M, space::S))
+                            .desired_rows(1)
+                            .desired_width(f32::INFINITY),
+                    );
+                })
+            },
+        );
     }
     if let Some(i) = remove {
         rows.remove(i);
@@ -1903,21 +2096,27 @@ fn combo(
                     })
                     .show(ui, |ui| {
                         ui.set_width(width - 2.0 * space::XS - 2.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(LIST_ROWS as f32 * LIST_ROW)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for (row, &index) in shown.iter().enumerate() {
-                                    let item = list_row(ui, &hints[index], row == state.selected, mono, p);
-                                    if moved && row == state.selected {
-                                        item.scroll_to_me(None);
+                        super::scroll_within(
+                            ui,
+                            f32::from(ui.spacing().menu_margin.right),
+                            egui::ScrollArea::vertical()
+                                .max_height(LIST_ROWS as f32 * LIST_ROW)
+                                .auto_shrink([false, true]),
+                            |area, ui| {
+                                area.show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for (row, &index) in shown.iter().enumerate() {
+                                        let item = list_row(ui, &hints[index], row == state.selected, mono, p);
+                                        if moved && row == state.selected {
+                                            item.scroll_to_me(None);
+                                        }
+                                        if item.clicked() {
+                                            clicked = Some(index);
+                                        }
                                     }
-                                    if item.clicked() {
-                                        clicked = Some(index);
-                                    }
-                                }
-                            });
+                                })
+                            },
+                        );
                     });
             });
         ui.ctx().move_to_top(area.response.layer_id);
@@ -1992,7 +2191,10 @@ fn list_row(ui: &mut egui::Ui, hint: &Hint, selected: bool, mono: bool, p: &Pale
             p.text,
         );
         painter.galley(
-            egui::pos2(rect.right() - space::S - detail_width, rect.center().y - detail.size().y / 2.0),
+            egui::pos2(
+                rect.right() - space::S - detail_width,
+                rect.center().y - detail.size().y / 2.0,
+            ),
             detail,
             p.muted,
         );
@@ -2015,7 +2217,10 @@ pub struct WorkloadInfo {
 
 impl WorkloadInfo {
     fn port_hints(&self) -> Vec<Hint> {
-        self.ports.iter().map(|(name, n)| Hint::new(n.to_string(), name.clone())).collect()
+        self.ports
+            .iter()
+            .map(|(name, n)| Hint::new(n.to_string(), name.clone()))
+            .collect()
     }
 }
 
@@ -2027,7 +2232,10 @@ pub struct ServiceInfo {
 
 impl ServiceInfo {
     fn port_hints(&self) -> Vec<Hint> {
-        self.ports.iter().map(|(name, n)| Hint::new(n.to_string(), name.clone())).collect()
+        self.ports
+            .iter()
+            .map(|(name, n)| Hint::new(n.to_string(), name.clone()))
+            .collect()
     }
 }
 
@@ -2224,10 +2432,7 @@ impl Hints {
     }
 
     fn workload_hints(&self) -> Vec<Hint> {
-        self.workloads
-            .iter()
-            .map(|w| Hint::new(&w.name, &w.kind))
-            .collect()
+        self.workloads.iter().map(|w| Hint::new(&w.name, &w.kind)).collect()
     }
 
     fn service_hints(&self) -> Vec<Hint> {
@@ -2305,7 +2510,11 @@ fn classes(objects: &[Arc<DynamicObject>], default_annotation: &str, detail: &st
 }
 
 fn classes_of_ingress(objects: &[Arc<DynamicObject>]) -> (Vec<Hint>, Option<String>) {
-    classes(objects, "ingressclass.kubernetes.io/is-default-class", "/spec/controller")
+    classes(
+        objects,
+        "ingressclass.kubernetes.io/is-default-class",
+        "/spec/controller",
+    )
 }
 
 fn short_secret_type(ty: &str) -> &str {
@@ -2347,7 +2556,10 @@ fn label_key_hints(kind: FormKind) -> Vec<Hint> {
             0..0,
             fixed(&[
                 ("istio-injection", "enabled / disabled"),
-                ("pod-security.kubernetes.io/enforce", "privileged / baseline / restricted"),
+                (
+                    "pod-security.kubernetes.io/enforce",
+                    "privileged / baseline / restricted",
+                ),
                 ("pod-security.kubernetes.io/warn", "privileged / baseline / restricted"),
             ]),
         );
@@ -2440,10 +2652,7 @@ const ACCESS_MODES: &[(&str, &str)] = &[
     ("ReadWriteMany", "ReadWriteMany: many nodes"),
 ];
 
-const RESTART: &[(&str, &str)] = &[
-    ("OnFailure", "Restart the container"),
-    ("Never", "Start a new pod"),
-];
+const RESTART: &[(&str, &str)] = &[("OnFailure", "Restart the container"), ("Never", "Start a new pod")];
 
 const CONCURRENCY: &[(&str, &str)] = &[
     ("Forbid", "Skip this run"),
@@ -2525,20 +2734,33 @@ fn port(text: &str) -> Option<i64> {
 /// The container's name: the object's, when that makes a valid one.
 fn container_name(name: &str) -> String {
     let name = name.trim();
-    if dns_label(name) { name.to_string() } else { "main".into() }
+    if dns_label(name) {
+        name.to_string()
+    } else {
+        "main".into()
+    }
 }
 
 fn dns_label(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !name.starts_with('-')
         && !name.ends_with('-')
 }
 
+/// A Service name: a DNS label that starts with a letter (RFC 1035), which the API server holds
+/// Services to.
+fn dns_1035_label(name: &str) -> bool {
+    dns_label(name) && name.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
 fn valid_name(kind: FormKind, name: &str) -> bool {
     match kind {
-        FormKind::Service | FormKind::Namespace => dns_label(name),
+        FormKind::Service => dns_1035_label(name),
+        FormKind::Namespace => dns_label(name),
         _ => name.len() <= 253 && name.split('.').all(dns_label),
     }
 }
@@ -2572,10 +2794,7 @@ fn valid_label_key(key: &str) -> bool {
 fn valid_schedule(text: &str) -> bool {
     let text = text.trim();
     if let Some(name) = text.strip_prefix('@') {
-        return [
-            "yearly", "annually", "monthly", "weekly", "daily", "midnight", "hourly",
-        ]
-        .contains(&name);
+        return ["yearly", "annually", "monthly", "weekly", "daily", "midnight", "hourly"].contains(&name);
     }
     let fields: Vec<&str> = text.split_whitespace().collect();
     fields.len() == 5
@@ -2645,7 +2864,11 @@ spec:
             cpu: 100m
 "
         );
-        assert!(d.problems(&Hints::default()).is_empty(), "{:?}", d.problems(&Hints::default()));
+        assert!(
+            d.problems(&Hints::default()).is_empty(),
+            "{:?}",
+            d.problems(&Hints::default())
+        );
     }
 
     #[test]
@@ -2653,7 +2876,11 @@ spec:
         let mut d = draft(FormKind::Deployment);
         d.workload.image = "nginx".into();
         d.workload.expose = true;
-        assert!(d.problems(&Hints::default()).iter().any(|p| p.contains("container port")));
+        assert!(
+            d.problems(&Hints::default())
+                .iter()
+                .any(|p| p.contains("container port"))
+        );
         assert_eq!(d.objects(), ["Deployment/shop"]);
         d.workload.port = "80".into();
         assert_eq!(d.objects(), ["Deployment/shop", "Service/shop"]);
@@ -2661,7 +2888,10 @@ spec:
         let docs = ops::parse_yaml(&yaml).expect("the manifest parses");
         assert_eq!(docs.len(), 2);
         assert_eq!(docs[1].types.as_ref().unwrap().kind, "Service");
-        assert!(yaml.contains("selector:\n    app: shop\n  ports:\n  - port: 80\n    targetPort: 80\n"), "{yaml}");
+        assert!(
+            yaml.contains("selector:\n    app: shop\n  ports:\n  - port: 80\n    targetPort: 80\n"),
+            "{yaml}"
+        );
     }
 
     #[test]
@@ -2698,7 +2928,10 @@ spec:
         d.ingress.host = "shop.example.com".into();
         d.ingress.tls_secret = "shop-tls".into();
         let yaml = d.manifest();
-        assert!(yaml.contains("tls:\n  - hosts:\n    - shop.example.com\n    secretName: shop-tls\n"), "{yaml}");
+        assert!(
+            yaml.contains("tls:\n  - hosts:\n    - shop.example.com\n    secretName: shop-tls\n"),
+            "{yaml}"
+        );
         assert!(yaml.contains("port:\n              number: 80\n"), "{yaml}");
         d.ingress.port = "http".into();
         assert!(d.manifest().contains("port:\n              name: http\n"));
@@ -2726,7 +2959,10 @@ spec:
         d.workload.command = "date".into();
         let yaml = d.manifest();
         assert!(yaml.contains("schedule: 0 * * * *\n"), "{yaml}");
-        assert!(yaml.contains("command:\n            - sh\n            - -c\n            - date\n"), "{yaml}");
+        assert!(
+            yaml.contains("command:\n            - sh\n            - -c\n            - date\n"),
+            "{yaml}"
+        );
         assert!(d.problems(&Hints::default()).is_empty());
         d.workload.schedule = "every day".into();
         assert!(!d.problems(&Hints::default()).is_empty());
@@ -2756,15 +2992,43 @@ spec:
         d.name = "shop".into();
         d.workload.image = "nginx".into();
         d.workload.memory = "lots".into();
-        assert_eq!(d.problems(&Hints::default()), ["Memory request is an amount like 256Mi or 1Gi"]);
+        assert_eq!(
+            d.problems(&Hints::default()),
+            ["Memory request is an amount like 256Mi or 1Gi"]
+        );
     }
 
     #[test]
     fn a_name_in_use_is_a_problem() {
         let mut hints = Hints::default();
-        hints.taken.insert("ConfigMap".into(), BTreeSet::from(["shop".to_string()]));
+        hints
+            .taken
+            .insert("ConfigMap".into(), BTreeSet::from(["shop".to_string()]));
         let d = draft(FormKind::ConfigMap);
         assert_eq!(d.problems(&hints), ["A ConfigMap named shop already exists in web"]);
+    }
+
+    #[test]
+    fn names_the_api_server_would_refuse_are_problems_before_anything_is_created() {
+        let mut service = draft(FormKind::Service);
+        service.name = "1shop".into();
+        assert!(service.problems(&Hints::default())[0].starts_with("Service names"));
+        // A Deployment may start with a digit or hold dots, but then it can't be exposed: its
+        // Service would be refused after the Deployment had been created.
+        let mut d = draft(FormKind::Deployment);
+        d.workload.image = "nginx".into();
+        d.workload.port = "80".into();
+        d.name = "1shop".into();
+        assert!(d.problems(&Hints::default()).is_empty());
+        d.workload.expose = true;
+        assert!(d.problems(&Hints::default())[0].starts_with("To expose it"));
+        // The name becomes the pods' `app` label, which stops at 63 characters.
+        d.workload.expose = false;
+        d.name = format!("{}.{}", "a".repeat(40), "b".repeat(30));
+        assert_eq!(
+            d.problems(&Hints::default()),
+            ["Deployment names are at most 63 characters"]
+        );
     }
 
     #[test]

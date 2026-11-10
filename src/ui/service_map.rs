@@ -343,162 +343,169 @@ pub fn show(
         2.0 * PAD + tallest as f32 * NODE_H + tallest.saturating_sub(1) as f32 * GAP_Y,
     );
     let mut action = None;
-    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-        let content = size;
-        let size = size.max(ui.available_size());
-        let (canvas, painter) = ui.allocate_painter(size, egui::Sense::click());
-        // A small map sits a little below the top edge instead of hugging it.
-        let origin = canvas.rect.min + Vec2::new(0.0, ((size.y - content.y) / 2.0).clamp(0.0, 80.0));
-        painter.rect_filled(canvas.rect, 8.0, p.card);
-        let rects: Vec<Rect> = (0..graph.nodes.len()).map(|n| node_rect(layout, n, origin)).collect();
-        let pointer = canvas.hover_pos();
-        let over_node = pointer.is_some_and(|ptr| rects.iter().any(|r| r.contains(ptr)));
+    super::scroll_within(
+        ui,
+        0.0,
+        egui::ScrollArea::both().auto_shrink([false, false]),
+        |area, ui| {
+            area.show(ui, |ui| {
+                let content = size;
+                let size = size.max(ui.available_size());
+                let (canvas, painter) = ui.allocate_painter(size, egui::Sense::click());
+                // A small map sits a little below the top edge instead of hugging it.
+                let origin = canvas.rect.min + Vec2::new(0.0, ((size.y - content.y) / 2.0).clamp(0.0, 80.0));
+                painter.rect_filled(canvas.rect, 8.0, p.card);
+                let rects: Vec<Rect> = (0..graph.nodes.len()).map(|n| node_rect(layout, n, origin)).collect();
+                let pointer = canvas.hover_pos();
+                let over_node = pointer.is_some_and(|ptr| rects.iter().any(|r| r.contains(ptr)));
 
-        // Lines first, so the boxes sit on top of them.
-        let mut hovered = None;
-        let mut curves = Vec::with_capacity(graph.edges.len());
-        for (i, e) in graph.edges.iter().enumerate() {
-            let pts = route(rects[e.from], rects[e.to], layout.cells[e.from].0, layout.cells[e.to].0);
-            if let Some(ptr) = pointer.filter(|_| !over_node) {
-                let samples: Vec<Pos2> = (0..=24).map(|s| bezier(&pts, s as f32 / 24.0)).collect();
-                let near = samples
-                    .windows(2)
-                    .map(|w| distance_to_segment(ptr, w[0], w[1]))
-                    .fold(f32::MAX, f32::min);
-                if near < 7.0 {
-                    hovered = Some((i, near));
+                // Lines first, so the boxes sit on top of them.
+                let mut hovered = None;
+                let mut curves = Vec::with_capacity(graph.edges.len());
+                for (i, e) in graph.edges.iter().enumerate() {
+                    let pts = route(rects[e.from], rects[e.to], layout.cells[e.from].0, layout.cells[e.to].0);
+                    if let Some(ptr) = pointer.filter(|_| !over_node) {
+                        let samples: Vec<Pos2> = (0..=24).map(|s| bezier(&pts, s as f32 / 24.0)).collect();
+                        let near = samples
+                            .windows(2)
+                            .map(|w| distance_to_segment(ptr, w[0], w[1]))
+                            .fold(f32::MAX, f32::min);
+                        if near < 7.0 {
+                            hovered = Some((i, near));
+                        }
+                    }
+                    curves.push(pts);
                 }
-            }
-            curves.push(pts);
-        }
-        // The line closest to the pointer wins when several are in reach.
-        let hovered = hovered.map(|(i, _)| i);
-        for (i, e) in graph.edges.iter().enumerate() {
-            let pts = &curves[i];
-            let live = touches(e, graph, focus);
-            let mut color = edge_color(e.error_rate(), p);
-            if !live {
-                color = color.gamma_multiply(0.18);
-            }
-            let width =
-                (1.2 + 1.3 * (1.0 + e.requests as f32).log2()).min(7.0) + if hovered == Some(i) { 1.5 } else { 0.0 };
-            painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                *pts,
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(width, color),
-            ));
-            // An arrowhead where the line meets the callee.
-            let tip = pts[3];
-            let back = (pts[3] - bezier(pts, 0.96)).normalized();
-            let side = Vec2::new(-back.y, back.x);
-            let size = 7.0 + width;
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    tip,
-                    tip - back * size + side * size * 0.5,
-                    tip - back * size - side * size * 0.5,
-                ],
-                color,
-                Stroke::NONE,
-            ));
-            if live {
-                let mid = bezier(pts, 0.5);
-                let text = if e.errors > 0 {
-                    format!("{} · {} err", e.requests, e.errors)
-                } else {
-                    e.requests.to_string()
-                };
-                let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), p.text);
-                let r = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
-                painter.rect(r, 8.0, p.bg, Stroke::new(1.0, color), egui::StrokeKind::Inside);
-                painter.galley(r.center() - galley.size() / 2.0, galley, p.text);
-            }
-        }
+                // The line closest to the pointer wins when several are in reach.
+                let hovered = hovered.map(|(i, _)| i);
+                for (i, e) in graph.edges.iter().enumerate() {
+                    let pts = &curves[i];
+                    let live = touches(e, graph, focus);
+                    let mut color = edge_color(e.error_rate(), p);
+                    if !live {
+                        color = color.gamma_multiply(0.18);
+                    }
+                    let width = (1.2 + 1.3 * (1.0 + e.requests as f32).log2()).min(7.0)
+                        + if hovered == Some(i) { 1.5 } else { 0.0 };
+                    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                        *pts,
+                        false,
+                        Color32::TRANSPARENT,
+                        Stroke::new(width, color),
+                    ));
+                    // An arrowhead where the line meets the callee.
+                    let tip = pts[3];
+                    let back = (pts[3] - bezier(pts, 0.96)).normalized();
+                    let side = Vec2::new(-back.y, back.x);
+                    let size = 7.0 + width;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            tip,
+                            tip - back * size + side * size * 0.5,
+                            tip - back * size - side * size * 0.5,
+                        ],
+                        color,
+                        Stroke::NONE,
+                    ));
+                    if live {
+                        let mid = bezier(pts, 0.5);
+                        let text = if e.errors > 0 {
+                            format!("{} · {} err", e.requests, e.errors)
+                        } else {
+                            e.requests.to_string()
+                        };
+                        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), p.text);
+                        let r = Rect::from_center_size(mid, galley.size() + Vec2::new(10.0, 4.0));
+                        painter.rect(r, 8.0, p.bg, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                        painter.galley(r.center() - galley.size() / 2.0, galley, p.text);
+                    }
+                }
 
-        for (i, node) in graph.nodes.iter().enumerate() {
-            let rect = rects[i];
-            let response = ui.interact(rect, canvas.id.with(("node", i)), egui::Sense::click());
-            let focused = focus.as_deref() == Some(node.key.as_str());
-            let dimmed = focus.is_some()
-                && !focused
-                && !graph
-                    .edges
-                    .iter()
-                    .any(|e| (e.from == i || e.to == i) && touches(e, graph, focus));
-            let border = if focused {
-                p.accent
-            } else if response.hovered() {
-                p.accent.gamma_multiply(0.6)
-            } else {
-                p.border
-            };
-            painter.rect(
-                rect,
-                8.0,
-                p.panel,
-                Stroke::new(if focused { 2.0 } else { 1.0 }, border),
-                egui::StrokeKind::Inside,
-            );
-            let alpha = if dimmed { 0.35 } else { 1.0 };
-            let name = painter.layout(
-                node.name.clone(),
-                egui::FontId::proportional(13.0),
-                p.text.gamma_multiply(alpha),
-                NODE_W - 20.0,
-            );
-            let scope = painter.layout(
-                node.scope.clone(),
-                egui::FontId::proportional(11.0),
-                p.muted.gamma_multiply(alpha),
-                NODE_W - 20.0,
-            );
-            let top = rect.top() + (NODE_H - name.size().y - scope.size().y - 2.0) / 2.0;
-            painter.galley(Pos2::new(rect.left() + 10.0, top), name.clone(), p.text);
-            painter.galley(Pos2::new(rect.left() + 10.0, top + name.size().y + 2.0), scope, p.muted);
-            if response.clicked() {
-                *focus = if focused { None } else { Some(node.key.clone()) };
-            }
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-
-        if let Some(i) = hovered {
-            let e = &graph.edges[i];
-            let (from, to) = (&graph.nodes[e.from], &graph.nodes[e.to]);
-            canvas.clone().on_hover_ui_at_pointer(|ui| {
-                ui.label(RichText::new(format!("{} → {}", from.name, to.name)).semibold());
-                let kind = if e.dns {
-                    "lookups"
-                } else if e.grpc {
-                    "calls"
-                } else {
-                    "requests"
-                };
-                ui.label(format!("{} {kind}", e.requests));
-                if e.errors > 0 {
-                    ui.label(
-                        RichText::new(format!("{} errors ({:.0}%)", e.errors, e.error_rate() * 100.0))
-                            .color(edge_color(e.error_rate(), p)),
+                for (i, node) in graph.nodes.iter().enumerate() {
+                    let rect = rects[i];
+                    let response = ui.interact(rect, canvas.id.with(("node", i)), egui::Sense::click());
+                    let focused = focus.as_deref() == Some(node.key.as_str());
+                    let dimmed = focus.is_some()
+                        && !focused
+                        && !graph
+                            .edges
+                            .iter()
+                            .any(|e| (e.from == i || e.to == i) && touches(e, graph, focus));
+                    let border = if focused {
+                        p.accent
+                    } else if response.hovered() {
+                        p.accent.gamma_multiply(0.6)
+                    } else {
+                        p.border
+                    };
+                    painter.rect(
+                        rect,
+                        8.0,
+                        p.panel,
+                        Stroke::new(if focused { 2.0 } else { 1.0 }, border),
+                        egui::StrokeKind::Inside,
                     );
+                    let alpha = if dimmed { 0.35 } else { 1.0 };
+                    let name = painter.layout(
+                        node.name.clone(),
+                        egui::FontId::proportional(13.0),
+                        p.text.gamma_multiply(alpha),
+                        NODE_W - 20.0,
+                    );
+                    let scope = painter.layout(
+                        node.scope.clone(),
+                        egui::FontId::proportional(11.0),
+                        p.muted.gamma_multiply(alpha),
+                        NODE_W - 20.0,
+                    );
+                    let top = rect.top() + (NODE_H - name.size().y - scope.size().y - 2.0) / 2.0;
+                    painter.galley(Pos2::new(rect.left() + 10.0, top), name.clone(), p.text);
+                    painter.galley(Pos2::new(rect.left() + 10.0, top + name.size().y + 2.0), scope, p.muted);
+                    if response.clicked() {
+                        *focus = if focused { None } else { Some(node.key.clone()) };
+                    }
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "average {} · p95 {}",
-                        latency_text(e.average_us()),
-                        latency_text(e.percentile_us(95))
-                    ))
-                    .color(p.muted),
-                );
-                ui.add_space(space::XS);
-                ui.label(RichText::new("Click to see these requests").size(11.5).color(p.muted));
-            });
-            if canvas.clicked() {
-                action = Some(MapAction::OpenPair(from.key.clone(), to.key.clone()));
-            }
-        } else if canvas.clicked() && !over_node {
-            *focus = None;
-        }
-    });
+
+                if let Some(i) = hovered {
+                    let e = &graph.edges[i];
+                    let (from, to) = (&graph.nodes[e.from], &graph.nodes[e.to]);
+                    canvas.clone().on_hover_ui_at_pointer(|ui| {
+                        ui.label(RichText::new(format!("{} → {}", from.name, to.name)).semibold());
+                        let kind = if e.dns {
+                            "lookups"
+                        } else if e.grpc {
+                            "calls"
+                        } else {
+                            "requests"
+                        };
+                        ui.label(format!("{} {kind}", e.requests));
+                        if e.errors > 0 {
+                            ui.label(
+                                RichText::new(format!("{} errors ({:.0}%)", e.errors, e.error_rate() * 100.0))
+                                    .color(edge_color(e.error_rate(), p)),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "average {} · p95 {}",
+                                latency_text(e.average_us()),
+                                latency_text(e.percentile_us(95))
+                            ))
+                            .color(p.muted),
+                        );
+                        ui.add_space(space::XS);
+                        ui.label(RichText::new("Click to see these requests").size(11.5).color(p.muted));
+                    });
+                    if canvas.clicked() {
+                        action = Some(MapAction::OpenPair(from.key.clone(), to.key.clone()));
+                    }
+                } else if canvas.clicked() && !over_node {
+                    *focus = None;
+                }
+            })
+        },
+    );
     action
 }
 

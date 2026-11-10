@@ -15,7 +15,7 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Actions | Edit YAML (replace guarded by resourceVersion), create from templates or multi-document YAML, delete, scale, rollout restart, cordon, uncordon and drain, CronJob trigger and suspend. Destructive actions ask for confirmation. |
 | Dock | Pod shell (bash, falling back to sh), local terminal with `KUBECONFIG` set to the cluster's context, pod logs (follow, timestamps, previous container, search, wrap, save; 500-line tail as in Lens) and YAML editors as tabs. |
 | Port forwarding | Pod and service ports (services resolve `targetPort` to a ready pod), with a list page, open in browser and stop. |
-| Traffic | Network > Traffic installs a small agent on every node, from the app, and shows the HTTP, gRPC, database (Redis, PostgreSQL, MySQL) and DNS traffic between pods live: who called whom (pods and services by name), status, latency, headers and bodies, with filters, a service map, per-pod capture and pcap export. Uninstalling deletes one namespace. See [Traffic capture](#traffic-capture). |
+| Traffic | Network > Traffic installs a small agent on every node, from the app, and shows the HTTP, gRPC, database (Redis, PostgreSQL, MySQL) and DNS traffic between pods live: who called whom (pods and services by name), status, latency, headers and bodies, with a query language, a service map, per-pod capture and pcap export. Uninstalling deletes one namespace. See [Traffic capture](#traffic-capture). |
 | Helm | Releases: values (edit and upgrade), history and rollback, notes, manifest, uninstall. Charts: repo add and remove, search, README, versions, install. Works with Helm 3 and 4. |
 | Istio upgrade | Istio > Upgrade shows the control planes (revision, version, tags), the namespaces they inject and which proxies still run an older version. The wizard walks an **in-place** or **canary** upgrade one step at a time, for a mesh installed with Helm or with `istioctl` (it detects which): each step shows the command it runs, asks before anything destructive, and waits for the one before it. A canary installs the new revision next to the old one, can bind namespaces to a **revision tag**, relabels and restarts them, moves Helm gateways to it by upgrading their release with the new revision (same name and Service, so routes keep working), and only offers to remove the old control plane once no namespace, tag or proxy uses it. Making the new revision the default comes after that. **Promote a tag** moves a tag to another revision; **Abort a canary** returns the namespaces and removes the canary. It follows [Istio's upgrade guide](https://istio.io/latest/docs/setup/upgrade/); ambient mode is not covered. |
 | Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events. |
@@ -27,8 +27,8 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 ```bash
 cargo build --release
 ./target/release/kaleido                         # opens the catalog
-./target/release/kaleido rke-home-local          # connect to a context straight away
-./target/release/kaleido rke-home-local --page Deployment.apps --select backend-dev/echo-service
+./target/release/kaleido my-cluster              # connect to a context straight away
+./target/release/kaleido my-cluster --page Deployment.apps --select my-namespace/my-deployment
 ./target/release/kaleido --demo                  # a made-up cluster: no kubeconfig, no network
 ```
 
@@ -52,7 +52,22 @@ shell prompts with powerline glyphs render in the terminal.
 
 The page lives under Network > Traffic. A desktop app can't see packets inside the cluster, so Kaleido
 ships its own agent (`crates/agent`, a static Rust binary in a 1 MB image) and installs it for you.
+Which platforms and clusters it works on, the privileges each option needs, and the security model are in
+[docs/traffic-capture.md](docs/traffic-capture.md).
 
+- **Query** (the bar above the list) takes a full query language instead of a protocol menu and a
+  checkbox. Terms are `field:value`, all of which must match: `status:>=500 method:POST,PUT
+  dst:payments latency:>250ms -path:/health*`. Combine them with `OR`, parentheses and `-` (or `NOT`);
+  a bare word searches all of a call's text and the names at both ends. Fields cover the protocol,
+  HTTP method, path, host, status, gRPC status, DNS name and answer, database command, statement and
+  result, the caller and callee (name, namespace, workload or address), ports, node, latency, size,
+  age, headers and bodies. Values may use `*` wildcards, `=exact`, `~regex`, ranges (`400..499`,
+  `4xx`) and units (`250ms`, `10KiB`, `5m`). The bar suggests fields and values as you type (Tab or a
+  click takes one; names of the pods and namespaces in the capture are offered), the quick-filter
+  chips add the common ones, a right click on a cell adds "Only" or "Hide" for its value, and the
+  Syntax button lists everything. A query that can't be read says where, and the list keeps the last
+  one that could. The topbar's search and namespace pickers are not shown on this page, since they
+  would not apply to it.
 - **Map** (the Map tab) draws the same traffic as a service map: a box per workload (a Deployment or
   StatefulSet, not each pod; a service is drawn as the workload behind it), and a line for the requests
   one sent another, thicker for more of them and coloured by how many failed. Hover a line for its
@@ -127,9 +142,9 @@ ships its own agent (`crates/agent`, a static Rust binary in a 1 MB image) and i
 ## Checks
 
 ```bash
-cargo test --workspace                             # pod status, quantities, JSONPath, helm parsing, palette,
-                                                   # the traffic agent, and the UI tests below
-cargo test --test ui                               # UI on the demo cluster: screenshots at 1024, 1440 and
+cargo test --workspace --lib --bins --examples     # pod status, quantities, JSONPath, helm parsing, palette,
+                                                   # the traffic agent: what CI runs (.github/workflows/ci.yml)
+cargo test --test ui -- --test-threads=1           # UI on the demo cluster: screenshots at 1024, 1440 and
                                                    # 1920 wide, plus clicks, typing and window resizing
 UPDATE_SNAPSHOTS=1 cargo test --test ui            # accept new screenshots after an intended change
 cargo run --example pods -- <context>              # print pod status lines to diff against kubectl
@@ -175,6 +190,7 @@ Windows executables.
   model (`kinds`), table columns (`columns`), write operations (`ops`), logs, port forwarding and Helm.
 - `src/k8s/observe.rs`, `src/ui/network.rs` and `src/ui/service_map.rs`: installing the traffic agent, the
   Traffic page, and the service map (graph building, layout and drawing).
+- `src/k8s/traffic_query.rs`: the Traffic page's query language (parser, matching, suggestions).
   `crates/agent` is the agent itself and `crates/proto` the wire format it shares with the app.
 - `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
 - `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
@@ -182,7 +198,9 @@ Windows executables.
   radius and size scales every view uses.
 - `src/demo.rs`: the made-up cluster behind `--demo` and the UI tests (`tests/ui.rs`, screenshots in
   `tests/snapshots/`). The UI tests use egui_kittest, which renders with wgpu, so they need a GPU
-  or a software Vulkan driver such as Mesa's lavapipe.
+  or a software Vulkan driver such as Mesa's lavapipe. The screenshots are recorded on macOS, whose
+  titlebar differs from the other platforms', so elsewhere the image comparisons report differences
+  (the clicks, typing and other checks still hold); CI leaves the UI tests out for that reason.
 
 ## Not implemented yet
 

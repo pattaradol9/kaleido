@@ -1,7 +1,6 @@
 //! The Traffic page: installs Kaleido's agent in the cluster and shows the HTTP and DNS traffic
 //! it captures, live.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +15,7 @@ use crate::k8s::conn::Connection;
 use crate::k8s::observe::{
     self, AgentPod, Capture, InstallOptions, NodeState, Recording, Resolver, Scope, Status, Traffic,
 };
+use crate::k8s::traffic_query::{self, End, Field, ParseError, Query, Row, Suggestions};
 use crate::k8s::util;
 use crate::settings::Settings;
 use crate::task::{self, Task};
@@ -24,34 +24,6 @@ use crate::theme::Weight as _;
 
 /// How often the agent's rollout is checked while it isn't fully ready.
 const STATUS_POLL: Duration = Duration::from_secs(2);
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum ProtoFilter {
-    #[default]
-    All,
-    Http,
-    Dns,
-    Db,
-}
-
-impl ProtoFilter {
-    fn label(self) -> &'static str {
-        match self {
-            ProtoFilter::All => "All protocols",
-            ProtoFilter::Http => "HTTP and gRPC",
-            ProtoFilter::Dns => "DNS",
-            ProtoFilter::Db => "Databases",
-        }
-    }
-
-    fn of(t: &Traffic) -> Self {
-        match t {
-            Traffic::Http(_) => ProtoFilter::Http,
-            Traffic::Dns(_) => ProtoFilter::Dns,
-            Traffic::Query(_) => ProtoFilter::Db,
-        }
-    }
-}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -72,10 +44,10 @@ pub enum View {
 struct FilterKey {
     feed: u64,
     resolver: u64,
-    search: String,
-    namespaces: BTreeSet<String>,
-    proto: ProtoFilter,
-    errors_only: bool,
+    /// The query in force, as typed.
+    query: String,
+    /// The second, for queries about how long ago something happened.
+    clock: u64,
     /// Leave out the caller's view of a call between meshed workloads (the callee's shows it).
     hide_duplicates: bool,
     /// Only the requests of one line of the map: the keys of the caller and the callee.
@@ -108,8 +80,23 @@ pub struct NetworkState {
     confirm_uninstall: bool,
     selected: Option<Arc<Traffic>>,
     side: Side,
-    proto: ProtoFilter,
-    errors_only: bool,
+    /// What is typed in the query bar.
+    query: String,
+    /// The last query that could be read, which is the one the list is filtered by.
+    active: Query,
+    /// The text `active` was made from.
+    active_text: String,
+    /// The text the bar was last read from.
+    parsed_text: String,
+    query_error: Option<ParseError>,
+    /// Where the caret was in the query bar, in characters.
+    caret: usize,
+    /// The suggestion picked with the arrow keys.
+    suggest_pick: Option<usize>,
+    /// Where the list of suggestions was drawn, so a click on it isn't taken as leaving the bar.
+    suggest_area: Option<egui::Rect>,
+    /// The text and caret for which Escape closed the suggestions.
+    suggest_closed: Option<(String, usize)>,
     /// Show both sidecar views of a call between meshed workloads.
     both_legs: bool,
     resolver: Option<(u64, Resolver)>,
@@ -155,6 +142,37 @@ impl NetworkState {
         self.want_start = true;
     }
 
+    /// Reads the query bar's text. The list keeps the last query that could be read, and the
+    /// bar says what is wrong with the one that couldn't.
+    fn reparse(&mut self) {
+        self.parsed_text = self.query.clone();
+        match Query::parse(&self.query) {
+            Ok(query) => {
+                self.active = query;
+                self.active_text = self.query.trim().to_string();
+                self.query_error = None;
+            }
+            Err(error) => self.query_error = Some(error),
+        }
+    }
+
+    /// Filters the list by this query, as if it had been typed in the bar.
+    pub fn set_query(&mut self, text: &str) {
+        self.query = text.to_string();
+        self.caret = text.chars().count();
+        self.reparse();
+    }
+
+    /// What is typed in the query bar.
+    pub fn query_text(&self) -> &str {
+        &self.query
+    }
+
+    /// What is wrong with the text in the query bar, when it can't be read.
+    pub fn query_problem(&self) -> Option<&str> {
+        self.query_error.as_ref().map(|e| e.message.as_str())
+    }
+
     /// Shows the service map instead of the list.
     pub fn show_map(&mut self) {
         self.view = View::Map;
@@ -187,23 +205,18 @@ pub fn show(
     actions: &mut Vec<Action>,
 ) {
     let ctx = ui.ctx().clone();
-    let ClusterView {
-        network: state,
-        search,
-        namespaces,
-        ..
-    } = view;
+    let ClusterView { network: state, .. } = view;
 
     poll(state, &ctx, conn, actions);
     if !state.fixed && state.busy.is_none() {
         let due = state.status_at.is_none_or(|at| {
-            let installing = matches!(&state.status, Some(Ok(s)) if s.installed && s.ready < s.desired);
+            let installing = matches!(&state.status, Some(Ok(s)) if s.rolling_out());
             installing && at.elapsed() >= STATUS_POLL
         });
         if state.status_task.is_none() && (state.status.is_none() || due) {
             refresh_status(state, &ctx, conn);
         }
-        if matches!(&state.status, Some(Ok(s)) if s.installed && s.ready < s.desired) {
+        if matches!(&state.status, Some(Ok(s)) if s.rolling_out()) {
             ctx.request_repaint_after(STATUS_POLL);
         }
     }
@@ -252,7 +265,14 @@ pub fn show(
         state.want_start = false;
         start_capture(state, &ctx, conn);
     }
-    toolbar(ui, state, conn, &status, p);
+    // The controls, the query and its quick filters stack with one gap between them.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = space::S;
+        toolbar(ui, state, conn, &status, p);
+        query_bar(ui, state, p);
+    });
+    // With the line gap the ui adds after it, this makes the block's gap below one `space::M`.
+    ui.add_space(space::M - ui.spacing().item_spacing.y);
     session_line(ui, state, &ctx, p);
 
     let Some(capture) = &state.capture else {
@@ -282,10 +302,12 @@ pub fn show(
             FilterKey {
                 feed: feed.revision,
                 resolver: revision,
-                search: search.trim().to_lowercase(),
-                namespaces: namespaces.clone(),
-                proto: state.proto,
-                errors_only: state.errors_only,
+                query: state.active_text.clone(),
+                clock: if state.active.uses_time() {
+                    (now_ms() / 1000) as u64
+                } else {
+                    0
+                },
                 hide_duplicates: !state.both_legs,
                 pair: if state.view == View::List {
                     state.pair.clone()
@@ -306,7 +328,7 @@ pub fn show(
             .rows
             .iter()
             .rev()
-            .filter(|t| matches(t, &key, resolver))
+            .filter(|t| matches(t, &key, &state.active, resolver))
             .cloned()
             .collect();
         drop(feed);
@@ -400,7 +422,7 @@ pub fn show(
                 "Requests between pods appear here as they happen.",
             )
         } else {
-            ("Nothing matches", "Change the filter to see the captured traffic.")
+            ("Nothing matches", "Change the query to see the captured traffic.")
         };
         super::empty(ui, title, detail, p);
         return;
@@ -416,11 +438,12 @@ pub fn show(
         ("Size", Some(76.0)),
     ];
     let mut open = None;
+    let mut add_term = None;
     super::scroll_to_edge(ui, space::XL, |ui| {
         super::card(ui, p, |ui| {
             super::data_table(ui, "traffic", &headers, rows.len(), p, |ui, row, column| {
                 let t = &rows[row];
-                cell(ui, t, column, resolver, p, &mut open);
+                cell(ui, t, column, resolver, p, &mut open, &mut add_term);
             });
         });
     });
@@ -428,6 +451,418 @@ pub fn show(
         state.selected = Some(t);
         state.side = Side::Request;
     }
+    if let Some(term) = add_term {
+        add_to_query(&mut state.query, &term);
+        state.caret = state.query.chars().count();
+        state.reparse();
+    }
+}
+
+/// Quick filters: the label, and the term each one adds to the query.
+const CHIPS: [(&str, &str); 9] = [
+    ("Errors", "error:true"),
+    ("5xx", "status:5xx"),
+    ("4xx", "status:4xx"),
+    ("Slow", "latency:>500ms"),
+    ("HTTP", "proto:http"),
+    ("gRPC", "proto:grpc"),
+    ("DNS", "proto:dns"),
+    ("Databases", "proto:db"),
+    ("Last 5 min", "age:<5m"),
+];
+
+/// Queries the syntax help offers to try: what it finds, and the query.
+const EXAMPLES: [(&str, &str); 10] = [
+    ("Failed calls", "error:true"),
+    ("Server errors from one service", "status:5xx dst:payments"),
+    ("Slow calls", "latency:>500ms"),
+    ("Writes that failed", "method:POST,PUT,DELETE status:>=400"),
+    ("Calls from one namespace to another", "src.ns:shop dst.ns:billing"),
+    ("Everything but health checks", "-path:/health* -path:/ready*"),
+    ("Requests carrying a header", "header:authorization"),
+    ("JSON that mentions an id", "res.body:order_id"),
+    ("Slow queries on a table", "sql:*orders* latency:>100ms"),
+    ("gRPC failures in the last minute", "proto:grpc grpc:>0 age:<1m"),
+];
+
+/// Adds a term to the end of a query.
+fn add_to_query(query: &mut String, term: &str) {
+    let trimmed = query.trim_end();
+    *query = if trimmed.is_empty() {
+        term.to_string()
+    } else {
+        format!("{trimmed} {term}")
+    };
+}
+
+/// Whether the query holds this term as a word of its own.
+fn term_position(query: &str, term: &str) -> Option<usize> {
+    query.match_indices(term).map(|(i, _)| i).find(|&i| {
+        let before = query[..i].chars().next_back();
+        let after = query[i + term.len()..].chars().next();
+        before.is_none_or(char::is_whitespace) && after.is_none_or(char::is_whitespace)
+    })
+}
+
+/// Adds the term, or takes it out when the query already holds it.
+fn toggle_term(query: &mut String, term: &str) {
+    match term_position(query, term) {
+        Some(at) => {
+            query.replace_range(at..at + term.len(), "");
+            *query = query.split("  ").collect::<Vec<_>>().join(" ").trim().to_string();
+        }
+        None => add_to_query(query, term),
+    }
+}
+
+/// Values for a field that only the capture knows: the names at either end, namespaces, hosts.
+fn dynamic_values(
+    feed: Option<&Arc<std::sync::Mutex<observe::Feed>>>,
+    resolver: Option<&Resolver>,
+    field: Field,
+) -> Vec<String> {
+    let Some(feed) = feed else { return Vec::new() };
+    let feed = feed.lock().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    fn add(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, v: String) {
+        if !v.is_empty() && seen.insert(v.clone()) {
+            out.push(v);
+        }
+    }
+    if field == Field::Node {
+        feed.nodes.keys().for_each(|n| add(&mut out, &mut seen, n.clone()));
+        return out;
+    }
+    for t in feed.rows.iter().rev().take(2000) {
+        match field {
+            Field::Src => add(&mut out, &mut seen, label(resolver, t, true).0),
+            Field::Dst => add(&mut out, &mut seen, label(resolver, t, false).0),
+            Field::Ns | Field::SrcNs | Field::DstNs => {
+                for (client, wanted) in [(true, field != Field::DstNs), (false, field != Field::SrcNs)] {
+                    if wanted && let Some(n) = resolver.and_then(|r| r.named_end(t, client)) {
+                        add(&mut out, &mut seen, n.namespace);
+                    }
+                }
+            }
+            Field::Host => {
+                if let Traffic::Http(h) = &**t {
+                    add(&mut out, &mut seen, h.host().unwrap_or("").to_string());
+                }
+            }
+            Field::Dns => {
+                if let Traffic::Dns(d) = &**t {
+                    add(&mut out, &mut seen, d.name.clone());
+                }
+            }
+            _ => return out,
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    out
+}
+
+/// The query field: a magnifier, the text in a monospace font, and a button that clears it.
+fn query_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    id: egui::Id,
+    p: &Palette,
+) -> (egui::text_edit::TextEditOutput, egui::Rect) {
+    let frame = egui::Frame::new()
+        .fill(super::field_fill(p))
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::M)
+        .inner_margin(super::margin_xy(space::M, 0.0))
+        .show(ui, |ui| {
+            ui.set_width(width - 2.0 * space::M - 2.0);
+            ui.set_height(super::size::CONTROL - 2.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                super::glyph::show(ui, super::Icon::Search, 14.0, p.muted);
+                let clear = 16.0 + space::S;
+                let out = egui::TextEdit::singleline(text)
+                    .id(id)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(
+                        RichText::new("Query the traffic: status:>=500 dst:payments latency:>250ms -path:/health*")
+                            .color(p.muted),
+                    )
+                    .frame(egui::Frame::NONE)
+                    .desired_width((ui.available_width() - clear).max(40.0))
+                    .show(ui);
+                if text.is_empty() {
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                } else if super::mini_close(ui, "Clear the query", p) {
+                    text.clear();
+                }
+                out
+            })
+            .inner
+        });
+    let rect = frame.response.rect;
+    super::focus_ring(ui, rect, frame.inner.response.has_focus());
+    (frame.inner, rect)
+}
+
+/// The query bar under the capture controls: a field that takes the page's query language, the
+/// quick filters, and a help that lists what can be asked.
+fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
+    use egui::{Key, Modifiers};
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new("traffic-query");
+    let resolver = state.resolver.take();
+    let feed = state.capture.as_ref().map(|c| c.feed.clone());
+
+    // What to suggest follows the text and the caret as the last frame left them. Clicking a
+    // suggestion takes the focus off the field before the click lands, so the list also stays
+    // while the pointer is over it.
+    let focused = ctx.memory(|m| m.has_focus(id));
+    let over_list = state
+        .suggest_area
+        .zip(ctx.input(|i| i.pointer.hover_pos()))
+        .is_some_and(|(area, pos)| area.contains(pos));
+    let closed = state
+        .suggest_closed
+        .as_ref()
+        .is_some_and(|(text, caret)| *text == state.query && *caret == state.caret);
+    let mut suggestions = Suggestions::default();
+    if (focused || over_list) && !closed {
+        suggestions = traffic_query::suggest(&state.query, state.caret, &|f| {
+            dynamic_values(feed.as_ref(), resolver.as_ref().map(|(_, r)| r), f)
+        });
+    }
+    let count = suggestions.items.len();
+    if state.suggest_pick.is_some_and(|i| i >= count) {
+        state.suggest_pick = None;
+    }
+    let mut accept = None;
+    if focused && count > 0 {
+        let mut escaped = false;
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                state.suggest_pick = Some(state.suggest_pick.map_or(0, |n| (n + 1) % count));
+            }
+            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                state.suggest_pick = Some(state.suggest_pick.map_or(count - 1, |n| (n + count - 1) % count));
+            }
+            if i.consume_key(Modifiers::NONE, Key::Tab) {
+                accept = Some(state.suggest_pick.unwrap_or(0));
+            }
+            if state.suggest_pick.is_some() && i.consume_key(Modifiers::NONE, Key::Enter) {
+                accept = state.suggest_pick;
+            }
+            escaped = i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        if escaped {
+            state.suggest_closed = Some((state.query.clone(), state.caret));
+            suggestions = Suggestions::default();
+        }
+    }
+
+    let mut field_rect = egui::Rect::NOTHING;
+    let mut example = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S;
+        // Right to left: the button sits against the edge, and the field takes what is left.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            syntax_help(ui, &mut example, p);
+            let (out, rect) = query_field(ui, &mut state.query, ui.available_width().max(200.0), id, p);
+            field_rect = rect;
+            if out.response.has_focus()
+                && let Some(range) = out.cursor_range
+            {
+                state.caret = range.primary.index.into();
+            }
+        });
+    });
+
+    // The list of suggestions, under the field.
+    state.suggest_area = None;
+    let mut clicked = None;
+    if count > 0 {
+        let list = egui::Area::new(id.with("suggestions"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(field_rect.left_bottom() + egui::vec2(0.0, space::XS))
+            .show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width((field_rect.width() * 0.6).min(520.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, item) in suggestions.items.iter().enumerate() {
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Suggestion {}", item.insert),
+                            )
+                        });
+                        let lit = state.suggest_pick == Some(i) || response.hovered();
+                        if lit {
+                            ui.painter()
+                                .rect_filled(rect, super::radius::S, p.tint(p.text, p.panel, 0.08));
+                        }
+                        let font = egui::FontId::monospace(13.0);
+                        let galley = ui.painter().layout_no_wrap(item.insert.clone(), font, p.text);
+                        let width = galley.size().x;
+                        ui.painter().galley(
+                            egui::pos2(rect.left() + space::S, rect.center().y - galley.size().y / 2.0),
+                            galley,
+                            p.text,
+                        );
+                        if !item.help.is_empty() {
+                            ui.painter().text(
+                                egui::pos2(rect.left() + space::S + width + space::M, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &item.help,
+                                egui::FontId::proportional(12.0),
+                                p.muted,
+                            );
+                        }
+                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+            });
+        state.suggest_area = Some(list.response.rect);
+    }
+    if let Some(item) = accept.or(clicked).and_then(|i| suggestions.items.get(i)) {
+        let mut chars: Vec<char> = state.query.chars().collect();
+        let mut insert = item.insert.clone();
+        // A finished value is followed by a space, ready for the next term.
+        if !insert.ends_with(':') && chars.get(suggestions.end).is_none_or(|c| !c.is_whitespace()) {
+            insert.push(' ');
+        }
+        let caret = suggestions.start + insert.chars().count();
+        chars.splice(suggestions.start..suggestions.end.min(chars.len()), insert.chars());
+        state.query = chars.into_iter().collect();
+        state.caret = caret;
+        state.suggest_pick = None;
+        if let Some(mut edit) = egui::TextEdit::load_state(&ctx, id) {
+            edit.cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+            edit.store(&ctx, id);
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    if let Some(text) = example {
+        state.caret = text.chars().count();
+        state.query = text;
+    }
+    if state.query != state.parsed_text {
+        state.reparse();
+    }
+    if let Some(error) = &state.query_error {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{} (at character {}). The list still shows the last query that worked.",
+                    error.message,
+                    error.start + 1
+                ))
+                .size(12.0)
+                .color(p.error),
+            )
+            .wrap(),
+        );
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
+        for (label, term) in CHIPS {
+            let on = term_position(&state.query, term).is_some();
+            if chip(ui, label, on, p).on_hover_text(term).clicked() {
+                toggle_term(&mut state.query, term);
+                state.caret = state.query.chars().count();
+                state.reparse();
+            }
+        }
+    });
+    state.resolver = resolver;
+}
+
+/// A quick filter: a rounded label that fills with the accent colour while it is on.
+fn chip(ui: &mut egui::Ui, label: &str, on: bool, p: &Palette) -> egui::Response {
+    let ink = if on { p.accent } else { p.muted };
+    // As tall as a small button, with the same text and padding.
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), egui::FontId::new(12.5, crate::theme::medium()), ink);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + 2.0 * space::M, super::size::CONTROL_S),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    let hovered = response.hovered();
+    let (fill, border) = if on {
+        (p.tint(p.accent, p.panel, 0.16), p.tint(p.accent, p.border, 0.5))
+    } else if hovered {
+        (p.tint(p.text, p.panel, 0.06), p.border)
+    } else {
+        (egui::Color32::TRANSPARENT, p.border)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        rect.height() / 2.0,
+        fill,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        if hovered && !on { p.text } else { ink },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The Syntax button and the list of what a query can say. Clicking an example uses it.
+fn syntax_help(ui: &mut egui::Ui, example: &mut Option<String>, p: &Palette) {
+    let button = ui.add(super::Button::new("Syntax", p));
+    egui::Popup::menu(&button).width(600.0).show(|ui| {
+        egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+            let note = |ui: &mut egui::Ui, text: &str| {
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted)).wrap());
+            };
+            ui.label(RichText::new("Examples").semibold());
+            for (what, query) in EXAMPLES {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Label::new(RichText::new(query).monospace().color(p.accent)).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *example = Some(query.to_string());
+                        ui.close();
+                    }
+                    ui.label(RichText::new(what).size(12.0).color(p.muted));
+                });
+            }
+            ui.add_space(space::M);
+            ui.label(RichText::new("Writing a query").semibold());
+            note(ui, "Every term has to match: status:5xx method:POST. Use OR between terms, parentheses to group, and a minus (or NOT) to leave matches out: -path:/health*.");
+            note(ui, "field:value tests one field. A bare word or a \"quoted phrase\" is looked for in all of a call's text, and in the names at both ends.");
+            note(ui, "Text matches anywhere and ignores case. A * is a wildcard and then the whole value has to fit (path:/api/*); =value must match exactly; ~regex is a regular expression; a quoted value is taken literally. Commas mean any of: method:GET,HEAD.");
+            note(ui, "Numbers take 404, >=500, 400..499 or 4xx, and units: latency:>250ms, size:>10KiB, age:<5m.");
+            note(ui, "A field a call doesn't have never matches it: status:500 skips DNS lookups, and -status:500 keeps them.");
+            ui.add_space(space::M);
+            ui.label(RichText::new("Fields").semibold());
+            egui::Grid::new("query-fields").num_columns(2).spacing([space::L, space::XS]).show(ui, |ui| {
+                for info in traffic_query::FIELDS {
+                    let names = std::iter::once(info.name).chain(info.aliases.iter().copied()).collect::<Vec<_>>().join(", ");
+                    ui.label(RichText::new(names).monospace().size(12.0));
+                    ui.add(egui::Label::new(RichText::new(info.help).size(12.0).color(p.muted)).wrap());
+                    ui.end_row();
+                }
+            });
+        });
+    });
 }
 
 fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -581,110 +1016,141 @@ fn install_card(
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.12).max(16.0));
         ui.set_max_width(620.0);
-        super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
-            ui.set_width(560.0);
-            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                ui.label(RichText::new("Capture network traffic").size(20.0).semibold());
-                ui.add_space(space::S);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Kaleido runs a small agent on each node to read the traffic of the pods there. \
-                             It streams HTTP requests and DNS lookups to this window through a port-forward. \
-                             Nothing is opened to the network, stored, or sent anywhere else. \
-                             Everything lives in the `{NAMESPACE}` namespace, and uninstalling deletes it."
-                        ))
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(space::M);
-                for line in [
-                    "Runs on the node's network, with only the NET_RAW capability.",
-                    "Needs permission to create a namespace and a DaemonSet.",
-                    "Linux nodes only. Encrypted (TLS) traffic shows its addresses but not its content.",
-                ] {
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new("•").color(p.muted));
-                        ui.add(egui::Label::new(RichText::new(line).color(p.muted)).wrap());
+        // The accent border and eyebrow make this the first thing the Network section shows.
+        super::card_frame(p)
+            .stroke(egui::Stroke::new(1.0, p.accent))
+            .inner_margin(margin(space::XXL))
+            .show(ui, |ui| {
+                ui.set_width(560.0);
+                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("LIVE TRAFFIC · NO SIDECARS")
+                            .size(11.0)
+                            .semibold()
+                            .color(p.accent),
+                    );
+                    ui.add_space(space::XS);
+                    ui.label(RichText::new("Capture network traffic").size(22.0).semibold());
+                    ui.add_space(space::S);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);
+                        for feature in [
+                            "HTTP & gRPC",
+                            "Redis · PostgreSQL · MySQL",
+                            "DNS lookups",
+                            "Service map",
+                            "pcap export",
+                        ] {
+                            super::pill(ui, feature, p.accent, p);
+                        }
                     });
-                }
-                ui.add_space(space::L);
-                ui.label(RichText::new("Agent image").size(12.0).color(p.muted));
-                let default = settings.observe_image();
-                let image = state.image.get_or_insert(default);
-                super::text_field(ui, image, "ghcr.io/…/kaleido-agent:0.1.0", 520.0);
-                ui.add_space(space::S);
-                let mut redact = !state.keep_credentials;
-                super::checkbox(
-                    ui,
-                    &mut redact,
-                    "Hide Authorization, Cookie and similar header values",
-                    p,
-                );
-                state.keep_credentials = !redact;
-                ui.add_space(space::XS);
-                super::checkbox(
-                    ui,
-                    &mut state.decrypt_tls,
-                    "Also read TLS traffic (OpenSSL), with extra privileges",
-                    p,
-                );
-                super::checkbox(
-                    ui,
-                    &mut state.read_pods,
-                    "Also read inside pods with an Istio sidecar, with extra privileges",
-                    p,
-                );
-                if state.read_pods {
+                    ui.add_space(space::M);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Steps into the network namespace of each pod that runs Envoy and reads \
+                            RichText::new(format!(
+                                "Kaleido runs a small agent on each node that reads the traffic of the pods there. \
+                             Nothing is added to your apps: no sidecar, no code change. The agent streams \
+                             requests, database commands and DNS lookups to this window through a port-forward, \
+                             and listens only on its node's loopback. Captured traffic stays in memory unless \
+                             you record a pcap. Everything lives in the `{NAMESPACE}` namespace, and uninstalling \
+                             deletes it."
+                            ))
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(space::M);
+                    for line in [
+                        "Runs on the node's network, with only the NET_RAW capability.",
+                        "Needs permission to create a namespace and a DaemonSet.",
+                        "Linux nodes only. Encrypted (TLS) traffic shows its addresses but not its content.",
+                    ] {
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new("•").color(p.muted));
+                            ui.add(egui::Label::new(RichText::new(line).color(p.muted)).wrap());
+                        });
+                    }
+                    ui.add_space(space::L);
+                    ui.label(RichText::new("Agent image").size(12.0).color(p.muted));
+                    let default = settings.observe_image();
+                    let image = state.image.get_or_insert(default);
+                    super::text_field(ui, image, "ghcr.io/…/kaleido-agent:0.1.0", 520.0);
+                    ui.add_space(space::S);
+                    let mut redact = !state.keep_credentials;
+                    super::checkbox(
+                        ui,
+                        &mut redact,
+                        "Hide Authorization, Cookie and similar header values",
+                        p,
+                    );
+                    state.keep_credentials = !redact;
+                    ui.add_space(space::XS);
+                    super::checkbox(
+                        ui,
+                        &mut state.decrypt_tls,
+                        "Also read TLS traffic (OpenSSL), with extra privileges",
+                        p,
+                    );
+                    super::checkbox(
+                        ui,
+                        &mut state.read_pods,
+                        "Also read inside pods with an Istio sidecar, with extra privileges",
+                        p,
+                    );
+                    if state.read_pods {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Steps into the network namespace of each pod that runs Envoy and reads \
                                  the plaintext between the application and its sidecar, which is how \
                                  mesh traffic becomes readable. The agents get the host's PID namespace \
                                  and the SYS_ADMIN and SYS_PTRACE capabilities.",
+                                )
+                                .size(12.0)
+                                .color(p.warning),
                             )
-                            .size(12.0)
-                            .color(p.warning),
-                        )
-                        .wrap(),
-                    );
-                }
-                if state.decrypt_tls {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Hooks OpenSSL inside other containers with eBPF, so the agents run with the \
+                            .wrap(),
+                        );
+                    }
+                    if state.decrypt_tls {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Hooks OpenSSL inside other containers with eBPF, so the agents run with the \
                                  host's PID namespace and the BPF, PERFMON, SYS_PTRACE and SYS_ADMIN \
                                  capabilities. Needs Linux 5.8 or newer. Programs that don't use OpenSSL \
                                  (Go, Java, Envoy) stay encrypted.",
+                                )
+                                .size(12.0)
+                                .color(p.warning),
                             )
-                            .size(12.0)
-                            .color(p.warning),
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(space::L);
+                    let busy = state.busy.is_some();
+                    if ui
+                        .add_enabled(
+                            !image.trim().is_empty() && !busy,
+                            super::Button::new("Install agent", p).primary().icon(super::Icon::Plus),
                         )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(space::L);
-                if ui
-                    .add(super::Button::new("Install agent", p).primary().icon(super::Icon::Plus))
-                    .clicked()
-                {
-                    let opts = InstallOptions {
-                        image: image.trim().to_string(),
-                        redact,
-                        tls: state.decrypt_tls,
-                        mesh: state.read_pods,
-                    };
-                    let conn = conn.clone();
-                    state.busy = Some((
-                        "Installing the agent…",
-                        Task::spawn(&ctx, async move { observe::install(conn, opts).await }),
-                    ));
-                }
+                        .on_disabled_hover_text("Enter the agent image")
+                        .clicked()
+                    {
+                        let opts = InstallOptions {
+                            image: image.trim().to_string(),
+                            redact,
+                            tls: state.decrypt_tls,
+                            mesh: state.read_pods,
+                        };
+                        let conn = conn.clone();
+                        state.busy = Some((
+                            "Installing the agent…",
+                            Task::spawn(&ctx, async move { observe::install(conn, opts).await }),
+                        ));
+                    }
+                });
             });
-        });
     });
 }
 
@@ -692,7 +1158,7 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
     let ctx = ui.ctx().clone();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
-        let ready = status.desired > 0 && status.ready >= status.desired;
+        let ready = status.settled();
         let (color, text) = if ready {
             (
                 p.ok,
@@ -767,17 +1233,6 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
             }
         }
 
-        let proto = state.proto;
-        super::select(ui, proto.label(), 150.0, p, |ui| {
-            for option in [ProtoFilter::All, ProtoFilter::Http, ProtoFilter::Dns, ProtoFilter::Db] {
-                if ui.selectable_label(proto == option, option.label()).clicked() {
-                    state.proto = option;
-                    ui.close();
-                }
-            }
-        });
-        super::checkbox(ui, &mut state.errors_only, "Errors only", p);
-
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if state.confirm_uninstall {
                 if super::danger_button(ui, "Remove agent", p).clicked() {
@@ -804,7 +1259,6 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
             }
         });
     });
-    ui.add_space(space::S);
 }
 
 fn plural(n: i32) -> &'static str {
@@ -868,13 +1322,7 @@ fn node_notes(
 }
 
 /// Whether a row passes the page's filters.
-fn matches(t: &Traffic, key: &FilterKey, resolver: Option<&Resolver>) -> bool {
-    if key.proto != ProtoFilter::All && ProtoFilter::of(t) != key.proto {
-        return false;
-    }
-    if key.errors_only && !is_error(t) {
-        return false;
-    }
+fn matches(t: &Traffic, key: &FilterKey, query: &Query, resolver: Option<&Resolver>) -> bool {
     let (client, server) = ends(t);
     // A call between two meshed workloads is read on both sides, in the caller's pod and in the
     // callee's; one view of it is enough unless both are asked for.
@@ -894,67 +1342,45 @@ fn matches(t: &Traffic, key: &FilterKey, resolver: Option<&Resolver>) -> bool {
             return false;
         }
     }
-    if !key.namespaces.is_empty() {
-        let in_scope = [true, false].iter().any(|is_client| {
-            resolver
-                .and_then(|r| r.named_end(t, *is_client))
-                .is_some_and(|n| key.namespaces.contains(&n.namespace))
-        });
-        if !in_scope {
-            return false;
-        }
-    }
-    if key.search.is_empty() {
+    if query.is_empty() {
         return true;
     }
-    let mut hay = String::new();
-    match t {
-        Traffic::Http(h) => {
-            hay.push_str(&h.method);
-            hay.push(' ');
-            hay.push_str(&h.path);
-            hay.push(' ');
-            hay.push_str(h.host().unwrap_or(""));
-            hay.push(' ');
-            hay.push_str(&h.status.to_string());
-        }
-        Traffic::Dns(d) => {
-            hay.push_str(&d.name);
-            hay.push(' ');
-            hay.push_str(&d.qtype);
-        }
-        Traffic::Query(q) => {
-            hay.push_str(&q.protocol);
-            hay.push(' ');
-            hay.push_str(&q.statement);
-            hay.push(' ');
-            hay.push_str(q.database.as_deref().unwrap_or(""));
-        }
+    // The names of the ends are only worked out for queries that ask about them.
+    let (src, dst) = if query.needs_ends() {
+        (end_of(resolver, t, true), end_of(resolver, t, false))
+    } else {
+        (End::default(), End::default())
+    };
+    query.matches(&Row {
+        traffic: t,
+        src: &src,
+        dst: &dst,
+        now_ms: now_ms().max(0) as u64,
+    })
+}
+
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// One end of an exchange as the query sees it.
+fn end_of(resolver: Option<&Resolver>, t: &Traffic, client: bool) -> End {
+    let (c, s) = ends(t);
+    let e = if client { c } else { s };
+    let named = resolver.and_then(|r| r.named_end(t, client));
+    End {
+        label: label(resolver, t, client).0,
+        name: named.as_ref().map(|n| n.name.clone()).unwrap_or_default(),
+        namespace: named.as_ref().map(|n| n.namespace.clone()).unwrap_or_default(),
+        kind: named.as_ref().map(|n| n.kind.to_string()).unwrap_or_default(),
+        workload: named.as_ref().map(|n| n.group.name.clone()).unwrap_or_default(),
+        ip: e.ip.clone(),
+        port: e.port,
     }
-    for e in [client, server] {
-        hay.push(' ');
-        hay.push_str(&label(resolver, t, std::ptr::eq(e, client)).0);
-    }
-    hay.to_lowercase().contains(&key.search)
 }
 
 fn ends(t: &Traffic) -> (&Endpoint, &Endpoint) {
-    match t {
-        Traffic::Http(h) => (&h.client, &h.server),
-        Traffic::Dns(d) => (&d.client, &d.server),
-        Traffic::Query(q) => (&q.client, &q.server),
-    }
-}
-
-fn is_error(t: &Traffic) -> bool {
-    match t {
-        Traffic::Http(h) => match h.grpc_status {
-            Some(code) => code != 0,
-            None => h.status == 0 || h.status >= 400,
-        },
-        Traffic::Dns(d) => d.rcode.as_deref() != Some("NOERROR"),
-        Traffic::Query(q) => !q.ok,
-    }
+    t.ends()
 }
 
 /// An address as a pod, service or node name when we know it, and a longer description for hover.
@@ -992,7 +1418,11 @@ fn cell(
     resolver: Option<&Resolver>,
     p: &Palette,
     open: &mut Option<Arc<Traffic>>,
+    add_term: &mut Option<String>,
 ) {
+    // Under the cell's own widgets, so a link still gets its click, and the rest of the cell
+    // answers a right click with the filters this value offers.
+    let menu = ui.interact(ui.max_rect(), ui.id().with("filter-menu"), egui::Sense::click());
     match column {
         0 => {
             ui.label(
@@ -1070,6 +1500,76 @@ fn cell(
             }
         }
     }
+    let choices = filter_choices(t, column, resolver);
+    if !choices.is_empty() {
+        menu.context_menu(|ui| {
+            for (text, term) in &choices {
+                if ui.button(text).clicked() {
+                    *add_term = Some(term.clone());
+                    ui.close();
+                }
+            }
+        });
+    }
+}
+
+/// What a right click on a cell offers: the menu text and the term it adds to the query.
+fn filter_choices(t: &Traffic, column: usize, resolver: Option<&Resolver>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut both = |what: String, field: &str, value: &str| {
+        out.push((format!("Only {what}"), traffic_query::term(field, value, false)));
+        out.push((format!("Hide {what}"), traffic_query::term(field, value, true)));
+    };
+    match column {
+        1 | 2 => {
+            let e = end_of(resolver, t, column == 1);
+            let field = if column == 1 { "src" } else { "dst" };
+            let shown: String = e.label.chars().take(40).collect();
+            both(
+                format!("{} {shown}", if column == 1 { "from" } else { "to" }),
+                field,
+                &e.label,
+            );
+            if !e.namespace.is_empty() {
+                both(format!("namespace {}", e.namespace), "ns", &e.namespace);
+            }
+        }
+        3 => match t {
+            Traffic::Http(h) if h.is_grpc() => both("gRPC calls".into(), "proto", "grpc"),
+            Traffic::Http(h) => both(format!("{} requests", h.method), "method", &h.method),
+            Traffic::Dns(_) => both("DNS lookups".into(), "proto", "dns"),
+            Traffic::Query(q) => both(format!("{} commands", q.operation), "op", &q.operation),
+        },
+        4 => match t {
+            Traffic::Http(h) => {
+                let path = h.path.split('?').next().unwrap_or(&h.path);
+                both(format!("path {path}"), "path", path);
+                if let Some(host) = h.host().filter(|h| !h.is_empty()) {
+                    both(format!("host {host}"), "host", host);
+                }
+            }
+            Traffic::Dns(d) => both(format!("lookups of {}", d.name), "dns", &d.name),
+            Traffic::Query(q) => both(format!("{} commands", q.operation), "op", &q.operation),
+        },
+        5 => match t {
+            Traffic::Http(h) => match h.grpc_status {
+                Some(code) => both(format!("gRPC {}", grpc_status_name(code)), "grpc", &code.to_string()),
+                None => both(format!("status {}", h.status), "status", &h.status.to_string()),
+            },
+            Traffic::Dns(d) => both(
+                format!("answer {}", d.rcode.as_deref().unwrap_or("none")),
+                "rcode",
+                d.rcode.as_deref().unwrap_or("none"),
+            ),
+            Traffic::Query(q) => both(
+                if q.ok { "successful" } else { "failed" }.into(),
+                "error",
+                if q.ok { "false" } else { "true" },
+            ),
+        },
+        _ => {}
+    }
+    out
 }
 
 /// The colour of database rows' tags, apart from HTTP's and DNS's.
@@ -1325,7 +1825,62 @@ pub fn fmt_latency(us: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use kaleido_observe_proto::DnsExchange;
+
     use super::*;
+
+    #[test]
+    fn terms_are_added_and_taken_out_of_a_query() {
+        let mut q = String::new();
+        add_to_query(&mut q, "error:true");
+        assert_eq!(q, "error:true");
+        add_to_query(&mut q, "path:\"/a b\"  ");
+        assert_eq!(q, "error:true path:\"/a b\"  ");
+        toggle_term(&mut q, "status:5xx");
+        assert!(q.ends_with("status:5xx"));
+        toggle_term(&mut q, "status:5xx");
+        assert_eq!(q, "error:true path:\"/a b\"");
+        toggle_term(&mut q, "error:true");
+        assert_eq!(q, "path:\"/a b\"");
+        // Only a whole word is the term: `status:5xx` is not in `-status:5xx`.
+        let mut q = "-status:5xx".to_string();
+        assert_eq!(term_position(&q, "status:5xx"), None);
+        toggle_term(&mut q, "status:5xx");
+        assert_eq!(q, "-status:5xx status:5xx");
+    }
+
+    #[test]
+    fn what_a_right_click_offers_is_a_query_that_reads_back() {
+        let dns = Traffic::Dns(DnsExchange {
+            id: 1,
+            node: "n".into(),
+            time_ms: 0,
+            latency_us: 0,
+            client: Endpoint {
+                ip: "10.0.0.1".into(),
+                port: 5353,
+            },
+            server: Endpoint {
+                ip: "10.0.0.53".into(),
+                port: 53,
+            },
+            name: "kubernetes.default.svc".into(),
+            qtype: "A".into(),
+            rcode: Some("NXDOMAIN".into()),
+            answers: vec![],
+        });
+        for column in 1..=5 {
+            let choices = filter_choices(&dns, column, None);
+            assert!(!choices.is_empty(), "column {column} offers nothing");
+            for (text, term) in choices {
+                assert!(Query::parse(&term).is_ok(), "{text}: {term:?} can't be read");
+            }
+        }
+        let status = filter_choices(&dns, 5, None);
+        assert_eq!(status[0].1, "rcode:NXDOMAIN");
+        assert_eq!(status[1].1, "-rcode:NXDOMAIN");
+        assert!(filter_choices(&dns, 0, None).is_empty());
+    }
 
     #[test]
     fn latency_is_shown_in_the_unit_that_fits() {

@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Layout, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
 use kube::api::DynamicObject;
 
-use super::{margin_xy, radius, size, space};
+use super::{radius, size, space};
 use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns::{self, Cell, Ctx, SortKey};
 use crate::k8s::conn::{Connection, kind_key};
@@ -146,6 +146,12 @@ pub fn show(
         columns::default_sort(key, &cols)
     };
     let list = view.lists.entry(key.to_string()).or_default();
+    // Checked rows whose objects are gone (deleted, here or elsewhere) are let go, so the bulk
+    // actions never count or act on what no longer exists.
+    if !list.checked.is_empty() && state == StoreState::Ready {
+        let snap = store.read();
+        list.checked.retain(|id| snap.items.contains_key(id));
+    }
     // Name sorts ascending by default; other default columns keep their own direction.
     let sort = list.sort.unwrap_or(match default_sort {
         (0, _) => (0, true),
@@ -326,15 +332,24 @@ pub fn show(
     let mut separators: Vec<f32> = Vec::new();
     let hairline = Stroke::new(1.0, p.border.gamma_multiply(0.7));
     let header_fill = p.tint(p.text, p.card, 0.035);
+    // The table's scroll bar sits the standard gap inside the card's border, like every other scroll bar.
     super::card_frame(p)
-        .inner_margin(margin_xy(space::S, 0.0))
+        .inner_margin(egui::Margin {
+            left: space::S as i8,
+            right: super::SCROLL_GAP as i8,
+            top: 0,
+            bottom: 0,
+        })
         .show(ui, |ui| {
             // One band behind the whole header row, out to the card's edges; drawn here because the
             // table's scroll area would clip it to the cells.
             let inner = ui.max_rect();
             let band = egui::Rect::from_min_max(
                 egui::pos2(inner.left() - space::S + 1.0, inner.top() + 1.0),
-                egui::pos2(inner.right() + space::S - 1.0, inner.top() + size::TABLE_HEADER),
+                egui::pos2(
+                    inner.right() + super::SCROLL_GAP - 1.0,
+                    inner.top() + size::TABLE_HEADER,
+                ),
             );
             let r = super::CARD_RADIUS - 1;
             ui.painter().rect_filled(
@@ -1130,11 +1145,20 @@ pub fn object_actions(conn: &Connection, key: &str, obj: &DynamicObject) -> Vec<
         ));
     }
     if key == "CronJob.batch" && can("patch") {
+        // Running a job now (a backup, a migration) is not undone by anything, and the button sits
+        // among the other icons in the drawer: it asks first.
         out.push(ObjAction::run(
             "trigger",
             "Trigger",
             Icon::Play,
-            Action::Run(Op::TriggerCronJob(obj_ref.clone())),
+            Action::Confirm {
+                title: "Run this CronJob now?".into(),
+                message: format!(
+                    "A Job is created from the template of {} and starts right away.",
+                    obj_ref.label()
+                ),
+                op: Op::TriggerCronJob(obj_ref.clone()),
+            },
         ));
         let suspended = util::get(obj, "/spec/suspend")
             .and_then(|v| v.as_bool())

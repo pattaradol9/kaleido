@@ -11,6 +11,9 @@ use crate::theme::Palette;
 #[derive(Default)]
 pub struct TermView {
     pub scrollback: usize,
+    /// Scrolling smaller than a line, kept until it adds up to one: a trackpad sends many small
+    /// deltas, each of which would otherwise round down to nothing.
+    scroll_rest: f32,
 }
 
 pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palette: &Palette, font_size: f32) {
@@ -38,8 +41,9 @@ pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palet
         )
     });
 
-    let cols = ((rect.width() - 8.0) / char_w).floor().max(10.0) as u16;
-    let rows = ((rect.height() - 8.0) / row_h).floor().max(3.0) as u16;
+    // Bounded above too: every cell of the screen and its scrollback is kept in memory.
+    let cols = ((rect.width() - 8.0) / char_w).floor().clamp(10.0, 1000.0) as u16;
+    let rows = ((rect.height() - 8.0) / row_h).floor().clamp(3.0, 500.0) as u16;
     session.resize(rows, cols);
 
     let focused = response.has_focus();
@@ -49,8 +53,10 @@ pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palet
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            let lines = (scroll / row_h).round() as i64;
-            view.scrollback = (view.scrollback as i64 + lines).max(0) as usize;
+            view.scroll_rest += scroll;
+            let lines = (view.scroll_rest / row_h).trunc();
+            view.scroll_rest -= lines * row_h;
+            view.scrollback = (view.scrollback as i64 + lines as i64).max(0) as usize;
         }
     }
 
@@ -157,7 +163,7 @@ fn handle_input(ui: &egui::Ui, session: &TermSession, view: &mut TermView) {
         let parser = session.parser.lock().unwrap();
         (parser.screen().application_cursor(), parser.screen().bracketed_paste())
     };
-    let events = ui.input(|i| i.events.clone());
+    let (events, shift) = ui.input(|i| (i.events.clone(), i.modifiers.shift));
     let mut out: Vec<u8> = Vec::new();
     for event in events {
         match event {
@@ -171,9 +177,12 @@ fn handle_input(ui: &egui::Ui, session: &TermSession, view: &mut TermView) {
                     out.extend(text.replace('\n', "\r").as_bytes());
                 }
             }
-            // egui turns Ctrl+C / Ctrl+X into clipboard events; in a terminal they are signals.
-            egui::Event::Copy => out.push(0x03),
-            egui::Event::Cut => out.push(0x18),
+            // egui turns Ctrl+C / Ctrl+X into clipboard events; in a terminal they are signals. Not
+            // on macOS, where those events come from Cmd+C / Cmd+X (Ctrl+C arrives as a key and is
+            // handled below), and not with Shift, the terminals' own copy shortcut: interrupting
+            // what runs in the shell is not what someone reaching for "copy" wants.
+            egui::Event::Copy if !cfg!(target_os = "macos") && !shift => out.push(0x03),
+            egui::Event::Cut if !cfg!(target_os = "macos") && !shift => out.push(0x18),
             egui::Event::Key {
                 key,
                 pressed: true,
@@ -224,6 +233,10 @@ fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
         Key::ArrowDown => arrow(b'B'),
         Key::ArrowRight => arrow(b'C'),
         Key::ArrowLeft => arrow(b'D'),
+        // Like the arrows, Home and End follow the application cursor mode that full-screen
+        // programs switch on: xterm's terminfo (TERM is xterm-256color) promises ESC O H / ESC O F.
+        Key::Home if app_cursor => b"\x1bOH".to_vec(),
+        Key::End if app_cursor => b"\x1bOF".to_vec(),
         Key::Home => b"\x1b[H".to_vec(),
         Key::End => b"\x1b[F".to_vec(),
         Key::PageUp => b"\x1b[5~".to_vec(),

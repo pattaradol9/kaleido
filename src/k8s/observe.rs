@@ -58,6 +58,17 @@ pub struct Status {
 }
 
 impl Status {
+    /// Every node that should run an agent has a ready one. A DaemonSet that has just been created
+    /// reports 0 of 0 until its controller has looked at the nodes, which is not "ready".
+    pub fn settled(&self) -> bool {
+        self.desired > 0 && self.ready >= self.desired
+    }
+
+    /// Installed, but not yet running everywhere: the status is worth checking again soon.
+    pub fn rolling_out(&self) -> bool {
+        self.installed && !self.settled()
+    }
+
     pub fn absent() -> Self {
         Self {
             installed: false,
@@ -301,6 +312,28 @@ impl Traffic {
             Traffic::Http(h) => h.time_ms,
             Traffic::Dns(d) => d.time_ms,
             Traffic::Query(q) => q.time_ms,
+        }
+    }
+
+    /// The caller's and the callee's address.
+    pub fn ends(&self) -> (&kaleido_observe_proto::Endpoint, &kaleido_observe_proto::Endpoint) {
+        match self {
+            Traffic::Http(h) => (&h.client, &h.server),
+            Traffic::Dns(d) => (&d.client, &d.server),
+            Traffic::Query(q) => (&q.client, &q.server),
+        }
+    }
+
+    /// Whether the exchange failed: a 4xx or 5xx, a gRPC error, no response, a DNS failure or a
+    /// database error.
+    pub fn is_error(&self) -> bool {
+        match self {
+            Traffic::Http(h) => match h.grpc_status {
+                Some(code) => code != 0,
+                None => h.status == 0 || h.status >= 400,
+            },
+            Traffic::Dns(d) => d.rcode.as_deref() != Some("NOERROR"),
+            Traffic::Query(q) => !q.ok,
         }
     }
 
@@ -967,6 +1000,28 @@ mod tests {
             tls: false,
             mesh: false,
         }
+    }
+
+    fn installed(desired: i32, ready: i32) -> Status {
+        Status {
+            installed: true,
+            desired,
+            ready,
+            ..Status::absent()
+        }
+    }
+
+    #[test]
+    fn a_fresh_daemonset_is_still_rolling_out() {
+        // Right after the install the DaemonSet reports 0 of 0 until its controller has counted
+        // the nodes. That must keep being checked, or the page never learns the agents came up.
+        assert!(installed(0, 0).rolling_out());
+        assert!(!installed(0, 0).settled());
+        assert!(installed(3, 1).rolling_out());
+        assert!(installed(3, 3).settled());
+        assert!(!installed(3, 3).rolling_out());
+        // Nothing to poll when there is no agent installed.
+        assert!(!Status::absent().rolling_out());
     }
 
     #[test]

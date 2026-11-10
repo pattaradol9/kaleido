@@ -10,6 +10,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 /// What the user asked for from the tray.
 pub enum Command {
     Show,
+    CheckUpdates,
+    ResourceUsage,
     Quit,
 }
 
@@ -55,6 +57,8 @@ pub fn menu_events() -> Vec<MenuId> {
 pub struct Tray {
     _icon: TrayIcon,
     show: MenuId,
+    updates: MenuId,
+    resources: MenuId,
     quit: MenuId,
 }
 
@@ -65,12 +69,27 @@ impl Tray {
         #[cfg(target_os = "linux")]
         gtk::init()?;
 
-        let show = MenuItem::new("Show Kaleido", true, None);
+        let show = MenuItem::new("Open Kaleido", true, None);
+        let updates = MenuItem::new("Check for updates", true, None);
+        let resources = MenuItem::new("Resource usage", true, None);
         let quit = MenuItem::new("Quit Kaleido", true, None);
         let menu = Menu::new();
-        menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit])?;
+        menu.append_items(&[
+            &show,
+            &PredefinedMenuItem::separator(),
+            &updates,
+            &resources,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])?;
 
-        let image = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/32x32.png"))?;
+        // On Linux the panel shows the icon as a bare picture, with no tile around it: the app tile
+        // of the 32 px icon turns into a small blob there, so the Linux icon is the flower alone.
+        #[cfg(target_os = "linux")]
+        let png: &[u8] = include_bytes!("../assets/icons/tray-64x64.png");
+        #[cfg(not(target_os = "linux"))]
+        let png: &[u8] = include_bytes!("../assets/icons/32x32.png");
+        let image = eframe::icon_data::from_png_bytes(png)?;
         let icon = Icon::from_rgba(image.rgba, image.width, image.height)?;
         let tray = TrayIconBuilder::new()
             .with_tooltip("Kaleido")
@@ -81,6 +100,8 @@ impl Tray {
         Ok(Self {
             _icon: tray,
             show: show.id().clone(),
+            updates: updates.id().clone(),
+            resources: resources.id().clone(),
             quit: quit.id().clone(),
         })
     }
@@ -99,6 +120,10 @@ impl Tray {
         for id in events {
             if *id == self.show {
                 commands.push(Command::Show);
+            } else if *id == self.updates {
+                commands.push(Command::CheckUpdates);
+            } else if *id == self.resources {
+                commands.push(Command::ResourceUsage);
             } else if *id == self.quit {
                 commands.push(Command::Quit);
             }

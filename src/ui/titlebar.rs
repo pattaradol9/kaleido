@@ -15,13 +15,12 @@ pub const RESIZE_EDGE_PX: f32 = 8.0;
 /// than the edge strip: a corner is the hardest place to hit, and the window's rounded corner
 /// leaves its outermost pixels empty.
 pub const RESIZE_CORNER_PX: f32 = 20.0;
-/// Every titlebar button is this size, smaller than the bar, and sits centred in it.
-const BUTTON_SIZE: egui::Vec2 = egui::vec2(36.0, 28.0);
+/// Every titlebar button, the window controls included, is this size: smaller than the bar, and
+/// centred in it, so that a hover fill stays clear of the window's edges.
+const BUTTON_SIZE: egui::Vec2 = egui::vec2(28.0, 22.0);
 const BUTTON_RADIUS: u8 = 6;
-/// Minimize, maximize and close fill the bar's height and sit flush against the window's top-right
-/// corner, so the corner itself is the Close button's to hit.
-const CONTROL_SIZE: egui::Vec2 = egui::vec2(46.0, size::TITLE_BAR);
-const CONTROLS_WIDTH: f32 = 3.0 * CONTROL_SIZE.x;
+/// How far the window controls sit from the window's right edge.
+const CONTROLS_MARGIN: f32 = space::S;
 /// Corner radius of the window. Zero when maximized, since a maximized window fills the screen.
 pub const WINDOW_RADIUS: u8 = 10;
 
@@ -30,14 +29,49 @@ const MAC_CONTROLS: bool = cfg!(target_os = "macos");
 const LIGHT_DIAMETER: f32 = 12.0;
 const LIGHT_GAP: f32 = 8.0;
 
-/// How far the bar's content stays from the ends of the bar. The corner resize zones lie over the
-/// ends, and a drag zone above a button takes its clicks, so the buttons start clear of them. A
-/// maximized window has no such zones.
+/// How far the bar's content stays from the left end of the bar (and from the right end where the
+/// window controls are on the left). The corner resize zones lie over the ends, and a drag zone
+/// above a button takes its clicks, so the buttons start clear of them. A maximized window has no
+/// such zones.
 pub fn bar_inset(ctx: &egui::Context) -> f32 {
     if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
         space::XS
     } else {
         (RESIZE_CORNER_PX / ctx.pixels_per_point()).max(space::XS)
+    }
+}
+
+/// Remembered when the window system takes the pointer for a move or a resize.
+fn grab_id() -> egui::Id {
+    egui::Id::new("window-grab")
+}
+
+/// The window system takes the pointer for a move or a resize, and the app is not told when the
+/// button is released.
+fn pointer_grabbed(ctx: &egui::Context) {
+    ctx.stop_dragging();
+    ctx.data_mut(|d| d.insert_temp(grab_id(), true));
+}
+
+/// For [`eframe::App::raw_input_hook`]: reports the button released after a move or a resize that
+/// the window system carried out. Without it egui keeps the button down, hovers nothing and shows
+/// no hover colour on the window controls, until the next click.
+pub fn release_after_grab(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    if !ctx.data_mut(|d| d.remove_temp::<bool>(grab_id())).unwrap_or(false) {
+        return;
+    }
+    let (pos, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
+    if let (Some(pos), true) = (pos, down) {
+        // Ahead of the pointer moves of the same frame, which come after the release.
+        raw_input.events.insert(
+            0,
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: ctx.input(|i| i.modifiers),
+            },
+        );
     }
 }
 
@@ -51,8 +85,9 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
         .resizable(false)
         .frame(egui::Frame::new().fill(p.hotbar).inner_margin(egui::Margin {
             left: inset as i8,
-            // The window controls on the right touch the edge; on macOS they are on the left.
-            right: if MAC_CONTROLS { inset as i8 } else { 0 },
+            // The window controls on the right are small enough to sit close to the edge; the
+            // corner's resize zone goes around them (see `resize_edges`).
+            right: if MAC_CONTROLS { inset } else { CONTROLS_MARGIN } as i8,
             top: 0,
             bottom: 0,
         }))
@@ -65,6 +100,7 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             } else if drag.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                pointer_grabbed(&ctx);
             }
 
             ui.painter().text(
@@ -96,9 +132,7 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                     if MAC_CONTROLS {
                         return;
                     }
-                    // The three touch one another and the window's edge.
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if control_button(ui, Icon::Close, "Close (keeps running in the tray)", p).clicked() {
+                    if title_button(ui, Icon::Close, "Close (keeps running in the tray)", true, p).clicked() {
                         actions.push(Action::CloseWindow);
                     }
                     let (glyph, tip) = if maximized {
@@ -106,10 +140,10 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                     } else {
                         (Icon::Maximize, "Maximize")
                     };
-                    if control_button(ui, glyph, tip, p).clicked() {
+                    if title_button(ui, glyph, tip, true, p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
-                    if control_button(ui, Icon::Minus, "Minimize", p).clicked() {
+                    if title_button(ui, Icon::Minus, "Minimize", true, p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
                 });
@@ -227,11 +261,6 @@ fn title_button(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, p: &Pal
     bar_button(ui, BUTTON_SIZE, BUTTON_RADIUS, icon, tip, enabled, p)
 }
 
-/// A window control: [`title_button`] as tall as the bar and square, so it fills its corner.
-fn control_button(ui: &mut egui::Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
-    bar_button(ui, CONTROL_SIZE, 0, icon, tip, true, p)
-}
-
 fn bar_button(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -332,19 +361,19 @@ pub fn resize_edges(ctx: &egui::Context) {
     // Titlebar buttons start just below the top edge, and the strip above them takes their clicks:
     // along the top it is only as thick as the gap over the buttons plus a point.
     let top = edge.min((size::TITLE_BAR - BUTTON_SIZE.y) / 2.0 + 1.0);
-    // The window controls fill the top-right corner, so that corner is theirs: the top strip stops
-    // short of them and the right strip starts below the bar, as in other apps that draw their own bar.
-    let (north_end, east_start) = if MAC_CONTROLS {
-        (corner, corner)
-    } else {
-        (CONTROLS_WIDTH, size::TITLE_BAR)
-    };
     let r = ctx.content_rect();
     let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
-    let edges = [
+    // The Close button is in the top-right corner: the corner resizes by its right side and by the
+    // strip above it, and stops short of the button so that the button keeps its clicks.
+    let side = edge.min(CONTROLS_MARGIN - 2.0);
+    let above_controls = Rect::from_min_max(
+        pos2(rt - corner, t),
+        pos2(rt - side, t + ((size::TITLE_BAR - BUTTON_SIZE.y) / 2.0).min(edge)),
+    );
+    let mut edges = vec![
         (
             Dir::North,
-            Rect::from_min_max(pos2(l + corner, t), pos2(rt - north_end, t + top)),
+            Rect::from_min_max(pos2(l + corner, t), pos2(rt - corner, t + top)),
             CursorIcon::ResizeVertical,
         ),
         (
@@ -359,7 +388,7 @@ pub fn resize_edges(ctx: &egui::Context) {
         ),
         (
             Dir::East,
-            Rect::from_min_max(pos2(rt - edge, t + east_start), pos2(rt, b - corner)),
+            Rect::from_min_max(pos2(rt - edge, t + corner), pos2(rt, b - corner)),
             CursorIcon::ResizeHorizontal,
         ),
         (
@@ -369,11 +398,11 @@ pub fn resize_edges(ctx: &egui::Context) {
         ),
         (
             Dir::NorthEast,
-            // Empty where the window controls are.
             if MAC_CONTROLS {
                 Rect::from_min_max(pos2(rt - corner, t), pos2(rt, t + corner))
             } else {
-                Rect::NOTHING
+                // Down the right side of the Close button, which is in the corner.
+                Rect::from_min_max(pos2(rt - side, t), pos2(rt, t + corner))
             },
             CursorIcon::ResizeNeSw,
         ),
@@ -388,6 +417,9 @@ pub fn resize_edges(ctx: &egui::Context) {
             CursorIcon::ResizeNwSe,
         ),
     ];
+    if !MAC_CONTROLS {
+        edges.push((Dir::NorthEast, above_controls, CursorIcon::ResizeNeSw));
+    }
     for (index, (dir, rect, cursor)) in edges.into_iter().enumerate() {
         if !rect.is_positive() {
             continue;
@@ -398,11 +430,18 @@ pub fn resize_edges(ctx: &egui::Context) {
             .constrain(false)
             .show(ctx, |ui| {
                 let (_, response) = ui.allocate_exact_size(rect.size(), Sense::drag());
-                if response.hovered() || response.dragged() {
+                // Judged by where the pointer is, not by `hovered` or `dragged`: once the window
+                // system takes over the resize, egui never sees the button released, and would
+                // keep this zone dragged, and the cursor a resize arrow, until the next click.
+                let inside = ctx
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|pos| rect.contains(pos));
+                if inside {
                     ctx.set_cursor_icon(cursor);
                 }
                 if response.drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                    pointer_grabbed(ctx);
                 }
             });
     }

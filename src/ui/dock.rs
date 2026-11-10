@@ -358,7 +358,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                 let tab = &mut dock.tabs[active];
                 match &mut tab.kind {
                     DockKind::Terminal(t) => terminal_tab(ui, t, settings, p),
-                    DockKind::Logs(l) => logs_tab(ui, l, &conn, settings.log_font_size, p),
+                    DockKind::Logs(l) => logs_tab(ui, l, &conn, settings.log_font_size.clamp(6.0, 48.0), p, actions),
                     DockKind::Edit(e) => edit_tab(ui, e, &conn, p),
                     DockKind::Create(c) => create_tab(ui, c, &conn, p),
                 }
@@ -469,10 +469,38 @@ fn terminal_tab(ui: &mut egui::Ui, t: &mut TerminalTab, settings: &Settings, p: 
     if let Some(reason) = session.exited.lock().unwrap().clone() {
         ui.label(RichText::new(format!("[process {reason}]")).color(p.muted));
     }
-    terminal::show(ui, session, &mut t.view, p, settings.terminal_font_size);
+    // Held to sane sizes: the settings file can be edited by hand, and a size of 0 would make
+    // the terminal thousands of columns wide.
+    terminal::show(
+        ui,
+        session,
+        &mut t.view,
+        p,
+        settings.terminal_font_size.clamp(6.0, 48.0),
+    );
 }
 
-fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f32, p: &Palette) {
+/// `dir/stem.ext`, or `dir/stem-2.ext` and so on when that file is already there, so saving the
+/// same pod's logs again never overwrites the earlier file.
+fn unused_path(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    (2u32..)
+        .map(|n| dir.join(format!("{stem}-{n}.{ext}")))
+        .find(|path| !path.exists())
+        .unwrap_or(first)
+}
+
+fn logs_tab(
+    ui: &mut egui::Ui,
+    l: &mut LogsTab,
+    conn: &Connection,
+    font_size: f32,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
     // Row 1: what is being read (left) and what to do with it (right). Row 2: how it streams.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::M;
@@ -481,14 +509,29 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f3
                 .on_hover_text("Save the loaded lines to ~/Downloads")
                 .clicked()
             {
-                let lines: Vec<String> = l.stream.buffer.lock().unwrap().lines.iter().cloned().collect();
+                let mut text: String = {
+                    let buffer = l.stream.buffer.lock().unwrap();
+                    buffer.lines.iter().map(|line| format!("{line}\n")).collect()
+                };
+                if text.is_empty() {
+                    text.push('\n');
+                }
                 let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-                let path = dir.join(format!("{}-{}.log", l.query.pod, l.query.container));
-                match std::fs::write(&path, lines.join("\n")) {
+                let stem = if l.query.container.is_empty() {
+                    l.query.pod.clone()
+                } else {
+                    format!("{}-{}", l.query.pod, l.query.container)
+                };
+                let path = unused_path(&dir, &stem, "log");
+                match std::fs::write(&path, text) {
                     Ok(()) => {
+                        actions.push(Action::Toast(format!("Saved the logs to {}", path.display()), false));
                         let _ = open::that_detached(&dir);
                     }
-                    Err(e) => tracing::warn!("saving logs to {}: {e}", path.display()),
+                    Err(e) => actions.push(Action::Toast(
+                        format!("Couldn't save the logs to {}: {e}", path.display()),
+                        true,
+                    )),
                 }
             }
             super::search_field(ui, &mut l.search, "Search logs", 240.0, p);
@@ -563,30 +606,34 @@ fn logs_tab(ui: &mut egui::Ui, l: &mut LogsTab, conn: &Connection, font_size: f3
         .show(ui, |ui| {
             let font = egui::FontId::monospace(font_size);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));
-            let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
-            if l.query.follow && needle.is_empty() {
-                area = area.stick_to_bottom(true);
-            }
+            // The box has the dock's margin on its right, so the bar sits in from the box's edge by that.
+            let follow = l.query.follow && needle.is_empty();
             if l.wrap {
-                area = egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(l.query.follow && needle.is_empty());
-                area.show(ui, |ui| {
-                    for line in &lines {
-                        ui.add(egui::Label::new(RichText::new(line.as_str()).font(font.clone())).wrap());
-                    }
+                let area = egui::ScrollArea::vertical().stick_to_bottom(follow);
+                super::scroll_within(ui, space::M, area, |area, ui| {
+                    area.show(ui, |ui| {
+                        for line in &lines {
+                            ui.add(egui::Label::new(RichText::new(line.as_str()).font(font.clone())).wrap());
+                        }
+                    })
                 });
             } else {
-                area.show_rows(ui, row_h, lines.len(), |ui, range| {
-                    for line in &lines[range] {
-                        let text = RichText::new(line.as_str()).font(font.clone());
-                        let text = if !needle.is_empty() {
-                            text.color(p.text)
-                        } else {
-                            text.color(p.terminal_fg)
-                        };
-                        ui.add(egui::Label::new(text).extend());
-                    }
+                let mut area = egui::ScrollArea::both();
+                if follow {
+                    area = area.stick_to_bottom(true);
+                }
+                super::scroll_within(ui, space::M, area, |area, ui| {
+                    area.show_rows(ui, row_h, lines.len(), |ui, range| {
+                        for line in &lines[range] {
+                            let text = RichText::new(line.as_str()).font(font.clone());
+                            let text = if !needle.is_empty() {
+                                text.color(p.text)
+                            } else {
+                                text.color(p.terminal_fg)
+                            };
+                            ui.add(egui::Label::new(text).extend());
+                        }
+                    })
                 });
             }
             if lines.is_empty() && buffer.finished && buffer.error.is_none() {
@@ -657,8 +704,19 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
     if let Some(msg) = &e.message {
         ui.colored_label(p.ok, msg);
     }
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        e.editor.show(ui, &mut e.text, &conn.client, p);
+    // Read-only while the save is on its way: the text being sent must not change under it.
+    let editable = e.saving.is_none();
+    if !editable {
+        ui.label(
+            RichText::new("Saving… the text is read-only until the save finishes")
+                .color(p.muted)
+                .size(12.0),
+        );
+    }
+    super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
+        area.show(ui, |ui| {
+            e.editor.show(ui, &mut e.text, &conn.client, editable, p);
+        })
     });
 }
 
@@ -712,7 +770,11 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
     if let Some(msg) = &c.message {
         ui.colored_label(p.ok, msg);
     }
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        c.editor.show(ui, &mut c.text, &conn.client, p);
+    // Read-only while the object is being created.
+    let editable = c.creating.is_none();
+    super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
+        area.show(ui, |ui| {
+            c.editor.show(ui, &mut c.text, &conn.client, editable, p);
+        })
     });
 }

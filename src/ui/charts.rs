@@ -19,19 +19,28 @@ fn faded(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+/// The longest prefix of `text` followed by an ellipsis that `fits` accepts, or `text` itself when
+/// it fits. Always ends: at worst one character and the ellipsis.
+pub fn shorten(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    if fits(text) || text.chars().count() <= 1 {
+        return text.to_string();
+    }
+    let mut kept: Vec<char> = text.chars().collect();
+    loop {
+        kept.pop();
+        let candidate: String = kept.iter().collect::<String>() + "…";
+        if kept.len() <= 1 || fits(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Text cut to `max` pixels wide with an ellipsis, laid out in `font`.
 fn fit(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, max: f32) -> std::sync::Arc<egui::Galley> {
-    let mut shown = text.to_string();
-    let mut galley = ui.painter().layout_no_wrap(shown.clone(), font.clone(), color);
-    while galley.size().x > max && shown.chars().count() > 1 {
-        shown.pop();
-        while shown.ends_with('…') {
-            shown.pop();
-        }
-        shown.push('…');
-        galley = ui.painter().layout_no_wrap(shown.clone(), font.clone(), color);
-    }
-    galley
+    let shown = shorten(text, |s| {
+        ui.painter().layout_no_wrap(s.to_string(), font.clone(), color).size().x <= max
+    });
+    ui.painter().layout_no_wrap(shown, font.clone(), color)
 }
 
 /// Draws a bar `fraction` full into `rect`, over a faint track.
@@ -318,4 +327,33 @@ pub fn ranked(ui: &mut egui::Ui, list: &str, name: &str, hint: &str, fraction: f
     let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 24.0), vec2(rect.width(), 4.0));
     paint_bar(ui, bar, fraction, p.accent, p);
     response.clicked()
+}
+
+#[cfg(test)]
+mod shorten_tests {
+    use super::shorten;
+
+    #[test]
+    fn text_that_fits_is_kept_whole() {
+        assert_eq!(shorten("Overview", |_| true), "Overview");
+    }
+
+    #[test]
+    fn long_text_is_cut_until_it_fits() {
+        // Pretend every character is one pixel wide and the room is six pixels.
+        let got = shorten("Overview", |s| s.chars().count() <= 6);
+        assert_eq!(got, "Overv…");
+    }
+
+    #[test]
+    fn text_that_never_fits_still_ends() {
+        // The regression: a label wider than its slot used to spin forever on resize.
+        assert_eq!(shorten("Overview", |_| false), "O…");
+        assert_eq!(shorten("ab", |_| false), "a…");
+    }
+
+    #[test]
+    fn a_single_character_is_left_alone() {
+        assert_eq!(shorten("x", |_| false), "x");
+    }
 }

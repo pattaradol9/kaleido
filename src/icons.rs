@@ -15,8 +15,11 @@ pub fn dir() -> PathBuf {
     Settings::dir().join("icons")
 }
 
+/// The stored picture `file`. Only its last component counts, so a name read from the settings
+/// file can't reach outside the icons folder (and `remove` can't delete anything else).
 pub fn path(file: &str) -> PathBuf {
-    dir().join(file)
+    let name = Path::new(file).file_name().unwrap_or_default();
+    dir().join(name)
 }
 
 /// The stored file for a cluster id. FNV-1a, not `DefaultHasher`, so the name stays the same

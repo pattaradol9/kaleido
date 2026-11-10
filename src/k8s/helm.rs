@@ -59,6 +59,16 @@ pub struct Helm {
     pub entry: Option<ClusterEntry>,
 }
 
+/// `value` as a positional argument of helm, such as a release name. Release names come from the
+/// cluster, where anyone who can write the release's Secret can make one up; one that starts with
+/// `-` would be read as a flag (`--post-renderer` runs a program), so it is refused instead.
+fn positional<'a>(value: &'a str, what: &str) -> Result<&'a str> {
+    if value.is_empty() || value.starts_with('-') {
+        bail!("{what} {value:?} can't be passed to helm");
+    }
+    Ok(value)
+}
+
 impl Helm {
     async fn run(&self, args: &[&str]) -> Result<String> {
         let mut cmd = Command::new(&self.binary);
@@ -103,8 +113,9 @@ impl Helm {
     }
 
     pub async fn history(self, namespace: String, name: String) -> Result<Vec<Revision>> {
+        let name = positional(&name, "the release name")?;
         let text = self
-            .run(&["history", &name, "-n", &namespace, "--output", "json"])
+            .run(&["history", name, "-n", &namespace, "--output", "json"])
             .await?;
         let mut revisions: Vec<Revision> = serde_json::from_str(&text)?;
         revisions.reverse();
@@ -115,7 +126,7 @@ impl Helm {
         let mut args = vec![
             "get",
             "values",
-            name.as_str(),
+            positional(&name, "the release name")?,
             "-n",
             namespace.as_str(),
             "--output",
@@ -128,20 +139,24 @@ impl Helm {
     }
 
     pub async fn manifest(self, namespace: String, name: String) -> Result<String> {
-        self.run(&["get", "manifest", &name, "-n", &namespace]).await
+        let name = positional(&name, "the release name")?;
+        self.run(&["get", "manifest", name, "-n", &namespace]).await
     }
 
     pub async fn notes(self, namespace: String, name: String) -> Result<String> {
-        self.run(&["get", "notes", &name, "-n", &namespace]).await
+        let name = positional(&name, "the release name")?;
+        self.run(&["get", "notes", name, "-n", &namespace]).await
     }
 
     pub async fn rollback(self, namespace: String, name: String, revision: i64) -> Result<String> {
-        self.run(&["rollback", &name, &revision.to_string(), "-n", &namespace])
+        let name = positional(&name, "the release name")?;
+        self.run(&["rollback", name, &revision.to_string(), "-n", &namespace])
             .await
     }
 
     pub async fn uninstall(self, namespace: String, name: String) -> Result<String> {
-        self.run(&["uninstall", &name, "-n", &namespace]).await
+        let name = positional(&name, "the release name")?;
+        self.run(&["uninstall", name, "-n", &namespace]).await
     }
 
     /// Applies new values to a release, keeping its current chart version.
@@ -207,6 +222,8 @@ impl Helm {
         values: String,
         set: Vec<String>,
     ) -> Result<String> {
+        positional(&name, "the release name")?;
+        positional(&chart, "the chart")?;
         let file = write_values(&values)?;
         let path = file.to_string_lossy().into_owned();
         let args = release_args(verb, &name, &chart, &namespace, &version, &path, &set);
@@ -226,6 +243,8 @@ impl Helm {
         show_only: String,
         set: Vec<String>,
     ) -> Result<String> {
+        positional(&name, "the release name")?;
+        positional(&chart, "the chart")?;
         let mut args = vec![
             "template".to_string(),
             name,
@@ -273,6 +292,19 @@ impl Helm {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// The `repo/chart` that a release of `chart` at `version` can be upgraded from. Helm doesn't
+    /// record which repository a release came from, so it is looked up among the configured ones.
+    /// When several repositories carry that chart and version there is no telling which one was
+    /// used, and guessing could upgrade the release with another publisher's chart: that is an
+    /// error rather than a pick.
+    pub async fn resolve_chart(self, chart: String, version: String) -> Result<String> {
+        let text = self
+            .run(&["search", "repo", &chart, "--versions", "--output", "json"])
+            .await?;
+        let found: Vec<Chart> = serde_json::from_str(&text)?;
+        pick_chart(&found, &chart, &version)
+    }
+
     pub async fn chart_versions(self, chart: String) -> Result<Vec<Chart>> {
         let text = self
             .run(&["search", "repo", &chart, "--versions", "--output", "json"])
@@ -295,6 +327,39 @@ impl Helm {
             args.extend(["--version", version.as_str()]);
         }
         self.run(&args).await
+    }
+}
+
+/// The one `repo/chart` in a `helm search repo --versions` result that holds `chart` at `version`.
+fn pick_chart(found: &[Chart], chart: &str, version: &str) -> Result<String> {
+    let named: Vec<&Chart> = found
+        .iter()
+        .filter(|c| c.name.rsplit('/').next() == Some(chart))
+        .collect();
+    let repos = |charts: &mut dyn Iterator<Item = &&Chart>| {
+        charts
+            .map(|c| c.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let with_version = repos(&mut named.iter().filter(|c| version.is_empty() || c.version == version));
+    // A version missing from every index (a stale cache, say) leaves the name alone to decide.
+    let candidates = if with_version.is_empty() {
+        repos(&mut named.iter())
+    } else {
+        with_version
+    };
+    let mut candidates = candidates.into_iter();
+    match (candidates.next(), candidates.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => bail!("chart {chart} is not in any configured Helm repository"),
+        (Some(first), Some(second)) => {
+            let all: Vec<String> = [first, second].into_iter().chain(candidates).collect();
+            bail!(
+                "chart {chart} {version} is in several repositories ({}), and Helm doesn't record which one this \
+                 release came from: upgrade it with helm, naming the repository",
+                all.join(", ")
+            )
+        }
     }
 }
 
@@ -334,11 +399,17 @@ fn write_values(values: &str) -> Result<std::path::PathBuf> {
 
 /// Splits `chart-1.2.3` (the release list's chart column) into name and version.
 pub fn split_chart(chart: &str) -> (String, String) {
-    // The version is the first `-`-separated suffix that looks like `1.2...`, so pre-release
-    // versions such as `app-1.0.0-rc1` keep their tail.
-    let split = chart.match_indices('-').map(|(i, _)| i).find(|&i| {
-        let rest = &chart[i + 1..];
-        rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains('.')
+    let dashes = || chart.match_indices('-').map(|(i, _)| i);
+    // Chart versions are SemVer, which settles names that hold a dash and a digit themselves
+    // (`my-2fa-1.0.0`) and versions written with a `v` (`cert-manager-v1.13.0`). The first such
+    // split wins, so pre-release versions such as `app-1.0.0-rc1` keep their tail.
+    let semver = dashes().find(|&i| semver::Version::parse(chart[i + 1..].trim_start_matches('v')).is_ok());
+    // Failing that, the first suffix that looks like `1.2...`, for loosely written versions.
+    let split = semver.or_else(|| {
+        dashes().find(|&i| {
+            let rest = &chart[i + 1..];
+            rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains('.')
+        })
     });
     match split {
         Some(i) => (chart[..i].to_string(), chart[i + 1..].to_string()),
@@ -348,7 +419,42 @@ pub fn split_chart(chart: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{release_args, split_chart};
+    use super::{Chart, pick_chart, positional, release_args, split_chart};
+
+    fn chart(name: &str, version: &str) -> Chart {
+        Chart {
+            name: name.into(),
+            version: version.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_upgrade_chart_is_the_one_repository_with_that_version() {
+        let found = [
+            chart("bitnami/nginx", "15.0.0"),
+            chart("bitnami/nginx", "13.2.1"),
+            chart("other/nginx", "2.0.0"),
+            chart("bitnami/nginx-ingress-controller", "13.2.1"),
+        ];
+        assert_eq!(pick_chart(&found, "nginx", "13.2.1").unwrap(), "bitnami/nginx");
+        assert_eq!(pick_chart(&found, "nginx", "2.0.0").unwrap(), "other/nginx");
+        // Both repositories carry the name but neither the version: no way to choose.
+        assert!(pick_chart(&found, "nginx", "9.9.9").is_err());
+        assert!(pick_chart(&found, "missing", "1.0.0").is_err());
+        let twice = [chart("a/web", "1.0.0"), chart("b/web", "1.0.0")];
+        let err = pick_chart(&twice, "web", "1.0.0").unwrap_err().to_string();
+        assert!(err.contains("a/web, b/web"), "{err}");
+        // A version missing from the only repository that has the chart still goes there.
+        assert_eq!(pick_chart(&[chart("a/web", "2.0.0")], "web", "1.0.0").unwrap(), "a/web");
+    }
+
+    #[test]
+    fn a_release_name_that_reads_as_a_flag_is_refused() {
+        assert_eq!(positional("web", "the release name").unwrap(), "web");
+        assert!(positional("--post-renderer=/bin/sh", "the release name").is_err());
+        assert!(positional("", "the release name").is_err());
+    }
 
     #[test]
     fn release_arguments_follow_the_verb() {
@@ -392,5 +498,11 @@ mod tests {
         );
         assert_eq!(split_chart("app-1.0.0-rc1"), ("app".into(), "1.0.0-rc1".into()));
         assert_eq!(split_chart("plain"), ("plain".into(), String::new()));
+        assert_eq!(
+            split_chart("cert-manager-v1.13.0"),
+            ("cert-manager".into(), "v1.13.0".into())
+        );
+        assert_eq!(split_chart("my-2fa-1.0.0"), ("my-2fa".into(), "1.0.0".into()));
+        assert_eq!(split_chart("legacy-1.2"), ("legacy".into(), "1.2".into()));
     }
 }

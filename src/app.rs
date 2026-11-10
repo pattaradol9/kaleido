@@ -121,6 +121,8 @@ pub enum Action {
     ShowPreferences,
     /// Opens the About dialog.
     ShowAbout,
+    /// Starts the Kaleido binary at this path and closes this copy.
+    Restart(std::path::PathBuf),
     Pin(String),
     Unpin(String),
     AddKubeconfig,
@@ -302,6 +304,8 @@ pub struct App {
     pub toasts: Vec<Toast>,
     /// The About dialog's update check and download, kept while the dialog is closed.
     pub update: update::State,
+    /// The istioctl programs found on this machine and an install under way, for Preferences.
+    pub istioctl_setup: ui::prefs::IstioctlSetup,
     pub forwards: Vec<Forward>,
     pending_forwards: Vec<(Task<Forward>, bool)>,
     ops: Vec<(String, Task<String>)>,
@@ -366,7 +370,9 @@ impl App {
             screen: Screen::Catalog,
             dialog: None,
             toasts: Vec::new(),
-            update: Default::default(),
+            // One check at launch, so the top bar can offer an update without About being opened.
+            update: update::State::check(&cc.egui_ctx),
+            istioctl_setup: Default::default(),
             forwards: Vec::new(),
             pending_forwards: Vec::new(),
             ops: Vec::new(),
@@ -427,6 +433,7 @@ impl App {
             dialog: None,
             toasts: Vec::new(),
             update: Default::default(),
+            istioctl_setup: Default::default(),
             forwards: Vec::new(),
             pending_forwards: Vec::new(),
             ops: Vec::new(),
@@ -461,6 +468,16 @@ impl App {
         for command in commands {
             match command {
                 crate::tray::Command::Show => self.show_window(ctx),
+                crate::tray::Command::CheckUpdates => {
+                    self.show_window(ctx);
+                    self.update = update::State::check(ctx);
+                    self.dialog = Some(Dialog::About);
+                }
+                crate::tray::Command::ResourceUsage => {
+                    self.show_window(ctx);
+                    ui::prefs::open_resources(ctx);
+                    self.screen = Screen::Preferences;
+                }
                 crate::tray::Command::Quit => self.quit(ctx),
             }
         }
@@ -643,14 +660,25 @@ impl App {
                 (
                     label,
                     Task::spawn(ctx, async move {
-                        for o in objs {
-                            ops::delete(conn.clone(), o.key, o.namespace, o.name).await?;
+                        if n == 1 {
+                            let o = objs.into_iter().next().expect("one object");
+                            ops::delete(conn, o.key, o.namespace, o.name).await?;
+                            return Ok("Deleted".into());
                         }
-                        Ok(if n == 1 {
-                            "Deleted".into()
+                        // One failure doesn't stop the rest: each object is tried, and the ones
+                        // that failed are named together at the end.
+                        let mut failed = Vec::new();
+                        for o in objs {
+                            let label = o.label();
+                            if let Err(err) = ops::delete(conn.clone(), o.key, o.namespace, o.name).await {
+                                failed.push(format!("{label}: {err:#}"));
+                            }
+                        }
+                        if failed.is_empty() {
+                            Ok(format!("Deleted {n} objects"))
                         } else {
-                            format!("Deleted {n} objects")
-                        })
+                            anyhow::bail!("{} of {n} not deleted. {}", failed.len(), failed.join("; "))
+                        }
                     }),
                 )
             }
@@ -886,6 +914,10 @@ impl App {
             Action::ShowCatalog => self.screen = Screen::Catalog,
             Action::ShowPreferences => self.screen = Screen::Preferences,
             Action::ShowAbout => self.dialog = Some(Dialog::About),
+            Action::Restart(path) => match std::process::Command::new(&path).spawn() {
+                Ok(_) => self.quit(ctx),
+                Err(err) => self.toast(format!("Couldn't start the new Kaleido: {err}"), true),
+            },
             Action::Pin(id) => {
                 if !self.settings.hotbar.contains(&id) {
                     self.settings.hotbar.push(id);
@@ -1012,6 +1044,9 @@ impl App {
         });
         for (result, open) in started {
             match result {
+                // The cluster was disconnected while the forward was starting: dropping it stops it,
+                // instead of leaving a listener on a cluster that is no longer open.
+                Ok(forward) if !self.clusters.contains_key(&forward.cluster_id) => drop(forward),
                 Ok(forward) => {
                     let url = forward.url();
                     self.toast(
@@ -1054,18 +1089,27 @@ impl App {
                                 .corner_radius(ui::radius::M)
                                 .inner_margin(ui::margin_xy(ui::space::M, ui::space::S))
                                 .show(ui, |ui| {
-                                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.spacing_mut().item_spacing.y = ui::space::XS;
-                                        for obj in objs.iter() {
-                                            let text = if obj.namespace.is_empty() {
-                                                obj.name.clone()
-                                            } else {
-                                                format!("{}/{}", obj.namespace, obj.name)
-                                            };
-                                            ui.add(egui::Label::new(RichText::new(text).monospace()).truncate());
-                                        }
-                                    });
+                                    crate::ui::scroll_within(
+                                        ui,
+                                        space::M,
+                                        egui::ScrollArea::vertical().max_height(200.0),
+                                        |area, ui| {
+                                            area.show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = ui::space::XS;
+                                                for obj in objs.iter() {
+                                                    let text = if obj.namespace.is_empty() {
+                                                        obj.name.clone()
+                                                    } else {
+                                                        format!("{}/{}", obj.namespace, obj.name)
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(RichText::new(text).monospace()).truncate(),
+                                                    );
+                                                }
+                                            })
+                                        },
+                                    );
                                 });
                         }
                         let verb = if matches!(op, Op::Delete(_)) {
@@ -1114,7 +1158,13 @@ impl App {
                         });
                         ui.add_space(space::S);
                         ui.spacing_mut().slider_width = ui.available_width();
-                        ui.add(egui::Slider::new(replicas, 0..=50).show_value(false));
+                        // Only a drag is held to the slider's range: by default egui also clamps the
+                        // value it is given, which would turn 80 replicas into 50 as the dialog opens.
+                        ui.add(
+                            egui::Slider::new(replicas, 0..=50)
+                                .clamping(egui::SliderClamping::Edits)
+                                .show_value(false),
+                        );
                         ui::dialog_footer(ui, |ui| {
                             if ui::primary_button(ui, "Scale", &p).clicked() {
                                 actions.push(Action::Run(Op::Scale(obj.clone(), *replicas)));
@@ -1189,14 +1239,21 @@ impl App {
                         ui::text_field(ui, path, "~/.kube/other-config", f32::INFINITY);
                         ui.add_space(space::M);
                         ui.label("…or paste kubeconfig YAML");
-                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(pasted)
-                                    .code_editor()
-                                    .desired_rows(10)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
+                        crate::ui::scroll_within(
+                            ui,
+                            space::XL,
+                            egui::ScrollArea::vertical().max_height(220.0),
+                            |area, ui| {
+                                area.show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(pasted)
+                                            .code_editor()
+                                            .desired_rows(10)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                })
+                            },
+                        );
                         if let Some(err) = error {
                             ui.colored_label(p.error, err.as_str());
                         }
@@ -1372,6 +1429,11 @@ impl eframe::App for App {
         self.fit_display(ctx);
     }
 
+    // The window system swallows the button release of a move or a resize; see the function.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ui::titlebar::release_after_grab(ctx, raw_input);
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(DISPLAY_FACTOR_KEY, self.display_factor.to_string());
     }
@@ -1486,8 +1548,9 @@ impl App {
             Screen::Cluster(id) => {
                 let id = id.clone();
                 let (settings, palette, forwards) = (&self.settings, self.palette, &self.forwards);
+                let update = &self.update;
                 match self.clusters.get_mut(&id) {
-                    Some(view) => ui::cluster::show(root, view, settings, &palette, forwards, &mut actions),
+                    Some(view) => ui::cluster::show(root, view, settings, &palette, forwards, update, &mut actions),
                     None => self.screen = Screen::Catalog,
                 }
             }
