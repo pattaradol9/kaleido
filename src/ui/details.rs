@@ -10,7 +10,7 @@ use kube::api::DynamicObject;
 use serde_json::Value;
 
 use super::{chips, kv, space};
-use crate::app::{Action, ClusterView, ObjRef};
+use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns;
 use crate::k8s::conn::Connection;
 use crate::k8s::portforward::{Forward, Target};
@@ -806,11 +806,99 @@ fn specifics(
         "PersistentVolumeClaim" | "PersistentVolume" => volume(ui, obj, p),
         _ if is_workload(key) => workload(ui, conn, key, obj, p, actions),
         _ => {
+            if key == "Namespace" {
+                istio_labels(ui, conn, obj, p, actions);
+            }
             if let Some(Value::Object(_)) = obj.data.get("status") {
                 conditions(ui, obj, p);
             }
         }
     }
+}
+
+/// On a cluster with Istio, which control plane a namespace's sidecars come from, and a way to send
+/// it to another. Only new pods get the change; the rest keep their sidecar until they restart.
+fn istio_labels(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
+    let Some(targets) = crate::k8s::istio::targets_in(conn) else {
+        return;
+    };
+    use crate::k8s::istio::{Target, binding, label_patch, resolve_revision, target_of};
+    let name = obj.metadata.name.clone().unwrap_or_default();
+    let labels: std::collections::BTreeMap<String, String> =
+        obj.metadata.labels.clone().unwrap_or_default().into_iter().collect();
+    let current = target_of(&labels);
+
+    let mut options: Vec<(String, Target)> = Vec::new();
+    for (tag, revision) in &targets.tags {
+        options.push((format!("Tag {tag} → {revision}"), Target::Revision(tag.clone())));
+    }
+    for (revision, version) in &targets.revisions {
+        let text = if version.is_empty() {
+            format!("Revision {revision}")
+        } else {
+            format!("Revision {revision} ({version})")
+        };
+        options.push((text, Target::Revision(revision.clone())));
+    }
+    options.push(("Default (istio-injection=enabled)".into(), Target::Default));
+    options.push(("No sidecars (istio-injection=disabled)".into(), Target::Disabled));
+
+    let current_label = options
+        .iter()
+        .find(|(_, t)| Some(t) == current.as_ref())
+        .map(|(l, _)| l.clone());
+    let id = egui::Id::new(("istio-namespace-target", name.as_str()));
+    let mut chosen: String = ui
+        .data(|d| d.get_temp::<String>(id))
+        .filter(|c| options.iter().any(|(l, _)| l == c))
+        .or(current_label.clone())
+        .unwrap_or_else(|| options[0].0.clone());
+
+    // What the label resolves to, when a tag leads somewhere else.
+    let now = {
+        let b = binding(&labels);
+        let label = b.label();
+        match resolve_revision(&b, &targets.tags) {
+            Some(revision) if label != "—" && !label.ends_with(&revision) => {
+                format!("{label} → revision {revision}")
+            }
+            _ => label,
+        }
+    };
+
+    section(ui, "Istio", p);
+    super::card_rows(ui, p, |ui| {
+        super::kv_row(ui, "Currently", p, |ui| {
+            ui.label(RichText::new(now).color(p.muted));
+        });
+        super::kv_row(ui, "Send to", p, |ui| {
+            ui.horizontal(|ui| {
+                super::select(ui, &chosen.clone(), 320.0, p, |ui| {
+                    for (label, _) in &options {
+                        if ui.selectable_label(*label == chosen, label).clicked() {
+                            chosen = label.clone();
+                            ui.close();
+                        }
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(id, chosen.clone()));
+                let target = options.iter().find(|(l, _)| *l == chosen).map(|(_, t)| t.clone());
+                let changed = target.is_some() && target != current;
+                if ui
+                    .add_enabled(changed, super::Button::new("Apply", p).small())
+                    .on_disabled_hover_text("Already labelled this way")
+                    .clicked()
+                    && let Some(target) = target
+                {
+                    actions.push(Action::Confirm {
+                        title: format!("Send {name} to {chosen}?"),
+                        message: "New pods get the sidecars of that control plane. Pods already running keep theirs until they restart; the Rollout button on the Istio page restarts them.".into(),
+                        op: Op::Patch(ObjRef::new("Namespace", "", &name), label_patch(&target)),
+                    });
+                }
+            });
+        });
+    });
 }
 
 fn pod(

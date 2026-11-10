@@ -181,7 +181,21 @@ impl Helm {
         values: String,
         set: Vec<String>,
     ) -> Result<String> {
-        self.release_op("upgrade", namespace, name, chart, version, values, set)
+        self.release_op("upgrade", namespace, name, chart, version, values, set, false)
+            .await
+    }
+
+    /// An Istio step must finish rolling out before a later step moves traffic to it.
+    pub async fn upgrade_wait(
+        self,
+        namespace: String,
+        name: String,
+        chart: String,
+        version: String,
+        values: String,
+        set: Vec<String>,
+    ) -> Result<String> {
+        self.release_op("upgrade", namespace, name, chart, version, values, set, true)
             .await
     }
 
@@ -207,7 +221,20 @@ impl Helm {
         values: String,
         set: Vec<String>,
     ) -> Result<String> {
-        self.release_op("install", namespace, name, chart, version, values, set)
+        self.release_op("install", namespace, name, chart, version, values, set, false)
+            .await
+    }
+
+    pub async fn install_with_wait(
+        self,
+        chart: String,
+        version: String,
+        name: String,
+        namespace: String,
+        values: String,
+        set: Vec<String>,
+    ) -> Result<String> {
+        self.release_op("install", namespace, name, chart, version, values, set, true)
             .await
     }
 
@@ -221,12 +248,16 @@ impl Helm {
         version: String,
         values: String,
         set: Vec<String>,
+        wait: bool,
     ) -> Result<String> {
         positional(&name, "the release name")?;
         positional(&chart, "the chart")?;
         let file = write_values(&values)?;
         let path = file.to_string_lossy().into_owned();
-        let args = release_args(verb, &name, &chart, &namespace, &version, &path, &set);
+        let mut args = release_args(verb, &name, &chart, &namespace, &version, &path, &set);
+        if wait {
+            args.extend(["--wait", "--wait-for-jobs", "--timeout", "10m"].map(String::from));
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let result = self.run(&args).await;
         let _ = std::fs::remove_file(&file);
@@ -506,5 +537,49 @@ mod tests {
         );
         assert_eq!(split_chart("my-2fa-1.0.0"), ("my-2fa".into(), "1.0.0".into()));
         assert_eq!(split_chart("legacy-1.2"), ("legacy".into(), "1.2".into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn istio_release_commands_wait_for_resources_and_jobs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kaleido-helm-wait-{}", jiff::Timestamp::now().as_nanosecond()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("helm");
+        std::fs::write(&binary, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let helm = super::Helm {
+            binary: binary.to_string_lossy().into(),
+            entry: None,
+        };
+        let upgrade = helm
+            .clone()
+            .upgrade_wait(
+                "mesh".into(),
+                "istiod".into(),
+                "istio/istiod".into(),
+                "1.31.4".into(),
+                String::new(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let install = helm
+            .install_with_wait(
+                "istio/istiod".into(),
+                "1.31.4".into(),
+                "istiod-canary".into(),
+                "mesh".into(),
+                String::new(),
+                vec!["revision=canary".into()],
+            )
+            .await
+            .unwrap();
+        for output in [upgrade, install] {
+            assert!(output.lines().any(|s| s == "--wait"));
+            assert!(output.lines().any(|s| s == "--wait-for-jobs"));
+            assert!(output.contains("--timeout\n10m"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

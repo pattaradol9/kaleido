@@ -1533,6 +1533,7 @@ fn istio_mesh() -> kaleido::k8s::istio::Mesh {
         pod: pod.into(),
         version: version.into(),
         revision: revision.into(),
+        cni: false,
     };
     Mesh {
         planes: vec![plane("1-30-1", "1.30.1"), plane("default", "1.30.1")],
@@ -1586,7 +1587,7 @@ fn istio_upgrade_page_lists_control_planes_and_stale_proxies() {
 #[test]
 fn istio_upgrade_wizard_offers_each_way_to_upgrade() {
     use kaleido::ui::istio::IstioState;
-    let mut h = harness(1280.0, 800.0);
+    let mut h = harness(1280.0, 1000.0);
     let view = h
         .state_mut()
         .clusters
@@ -2089,4 +2090,160 @@ fn traffic_header_query_completion_opens_on_focus_and_accepts_enter() {
     settle(&mut h);
     assert_eq!(demo_view_mut_ref(&h).network.query_text(), "status:4xx method:");
     h.snapshot("traffic_header_autocomplete");
+}
+
+#[test]
+fn istio_steps_survive_navigation_and_resume_keeps_prerequisites_blocked() {
+    use egui_kittest::kittest::NodeT as _;
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1440.0, 1800.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    view.istio = IstioState::pinned(istio_mesh());
+    view.istio.open_wizard_at_steps("1.31.4", "spec: {}");
+    go(&mut h, Page::IstioUpgrade);
+    let assert_steps = |h: &Harness<'_, App>| {
+        assert!(h.query_by_label("istioctl x precheck").is_some());
+        assert!(h.query_by_label("Skip").is_none(), "prerequisites cannot be skipped");
+        assert_eq!(
+            h.query_all_by_label("Run")
+                .filter(|n| !n.accesskit_node().is_disabled())
+                .count(),
+            1,
+            "only the first step may run"
+        );
+        assert!(h.query_all_by_label("Run").any(|n| n.accesskit_node().is_disabled()));
+    };
+    assert_steps(&h);
+    go(&mut h, Page::ClusterOverview);
+    go(&mut h, Page::IstioUpgrade);
+    assert_steps(&h);
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Resume upgrade").is_some());
+    go(&mut h, Page::Kind("Pod".into()));
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_label("Resume upgrade").click();
+    settle(&mut h);
+    assert_steps(&h);
+}
+
+#[test]
+fn istio_configuration_is_reviewed_before_run_and_shows_seven_substeps() {
+    use kaleido::k8s::istio::{Binding, NamespaceInfo};
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 1000.0);
+    let mut mesh = istio_mesh();
+    mesh.planes.retain(|plane| plane.revision != "default");
+    mesh.namespaces.push(NamespaceInfo {
+        name: "direct".into(),
+        binding: Binding::Revision("1-30-1".into()),
+        revision: Some("1-30-1".into()),
+    });
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    view.istio = IstioState::pinned(mesh);
+    view.istio.open_wizard_at_review(
+        "1.31.4",
+        "spec:\n  meshConfig:\n    holdApplicationUntilProxyStarts: true\n",
+    );
+    go(&mut h, Page::IstioUpgrade);
+    assert!(h.query_by_label("Step 3: Review · Current").is_some());
+    assert!(h.query_by_label("Step 4: Run · Waiting").is_some());
+    assert!(h.query_by_label("Review Istio configuration").is_some());
+    assert!(h.query_by_label("Configuration to apply").is_some());
+    assert!(
+        h.get_by_role(Role::MultilineTextInput).rect().height() >= 280.0,
+        "the YAML editor must reserve enough height to read a configuration"
+    );
+    save_istio_preview(&mut h, "review");
+    assert!(
+        h.query_by(|node| node.role() == Role::MultilineTextInput
+            && node
+                .value()
+                .is_some_and(|text| text.contains("holdApplicationUntilProxyStarts: true")))
+            .is_some()
+    );
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Run").is_none(),
+        "review must not execute steps"
+    );
+    // Closing and navigating during review keeps the draft and its configuration.
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    settle(&mut h);
+    go(&mut h, Page::ClusterOverview);
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_label("Resume upgrade").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Review Istio configuration").is_some());
+    h.get_by_label("Continue to run").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Step 1 of 7 · Ready").is_some());
+    assert!(h.query_by_label("0 of 7 completed").is_some());
+    save_istio_preview(&mut h, "run");
+    // Before starting a command, Back returns to the same review.
+    h.get_by_label("Back").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Review Istio configuration").is_some());
+    assert!(
+        h.query_by(|node| node.role() == Role::MultilineTextInput
+            && node
+                .value()
+                .is_some_and(|text| text.contains("holdApplicationUntilProxyStarts: true")))
+            .is_some()
+    );
+}
+
+/// Optional visual artifacts for inspecting the wizard at the same drawer width as the app.
+fn save_istio_preview(h: &mut Harness<'_, App>, name: &str) {
+    if let Ok(directory) = std::env::var("KALEIDO_UI_PREVIEW_DIR") {
+        std::fs::create_dir_all(&directory).unwrap();
+        h.render()
+            .unwrap()
+            .save(std::path::Path::new(&directory).join(format!("istio-{name}.png")))
+            .unwrap();
+    }
+}
+
+#[test]
+fn istio_history_is_accessible_and_cancelling_before_changes_keeps_a_record() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 1000.0);
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    view.istio = IstioState::pinned(istio_mesh());
+    view.istio.open_wizard_at_steps("1.31.4", "spec: {}");
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_label("History").click();
+    settle(&mut h);
+    assert!(
+        h.query_by_label("Resume").is_some(),
+        "the active run is listed without scrolling past namespaces"
+    );
+    h.get_by_label("Resume").click();
+    settle(&mut h);
+    h.get_by_label("Cancel upgrade").click();
+    settle(&mut h);
+    assert!(
+        h.query_by_label("Confirm cancellation").is_none(),
+        "no cluster change needs confirmation yet"
+    );
+    assert!(h.query_by_label("Cancelled").is_some());
+    assert!(
+        h.query_by_label("Resume upgrade").is_none(),
+        "a cancelled run must not be offered for resume"
+    );
+    h.get_by_label("Open").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Upgrade cancelled").is_some());
+    assert!(h.query_all_by_role_and_label(Role::Button, "Run").count() == 0);
+    save_istio_preview(&mut h, "cancelled");
+}
+
+#[test]
+fn istio_history_has_an_empty_state_even_when_the_control_plane_is_gone() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 800.0);
+    h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap().istio = IstioState::pinned(Default::default());
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_label("Upgrade history").click();
+    settle(&mut h);
+    assert!(h.query_by_label("No upgrade history yet").is_some());
 }

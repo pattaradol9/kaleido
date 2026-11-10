@@ -723,10 +723,16 @@ pub(super) fn highlighted(ui: &egui::Ui, text: &str, wrap: f32, p: &Palette) -> 
 /// the text can still be selected and copied. The Edit and Create tabs of the dock are where changes
 /// are made.
 pub fn view(ui: &mut egui::Ui, text: &str, p: &Palette) {
+    view_with_height(ui, text, 0.0, p);
+}
+
+/// A read-only editor with room reserved for inspecting a longer document.
+pub fn view_with_height(ui: &mut egui::Ui, text: &str, height: f32, p: &Palette) {
     let mut buffer: &str = text;
     let mut layout = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| highlighted(ui, buf.as_str(), wrap, p);
     let output = egui::TextEdit::multiline(&mut buffer)
         .code_editor()
+        .min_size(egui::vec2(0.0, height))
         .margin(Margin {
             left: GUTTER as i8,
             right: 6,

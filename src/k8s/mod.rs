@@ -2,6 +2,7 @@ pub mod columns;
 pub mod conn;
 pub mod helm;
 pub mod istio;
+pub mod istio_history;
 pub mod istioctl;
 pub mod kinds;
 pub mod logs;

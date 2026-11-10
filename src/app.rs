@@ -1012,7 +1012,9 @@ impl App {
     }
 
     fn poll_background(&mut self) {
+        let mut istio_actions = Vec::new();
         for view in self.clusters.values_mut() {
+            view.istio.poll_background(&view.entry.id, &mut istio_actions);
             if let ConnState::Connecting(task) = &view.state
                 && let Some(result) = task.take()
             {
@@ -1026,6 +1028,11 @@ impl App {
                     }
                     Err(err) => ConnState::Failed(format!("{err:#}")),
                 };
+            }
+        }
+        for action in istio_actions {
+            if let Action::Toast(message, error) = action {
+                self.toast(message, error);
             }
         }
 
