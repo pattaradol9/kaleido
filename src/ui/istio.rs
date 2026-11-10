@@ -152,6 +152,11 @@ struct Wizard {
     cancelled: bool,
     cancel_requested: bool,
     confirm_cancel: bool,
+    /// Steps the user opened or closed by hand. The rest follow the run: the step in progress, or
+    /// one that failed, is open; the others are a single line.
+    expanded: BTreeMap<usize, bool>,
+    /// The step the list was last scrolled to, so it follows the run but not the reader.
+    focused: Option<usize>,
 }
 
 #[derive(Default)]
@@ -195,6 +200,8 @@ impl Wizard {
             cancelled: false,
             cancel_requested: false,
             confirm_cancel: false,
+            expanded: BTreeMap::new(),
+            focused: None,
         }
     }
 
@@ -1013,18 +1020,6 @@ fn wizard_ui(
             if super::small_button(ui, "History", p).clicked() {
                 *show_history = true;
             }
-            if !w.terminal()
-                && ui
-                    .add_enabled(!w.cancel_requested, super::Button::new("Cancel upgrade", p).small())
-                    .clicked()
-            {
-                if w.cancellation_impact().is_empty() {
-                    w.request_cancel();
-                    *show_history = true;
-                } else {
-                    w.confirm_cancel = true;
-                }
-            }
         });
     });
     let page = if w.planned.is_some() {
@@ -1083,7 +1078,7 @@ fn wizard_ui(
     } else if page == 2 {
         review_page(ui, w, mesh, helm, conn.is_offline(), p);
     } else {
-        steps(ui, w, mesh, helm, istioctl, conn, p, actions);
+        steps(ui, w, mesh, helm, istioctl, conn, p, actions, show_history);
     }
 }
 
@@ -1245,144 +1240,30 @@ fn tag_checks(ui: &mut egui::Ui, tags: &[String], selected: &mut Vec<String>, p:
     });
 }
 
-/// Numbered milestones share the same layout in the wizard and its execution substeps.
-fn timeline(
-    ui: &mut egui::Ui,
-    id: &str,
-    items: &[(&str, &str, &str)],
-    current: Option<usize>,
-    clickable: bool,
-    p: &Palette,
-) -> Option<usize> {
-    if items.is_empty() {
-        return None;
-    }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), space::XXL * 2.0), egui::Sense::hover());
-    let width = rect.width() / items.len() as f32;
-    let mut selected = None;
-    for (index, (label, status, title)) in items.iter().enumerate() {
-        let cell = egui::Rect::from_min_size(
-            rect.min + egui::vec2(index as f32 * width, 0.0),
-            egui::vec2(width, rect.height()),
-        );
-        let center = egui::pos2(cell.center().x, cell.top() + space::L);
-        let active = current == Some(index);
-        let color = if *status == "Failed" {
-            p.error
-        } else if active {
-            p.accent
-        } else if *status == "Completed" {
-            p.text.gamma_multiply(0.8)
-        } else {
-            p.muted.gamma_multiply(0.65)
-        };
-        let track = if active || *status == "Completed" {
-            color
-        } else {
-            p.border
-        };
-        let painter = ui.painter();
-        for (start, end) in [
-            (cell.left() + space::XS, center.x - space::L),
-            (center.x + space::L, cell.right() - space::XS),
-        ] {
-            if end > start {
-                painter.line_segment(
-                    [egui::pos2(start, center.y), egui::pos2(end, center.y)],
-                    egui::Stroke::new(3.0, track),
-                );
-            }
-        }
-        painter.circle_filled(
-            center,
-            12.0,
-            if active {
-                p.tint(p.accent, p.panel, 0.12)
-            } else {
-                p.panel
-            },
-        );
-        painter.circle_stroke(
-            center,
-            12.0,
-            egui::Stroke::new(
-                if active { 2.0 } else { 1.5 },
-                if active || *status == "Completed" || *status == "Failed" {
-                    color
-                } else {
-                    p.border
-                },
-            ),
-        );
-        painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            (index + 1).to_string(),
-            egui::FontId::proportional(12.0),
-            color,
-        );
-        let galley = painter.layout(
-            label.to_string(),
-            egui::FontId::proportional(11.0),
-            color,
-            (width - space::S).max(12.0),
-        );
-        painter.galley(
-            egui::pos2(center.x - galley.size().x / 2.0, cell.top() + space::XXL),
-            galley,
-            color,
-        );
-        let response = ui.interact(
-            cell,
-            ui.id().with((id, index)),
-            if clickable {
-                egui::Sense::click()
-            } else {
-                egui::Sense::hover()
-            },
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                if clickable {
-                    egui::WidgetType::Button
-                } else {
-                    egui::WidgetType::Label
-                },
-                true,
-                format!("Step {}: {title} · {status}", index + 1),
-            )
-        });
-        if response
-            .on_hover_text(format!("Step {}: {title} · {status}", index + 1))
-            .clicked()
-            && clickable
-        {
-            selected = Some(index);
-        }
-    }
-    selected
-}
-
-/// Where the user is: choose a method, configure, review, then run.
+/// Where the user is: choose a method, configure, review, then run. One quiet line, so the page
+/// under it keeps the room and the eye.
 fn stepper(ui: &mut egui::Ui, current: usize, p: &Palette) {
-    let items = ["Method", "Settings", "Review", "Run"]
-        .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            (
-                *label,
-                if index < current {
-                    "Completed"
-                } else if index == current {
-                    "Current"
-                } else {
-                    "Waiting"
-                },
-                *label,
-            )
-        })
-        .collect::<Vec<_>>();
-    timeline(ui, "istio-wizard-timeline", &items, Some(current), false, p);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S;
+        for (index, label) in ["Method", "Settings", "Review", "Run"].into_iter().enumerate() {
+            if index > 0 {
+                ui.label(RichText::new("›").color(p.muted.gamma_multiply(0.6)));
+            }
+            let text = RichText::new(format!("{}  {label}", index + 1));
+            let (text, status) = match index.cmp(&current) {
+                std::cmp::Ordering::Equal => (text.semibold().color(p.accent), "Current"),
+                std::cmp::Ordering::Less => (text.color(p.text), "Completed"),
+                std::cmp::Ordering::Greater => (text.color(p.muted.gamma_multiply(0.75)), "Waiting"),
+            };
+            ui.label(text).widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Label,
+                    true,
+                    format!("Step {}: {label} · {status}", index + 1),
+                )
+            });
+        }
+    });
 }
 
 /// Width of the label column of a setting.
@@ -2294,83 +2175,154 @@ fn run_status(run: &StepRun, current: bool) -> &'static str {
     }
 }
 
-fn step_indicator_label(step: &Step) -> &str {
-    match &step.action {
-        StepAction::IstioctlApply { verb, .. } => {
-            if verb == "install" {
-                "Install"
-            } else {
-                "Upgrade"
-            }
-        }
-        StepAction::HelmInstall { .. } => "Install",
-        StepAction::HelmUpgrade { chart, .. } => match chart.rsplit('/').next() {
-            Some("base") => "Base",
-            Some("cni") => "CNI",
-            Some("gateway") => "Gateway",
-            _ => "Control plane",
-        },
-        StepAction::HelmTag { .. } => "Move tag",
-        StepAction::Relabel { .. } => "Relabel",
-        StepAction::Restart { .. } => "Restart",
-        StepAction::Verify { .. } => "Verify",
-        StepAction::Cli(_, args) => match args.first().map(String::as_str) {
-            Some("tag") => "Move tag",
-            Some("uninstall") => "Remove",
-            _ => "Precheck",
-        },
+/// How a step reads in the list: its status word, and the colour that goes with it.
+fn step_status(run: &StepRun, current: bool, cancelled: bool, p: &Palette) -> (&'static str, egui::Color32) {
+    let status = if cancelled && !run.done {
+        "Cancelled"
+    } else {
+        run_status(run, current)
+    };
+    match status {
+        "Completed" => ("Done", p.ok),
+        "Running" => ("Running…", p.pending),
+        "Re-checking" => ("Re-checking…", p.pending),
+        "Failed" => ("Failed", p.error),
+        "Ready" => ("Ready", p.accent),
+        "Cancelled" => ("Cancelled", p.muted),
+        _ => ("Waiting", p.muted),
     }
 }
 
-/// Kept above the scrolling cards, so the current substep remains visible throughout a run.
-fn run_progress(ui: &mut egui::Ui, w: &Wizard, steps: &[Step], p: &Palette) -> Option<usize> {
+/// Kept above the list: what is being run, how far it is, and one bar that shows every step at once.
+fn run_summary(ui: &mut egui::Ui, w: &Wizard, steps: &[Step], current: Option<usize>, p: &Palette) {
     let total = steps.len();
     let done = w.runs.iter().filter(|r| r.done).count();
-    let current = if w.cancelled { None } else { current_run(&w.runs) };
-    if w.cancelled {
-        ui.label(RichText::new("Upgrade cancelled").semibold().color(p.warning));
-        ui.add(egui::Label::new("Existing cluster changes were kept. This cancelled run is read-only.").wrap());
-    } else if let Some(index) = current {
-        ui.label(
-            RichText::new(format!(
-                "Step {} of {total} · {}",
-                index + 1,
-                run_status(&w.runs[index], true)
-            ))
-            .semibold(),
-        );
-        ui.add(egui::Label::new(&steps[index].title).wrap());
-    } else {
-        ui.label(
-            RichText::new(format!("All {total} steps completed"))
-                .color(p.ok)
-                .semibold(),
-        );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{} · {}", w.cfg.mode.label(), w.cfg.driver.label())).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if w.cancelled {
+                ui.label(RichText::new("Upgrade cancelled").semibold().color(p.warning));
+            } else if current.is_none() {
+                ui.label(RichText::new(format!("All {total} steps done")).semibold().color(p.ok));
+            } else {
+                ui.label(RichText::new(format!("{done} of {total} done")).semibold());
+            }
+        });
+    });
+    if total > 0 {
+        const GAP: f32 = 3.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+        let width = (rect.width() - GAP * (total - 1) as f32) / total as f32;
+        for (index, run) in w.runs.iter().enumerate() {
+            let (_, color) = step_status(run, current == Some(index), w.cancelled, p);
+            let color = if color == p.muted { p.border } else { color };
+            let from = egui::pos2(rect.left() + index as f32 * (width + GAP), rect.top());
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(from, egui::vec2(width, rect.height())),
+                3.0,
+                color,
+            );
+        }
     }
-    let items = steps
-        .iter()
-        .zip(&w.runs)
-        .enumerate()
-        .map(|(index, (step, run))| {
-            (
-                step_indicator_label(step),
-                if w.cancelled && !run.done {
-                    "Cancelled"
-                } else {
-                    run_status(run, current == Some(index))
-                },
-                step.title.as_str(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let focus = timeline(ui, "istio-run-timeline", &items, current, true, p);
-    ui.label(
-        RichText::new(format!("{done} of {total} completed"))
-            .color(p.muted)
-            .size(11.0),
+    if w.cancelled {
+        ui.add(egui::Label::new("Existing cluster changes were kept. This cancelled run is read-only.").wrap());
+    }
+}
+
+/// The line that stands for a step: a marker for its state, its title, its status, and a chevron.
+/// Returns true when it was clicked, to open or close the step.
+fn step_header(
+    ui: &mut egui::Ui,
+    index: usize,
+    step: &Step,
+    status: (&'static str, egui::Color32),
+    open: bool,
+    p: &Palette,
+) -> bool {
+    const MARKER: f32 = 10.0;
+    let (label, color) = status;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), space::XL), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Step {}: {} · {label}", index + 1, step.title),
+        )
+    });
+    let painter = ui.painter();
+    let center = egui::pos2(rect.left() + MARKER, rect.center().y);
+    let live = matches!(label, "Ready" | "Running…" | "Re-checking…");
+    match label {
+        "Done" => {
+            painter.circle_filled(center, MARKER, color);
+            let tick = |x: f32, y: f32| center + egui::vec2(x, y);
+            painter.add(egui::Shape::line(
+                vec![tick(-4.0, 0.5), tick(-1.2, 3.5), tick(4.5, -3.0)],
+                egui::Stroke::new(2.0, p.bg),
+            ));
+        }
+        "Failed" => {
+            painter.circle_filled(center, MARKER, color);
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "!",
+                egui::FontId::new(13.0, crate::theme::semibold()),
+                p.bg,
+            );
+        }
+        _ => {
+            let ring = if live { color } else { p.border };
+            if live {
+                painter.circle_filled(center, MARKER, p.tint(color, p.card, 0.15));
+            }
+            painter.circle_stroke(center, MARKER, egui::Stroke::new(if live { 2.0 } else { 1.5 }, ring));
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                (index + 1).to_string(),
+                egui::FontId::proportional(12.0),
+                if live { color } else { p.muted },
+            );
+        }
+    }
+
+    let chevron = egui::pos2(rect.right() - space::XS - 3.0, rect.center().y);
+    let icon = if open {
+        super::Icon::ChevronDown
+    } else {
+        super::Icon::ChevronRight
+    };
+    icon.paint(painter, chevron, super::glyph::SIZE_S, p.muted);
+    let status_galley = painter.layout_no_wrap(label.to_string(), egui::FontId::proportional(12.0), color);
+    let status_x = chevron.x - space::M - status_galley.size().x;
+    painter.galley(
+        egui::pos2(status_x, rect.center().y - status_galley.size().y / 2.0),
+        status_galley,
+        color,
     );
-    ui.separator();
-    focus
+
+    let (family, text) = if live || label == "Failed" {
+        (crate::theme::semibold(), p.text)
+    } else if label == "Done" {
+        (egui::FontFamily::Proportional, p.text)
+    } else {
+        (egui::FontFamily::Proportional, p.muted)
+    };
+    let left = rect.left() + MARKER * 2.0 + space::S;
+    let wrap = (status_x - space::S - left).max(24.0);
+    let mut job = egui::text::LayoutJob::simple(step.title.clone(), egui::FontId::new(13.5, family), text, wrap);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let title = painter.layout_job(job);
+    let cut = title.size().x >= wrap - 2.0;
+    painter.galley(egui::pos2(left, rect.center().y - title.size().y / 2.0), title, text);
+    if cut {
+        return response.on_hover_text(&step.title).clicked();
+    }
+    response.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2383,52 +2335,66 @@ fn steps(
     conn: &Arc<Connection>,
     p: &Palette,
     actions: &mut Vec<Action>,
+    show_history: &mut bool,
 ) {
     let ctx = ui.ctx().clone();
+    let Some(planned_steps) = w.planned.as_ref().map(|pl| pl.steps.clone()) else {
+        return;
+    };
     let started = w
         .runs
         .iter()
         .any(|r| r.load.loading() || r.done || r.load.value.is_some());
+    let current = if w.cancelled { None } else { current_run(&w.runs) };
 
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                !started && !w.cancelled && !w.cancel_requested,
-                super::Button::new("Back", p),
-            )
-            .on_disabled_hover_text("Steps have started; finish them before changing the plan")
-            .clicked()
-        {
-            w.review_plan = w.planned.take();
-            w.runs.clear();
-            return;
-        }
-        ui.label(RichText::new(format!("{} · {}", w.cfg.mode.label(), w.cfg.driver.label())).color(p.muted));
-    });
-    let Some(planned_steps) = w.planned.as_ref().map(|pl| pl.steps.clone()) else {
-        return;
-    };
-    let focus = run_progress(ui, w, &planned_steps, p);
+    run_summary(ui, w, &planned_steps, current, p);
     for issue in w.planned.as_ref().map(|pl| pl.issues.clone()).unwrap_or_default() {
         ui.add(egui::Label::new(RichText::new(format!("!  {}", issue.message)).color(p.warning)).wrap());
     }
-    ui.add_space(space::S);
+
+    // The list follows the run, scrolling to a step once when it becomes the current one.
+    let scroll_to = if w.focused == current { None } else { current };
+    w.focused = current;
 
     let busy = w.busy() || w.cancel_requested || w.cancelled;
     let mut run_index = None;
     let mut recheck_index = None;
-    super::scroll_within(
-        ui,
-        space::M,
-        egui::ScrollArea::vertical().auto_shrink([false, false]),
-        |area, ui| {
-            area.show(ui, |ui| {
-                for (i, step) in planned_steps.iter().enumerate() {
-                    let waiting_on_earlier = w.runs[..i].iter().any(|r| !r.done);
-                    let blockers = step.retires.as_deref().map(|rev| mesh.in_use(rev)).unwrap_or_default();
-                    let run = &mut w.runs[i];
-                    let card = super::card_frame(p).show(ui, |ui| {
-                        step_card(
+    body(ui, "istio-run", 0.0, |ui| {
+        for (i, step) in planned_steps.iter().enumerate() {
+            let waiting_on_earlier = w.runs[..i].iter().any(|r| !r.done);
+            let blockers = step.retires.as_deref().map(|rev| mesh.in_use(rev)).unwrap_or_default();
+            let run = &mut w.runs[i];
+            let is_current = current == Some(i);
+            let status = step_status(run, is_current, w.cancelled, p);
+            // The step in progress, or one that needs attention, is open; the rest are one line each.
+            let open = w
+                .expanded
+                .get(&i)
+                .copied()
+                .unwrap_or(matches!(status.0, "Ready" | "Running…" | "Re-checking…" | "Failed"));
+            let card = egui::Frame::new()
+                .fill(if is_current {
+                    p.tint(p.accent, p.card, 0.06)
+                } else {
+                    p.card
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if is_current {
+                        p.tint(p.accent, p.border, 0.5)
+                    } else {
+                        p.border
+                    },
+                ))
+                .corner_radius(super::radius::M)
+                .inner_margin(margin(space::M))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if step_header(ui, i, step, status, open, p) {
+                        w.expanded.insert(i, !open);
+                    }
+                    if open {
+                        step_body(
                             ui,
                             i,
                             step,
@@ -2444,18 +2410,51 @@ fn steps(
                             &mut recheck_index,
                             actions,
                         );
-                    });
-                    if focus == Some(i) {
-                        card.response.scroll_to_me(Some(Align::Center));
                     }
-                    ui.add_space(space::S);
-                }
-                if w.all_settled() {
-                    ui.label(RichText::new("All steps are finished.").color(p.ok).semibold());
-                }
-            })
+                });
+            if scroll_to == Some(i) {
+                card.response.scroll_to_me(Some(Align::TOP));
+            }
+            ui.add_space(space::XS);
+        }
+    });
+
+    let can_go_back = !started && !w.cancelled && !w.cancel_requested;
+    let can_cancel = !w.terminal() && !w.cancel_requested;
+    let show_cancel = !w.terminal();
+    let (mut back, mut cancel) = (false, false);
+    footer(
+        ui,
+        |ui| {
+            back = ui
+                .add_enabled(can_go_back, super::Button::new("Back", p))
+                .on_disabled_hover_text("Steps have started; finish them before changing the plan")
+                .clicked();
+        },
+        |ui| {
+            if show_cancel {
+                cancel = ui
+                    .add_enabled(can_cancel, super::Button::new("Cancel upgrade", p))
+                    .clicked();
+            }
         },
     );
+    if back {
+        w.review_plan = w.planned.take();
+        w.runs.clear();
+        w.expanded.clear();
+        w.focused = None;
+        return;
+    }
+    if cancel {
+        if w.cancellation_impact().is_empty() {
+            w.request_cancel();
+            *show_history = true;
+        } else {
+            w.confirm_cancel = true;
+        }
+        return;
+    }
 
     if w.cancel_requested || w.cancelled {
         return;
@@ -2481,8 +2480,9 @@ fn steps(
     }
 }
 
+/// What an open step shows: why it is run, the command, what came of it, and what can be done now.
 #[allow(clippy::too_many_arguments)]
-fn step_card(
+fn step_body(
     ui: &mut egui::Ui,
     index: usize,
     step: &Step,
@@ -2499,31 +2499,8 @@ fn step_card(
     actions: &mut Vec<Action>,
 ) {
     let failed = matches!(run.load.value, Some(Err(_))) && !run.done && !run.load.loading();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{}.", index + 1)).color(p.muted));
-        ui.label(RichText::new(&step.title).semibold());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if super::small_button(ui, "Copy", p)
-                .on_hover_text("Copy the command")
-                .clicked()
-            {
-                ui.ctx().copy_text(step.action.full_command());
-            }
-            if run.done {
-                super::pill(ui, "Done", p.ok, p);
-            } else if cancelled {
-                super::pill(ui, "Cancelled", p.muted, p);
-            } else if run.load.loading() {
-                super::pill(ui, "Running…", p.pending, p);
-            } else if failed {
-                super::pill(ui, "Failed", p.error, p);
-            } else if waiting_on_earlier {
-                super::pill(ui, "Waiting", p.muted, p);
-            }
-        });
-    });
-    ui.add(egui::Label::new(RichText::new(&step.why).color(p.muted).size(12.0)).wrap());
     ui.add_space(space::XS);
+    ui.add(egui::Label::new(RichText::new(&step.why).color(p.muted).size(12.0)).wrap());
 
     let command = step.action.command();
     egui::Frame::new()
@@ -2572,54 +2549,64 @@ fn step_card(
         );
     }
 
-    if cancelled || run.done || run.load.loading() {
-        return;
-    }
     ui.add_space(space::XS);
     ui.horizontal(|ui| {
-        let can_run = !waiting_on_earlier && !busy && blockers.is_empty();
-        let verify = matches!(step.action, StepAction::Verify { .. });
-        if run.confirming {
-            ui.label(RichText::new("This changes the running mesh.").color(p.warning));
-            if ui
-                .add_enabled(can_run, super::Button::new("Confirm", p).danger())
+        'act: {
+            if cancelled || run.done || run.load.loading() {
+                break 'act;
+            }
+            let can_run = !waiting_on_earlier && !busy && blockers.is_empty();
+            let verify = matches!(step.action, StepAction::Verify { .. });
+            if run.confirming {
+                ui.label(RichText::new("This changes the running mesh.").color(p.warning));
+                if ui
+                    .add_enabled(can_run, super::Button::new("Confirm", p).danger())
+                    .clicked()
+                {
+                    *run_index = Some(index);
+                }
+                if ui.add(super::Button::new("Cancel", p)).clicked() {
+                    run.confirming = false;
+                }
+                break 'act;
+            }
+            let label = if verify {
+                "Check proxies"
+            } else if failed {
+                "Retry"
+            } else {
+                "Run"
+            };
+            let mut button = super::Button::new(label, p);
+            if !step.destructive || verify {
+                button = button.primary();
+            }
+            if ui.add_enabled(can_run, button).clicked() {
+                if step.destructive && !verify {
+                    run.confirming = true;
+                } else {
+                    *run_index = Some(index);
+                }
+            }
+            // No istioctl, or one of another version: Preferences has the install.
+            let needs_istioctl = match &run.load.value {
+                Some(Err(e)) => {
+                    e.contains("istioctl") && (e.contains("No istioctl was found") || e.contains("Preferences"))
+                }
+                _ => false,
+            };
+            if failed && needs_istioctl && ui.add(super::Button::new("Open Preferences", p).small()).clicked() {
+                actions.push(Action::ShowPreferences);
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if super::small_button(ui, "Copy", p)
+                .on_hover_text("Copy the command")
                 .clicked()
             {
-                *run_index = Some(index);
+                ui.ctx().copy_text(step.action.full_command());
             }
-            if ui.add(super::Button::new("Cancel", p)).clicked() {
-                run.confirming = false;
-            }
-            return;
-        }
-        let label = if verify {
-            "Check proxies"
-        } else if failed {
-            "Retry"
-        } else {
-            "Run"
-        };
-        let mut button = super::Button::new(label, p);
-        if !step.destructive || verify {
-            button = button.primary();
-        }
-        if ui.add_enabled(can_run, button).clicked() {
-            if step.destructive && !verify {
-                run.confirming = true;
-            } else {
-                *run_index = Some(index);
-            }
-        }
-        // No istioctl, or one of another version: Preferences has the install.
-        let needs_istioctl = match &run.load.value {
-            Some(Err(e)) => {
-                e.contains("istioctl") && (e.contains("No istioctl was found") || e.contains("Preferences"))
-            }
-            _ => false,
-        };
-        if failed && needs_istioctl && ui.add(super::Button::new("Open Preferences", p).small()).clicked() {
-            actions.push(Action::ShowPreferences);
-        }
+        });
     });
 }
 

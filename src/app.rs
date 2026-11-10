@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText};
 
 use crate::catalog::{self, Catalog, ClusterEntry};
 use crate::k8s::conn::Connection;
-use crate::k8s::kinds::Page;
+use crate::k8s::kinds::{self, Page};
 use crate::k8s::logs::LogQuery;
 use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::{ops, util};
@@ -51,12 +51,45 @@ impl ObjRef {
     }
 }
 
+/// How many objects a bulk action works on at once.
+const BULK_PARALLEL: usize = 8;
+
+/// Runs `act` on each object, a few at a time. Each one is tried on its own, so one that fails
+/// doesn't stop the rest; the failures are named together at the end.
+async fn each_object<F, Fut>(objs: Vec<ObjRef>, act: F) -> anyhow::Result<usize>
+where
+    F: Fn(ObjRef) -> Fut + Send,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+{
+    let n = objs.len();
+    use futures::StreamExt as _;
+    let failed: Vec<String> = futures::stream::iter(objs)
+        .map(|o| {
+            let label = o.label();
+            let fut = act(o);
+            async move { fut.await.err().map(|err| format!("{label}: {err:#}")) }
+        })
+        .buffer_unordered(BULK_PARALLEL)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await;
+    if failed.is_empty() {
+        Ok(n)
+    } else {
+        anyhow::bail!("{} of {n} not done. {}", failed.len(), failed.join("; "))
+    }
+}
+
 /// Cluster-changing operations. Destructive ones go through a confirmation dialog first.
 #[derive(Debug, Clone)]
 pub enum Op {
     Delete(Vec<ObjRef>),
+    /// A rollout restart for each of several workloads, run side by side.
+    RestartMany(Vec<ObjRef>),
     Restart(ObjRef),
     Scale(ObjRef, i64),
+    /// The same replica count for each of several workloads, run side by side.
+    ScaleMany(Vec<ObjRef>, i64),
     Cordon(String),
     Uncordon(String),
     Drain(String),
@@ -73,6 +106,26 @@ pub enum Op {
         name: String,
         revision: i64,
     },
+}
+
+impl Op {
+    /// The objects a bulk operation works on, so the confirmation can list them.
+    pub fn bulk_objects(&self) -> Option<&[ObjRef]> {
+        match self {
+            Op::Delete(objs) | Op::RestartMany(objs) | Op::ScaleMany(objs, _) => Some(objs),
+            _ => None,
+        }
+    }
+
+    /// The objects the operation acts on, when the lists' bulk actions can start it. Their rows are
+    /// unchecked once it has ended.
+    fn targets(&self) -> &[ObjRef] {
+        match self {
+            Op::Delete(objs) | Op::RestartMany(objs) | Op::ScaleMany(objs, _) => objs,
+            Op::Restart(obj) | Op::Scale(obj, _) => std::slice::from_ref(obj),
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +157,7 @@ pub enum Action {
         op: Op,
     },
     Run(Op),
-    ScaleDialog(ObjRef, i64),
+    ScaleDialog(Vec<ObjRef>, i64),
     ForwardDialog {
         target: Target,
         namespace: String,
@@ -269,7 +322,7 @@ pub enum Dialog {
         op: Op,
     },
     Scale {
-        obj: ObjRef,
+        objs: Vec<ObjRef>,
         replicas: i64,
     },
     Forward {
@@ -301,6 +354,9 @@ struct PendingOp {
     /// The cluster whose Helm releases the operation changes. Its list is read again once the
     /// operation has ended: read while helm still runs, it would show the release as it was.
     helm: Option<String>,
+    /// The cluster and the objects the operation worked on. Their rows are unchecked once it has
+    /// ended; rows it did not touch, or that were checked while it ran, stay as they are.
+    selection: Option<(String, Vec<ObjRef>)>,
 }
 
 pub struct App {
@@ -655,6 +711,9 @@ impl App {
         }
         let helm_cluster =
             matches!(op, Op::HelmUninstall { .. } | Op::HelmRollback { .. }).then(|| conn.entry.id.clone());
+        let selection = Some(op.targets())
+            .filter(|objs| !objs.is_empty())
+            .map(|objs| (conn.entry.id.clone(), objs.to_vec()));
         let (label, task): (String, Task<String>) = match op {
             Op::Delete(objs) => {
                 let label = if objs.len() == 1 {
@@ -673,21 +732,37 @@ impl App {
                         }
                         // One failure doesn't stop the rest: each object is tried, and the ones
                         // that failed are named together at the end.
-                        let mut failed = Vec::new();
-                        for o in objs {
-                            let label = o.label();
-                            if let Err(err) = ops::delete(conn.clone(), o.key, o.namespace, o.name).await {
-                                failed.push(format!("{label}: {err:#}"));
-                            }
-                        }
-                        if failed.is_empty() {
-                            Ok(format!("Deleted {n} objects"))
-                        } else {
-                            anyhow::bail!("{} of {n} not deleted. {}", failed.len(), failed.join("; "))
-                        }
+                        each_object(objs, move |o: ObjRef| {
+                            let conn = conn.clone();
+                            async move { ops::delete(conn, o.key, o.namespace, o.name).await }
+                        })
+                        .await
+                        .map(|n| format!("Deleted {n} objects"))
                     }),
                 )
             }
+            Op::RestartMany(objs) => (
+                format!("Restart {} workloads", objs.len()),
+                Task::spawn(ctx, async move {
+                    let n = each_object(objs, move |o: ObjRef| {
+                        let conn = conn.clone();
+                        async move { ops::restart(conn, o.key, o.namespace, o.name).await }
+                    })
+                    .await?;
+                    Ok(format!("Rollout restart triggered for {n} workloads"))
+                }),
+            ),
+            Op::ScaleMany(objs, replicas) => (
+                format!("Scale {} workloads", objs.len()),
+                Task::spawn(ctx, async move {
+                    let n = each_object(objs, move |o: ObjRef| {
+                        let conn = conn.clone();
+                        async move { ops::scale(conn, o.key, o.namespace, o.name, replicas).await }
+                    })
+                    .await?;
+                    Ok(format!("Scaled {n} workloads to {replicas} replicas"))
+                }),
+            ),
             Op::Restart(o) => (
                 format!("Restart {}", o.label()),
                 Task::spawn(ctx, async move {
@@ -769,6 +844,7 @@ impl App {
             label,
             task,
             helm: helm_cluster,
+            selection,
         });
     }
 
@@ -886,7 +962,7 @@ impl App {
             }
             Action::Confirm { title, message, op } => self.dialog = Some(Dialog::Confirm { title, message, op }),
             Action::Run(op) => self.run_op(ctx, op),
-            Action::ScaleDialog(obj, replicas) => self.dialog = Some(Dialog::Scale { obj, replicas }),
+            Action::ScaleDialog(objs, replicas) => self.dialog = Some(Dialog::Scale { objs, replicas }),
             Action::ForwardDialog {
                 target,
                 namespace,
@@ -1048,16 +1124,26 @@ impl App {
                     Ok(msg) => (format!("{label}: {msg}"), false),
                     Err(err) => (format!("{label} failed: {err:#}"), true),
                 };
-                finished.push((toast, op.helm.take()));
+                finished.push((toast, op.helm.take(), op.selection.take()));
                 false
             }
             None => true,
         });
-        for ((text, error), helm) in finished {
+        for ((text, error), helm, selection) in finished {
             self.toast(text, error);
             // Also after a failure: helm may have changed part of the release before it gave up.
             if let Some(view) = helm.and_then(|id| self.clusters.get_mut(&id)) {
                 view.helm.op_finished();
+            }
+            // Ended either way: the rows it worked on are no longer selected.
+            if let Some((cluster, objs)) = selection
+                && let Some(view) = self.clusters.get_mut(&cluster)
+            {
+                for obj in objs {
+                    if let Some(list) = view.lists.get_mut(&obj.key) {
+                        list.checked.remove(&(obj.namespace, obj.name));
+                    }
+                }
             }
         }
 
@@ -1107,7 +1193,7 @@ impl App {
                         ui::dialog_title(ui, title, message, &p);
                         // Several objects are listed one per line, so they can be checked before
                         // confirming.
-                        if let Op::Delete(objs) = op
+                        if let Some(objs) = op.bulk_objects()
                             && objs.len() > 1
                         {
                             egui::Frame::new()
@@ -1139,10 +1225,10 @@ impl App {
                                     );
                                 });
                         }
-                        let verb = if matches!(op, Op::Delete(_)) {
-                            "Delete"
-                        } else {
-                            "Confirm"
+                        let verb = match op {
+                            Op::Delete(_) => "Delete",
+                            Op::RestartMany(_) => "Restart",
+                            _ => "Confirm",
                         };
                         ui::dialog_footer(ui, |ui| {
                             if ui::danger_button(ui, verb, &p).clicked() {
@@ -1154,8 +1240,20 @@ impl App {
                             }
                         });
                     }
-                    Dialog::Scale { obj, replicas } => {
-                        ui::dialog_title(ui, &format!("Scale {}", obj.name), &obj.label(), &p);
+                    Dialog::Scale { objs, replicas } => {
+                        match objs.as_slice() {
+                            [one] => ui::dialog_title(ui, &format!("Scale {}", one.name), &one.label(), &p),
+                            _ => ui::dialog_title(
+                                ui,
+                                &format!(
+                                    "Scale {} {}",
+                                    objs.len(),
+                                    kinds::title_for(objs.first().map_or("", |o| o.key.as_str()))
+                                ),
+                                "Each one is set to this many replicas.",
+                                &p,
+                            ),
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Desired replicas");
                             ui.add_space(space::S);
@@ -1184,17 +1282,45 @@ impl App {
                             }
                         });
                         ui.add_space(space::S);
-                        ui.spacing_mut().slider_width = ui.available_width();
-                        // Only a drag is held to the slider's range: by default egui also clamps the
-                        // value it is given, which would turn 80 replicas into 50 as the dialog opens.
-                        ui.add(
-                            egui::Slider::new(replicas, 0..=50)
-                                .clamping(egui::SliderClamping::Edits)
-                                .show_value(false),
-                        );
+                        ui.add_space(space::XS);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = ui.available_width();
+                            // The rail is a visible track, the filled part is the accent, and the
+                            // handle is light with an accent ring, so the slider reads on the card.
+                            let visuals = ui.visuals_mut();
+                            visuals.slider_trailing_fill = true;
+                            visuals.extreme_bg_color = p.border;
+                            visuals.selection.bg_fill = p.accent;
+                            visuals.widgets.inactive.bg_fill = p.text;
+                            visuals.widgets.inactive.weak_bg_fill = p.text;
+                            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(2.0, p.accent);
+                            visuals.widgets.hovered.bg_fill = p.text;
+                            visuals.widgets.hovered.weak_bg_fill = p.text;
+                            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0, p.accent);
+                            visuals.widgets.active.bg_fill = p.text;
+                            visuals.widgets.active.weak_bg_fill = p.text;
+                            visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0, p.accent);
+                            // Only a drag is held to the slider's range: by default egui also clamps the
+                            // value it is given, which would turn 80 replicas into 50 as the dialog opens.
+                            ui.add(
+                                egui::Slider::new(replicas, 0..=50)
+                                    .clamping(egui::SliderClamping::Edits)
+                                    .show_value(false),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("0").size(11.0).color(p.muted));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new("50").size(11.0).color(p.muted));
+                            });
+                        });
                         ui::dialog_footer(ui, |ui| {
                             if ui::primary_button(ui, "Scale", &p).clicked() {
-                                actions.push(Action::Run(Op::Scale(obj.clone(), *replicas)));
+                                let op = match objs.as_slice() {
+                                    [one] => Op::Scale(one.clone(), *replicas),
+                                    _ => Op::ScaleMany(objs.clone(), *replicas),
+                                };
+                                actions.push(Action::Run(op));
                                 close = true;
                             }
                             if ui::tool_button(ui, "Cancel", &p).clicked() {

@@ -2111,9 +2111,14 @@ fn istio_steps_survive_navigation_and_resume_keeps_prerequisites_blocked() {
             1,
             "only the first step may run"
         );
-        assert!(h.query_all_by_label("Run").any(|n| n.accesskit_node().is_disabled()));
     };
     assert_steps(&h);
+    // Only the step in progress is open; opening a later one shows it cannot run yet.
+    h.query_by(|n| n.label().is_some_and(|l| l.starts_with("Step 2:")))
+        .expect("the second step is listed")
+        .click();
+    settle(&mut h);
+    assert!(h.query_all_by_label("Run").any(|n| n.accesskit_node().is_disabled()));
     go(&mut h, Page::ClusterOverview);
     go(&mut h, Page::IstioUpgrade);
     assert_steps(&h);
@@ -2176,8 +2181,24 @@ fn istio_configuration_is_reviewed_before_run_and_shows_seven_substeps() {
     assert!(h.query_by_label("Review Istio configuration").is_some());
     h.get_by_label("Continue to run").click();
     settle(&mut h);
-    assert!(h.query_by_label("Step 1 of 7 · Ready").is_some());
-    assert!(h.query_by_label("0 of 7 completed").is_some());
+    assert!(
+        h.query_by(|n| n
+            .label()
+            .is_some_and(|l| l.starts_with("Step 1:") && l.ends_with("· Ready")))
+            .is_some()
+    );
+    assert!(h.query_by_label("0 of 7 done").is_some());
+    let is_run_step = |label: &str| {
+        label.starts_with("Step ")
+            && !["Method", "Settings", "Review", "Run"]
+                .iter()
+                .any(|name| label[7..].starts_with(name))
+    };
+    assert_eq!(
+        h.query_all_by(|n| n.label().is_some_and(|l| is_run_step(&l))).count(),
+        7,
+        "every step is listed, one line each"
+    );
     save_istio_preview(&mut h, "run");
     // Before starting a command, Back returns to the same review.
     h.get_by_label("Back").click();
@@ -2246,4 +2267,78 @@ fn istio_history_has_an_empty_state_even_when_the_control_plane_is_gone() {
     h.get_by_label("Upgrade history").click();
     settle(&mut h);
     assert!(h.query_by_label("No upgrade history yet").is_some());
+}
+
+#[test]
+fn bulk_scale_dialog_is_readable_and_a_finished_bulk_action_unchecks_its_rows() {
+    let mut h = harness(1280.0, 800.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    let list = view.lists.entry("Deployment.apps".into()).or_default();
+    list.checked.insert(("web".into(), "api-gateway".into()));
+    list.checked.insert(("web".into(), "storefront".into()));
+    settle(&mut h);
+    h.get_by_label("Scale").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Scale 2 Deployments").is_some());
+    save_istio_preview(&mut h, "scale-many");
+    h.get_by_role_and_label(Role::Button, "Cancel").click();
+    settle(&mut h);
+
+    // A bulk restart is confirmed, run side by side, and once it has ended the rows are unchecked.
+    h.get_by_label("Rollout restart").click();
+    settle(&mut h);
+    // A row checked after the action took its objects is not one of its rows.
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    let list = view.lists.get_mut("Deployment.apps").unwrap();
+    list.checked.insert(("argocd".into(), "argocd-server".into()));
+    let _runtime = runtime().enter();
+    h.get_by_label("Restart").hover();
+    settle(&mut h);
+    h.get_by_label("Restart").click();
+    settle(&mut h);
+    // The demo cluster can't take writes, so both restarts come back as failed.
+    for _ in 0..200 {
+        h.step();
+        if !h.state().toasts.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let toast = h.state().toasts.first().expect("the bulk restart must finish");
+    assert!(toast.text.contains("Restart 2 workloads failed"), "{}", toast.text);
+    assert!(
+        toast.text.contains("web/api-gateway") && toast.text.contains("web/storefront"),
+        "{}",
+        toast.text
+    );
+    let checked = &h.state().clusters[kaleido::demo::CLUSTER_ID].lists["Deployment.apps"].checked;
+    assert_eq!(
+        checked.iter().collect::<Vec<_>>(),
+        [&("argocd".to_string(), "argocd-server".to_string())],
+        "the action unchecks the rows it worked on, and only those"
+    );
+}
+
+#[test]
+fn one_checked_workload_is_restarted_as_a_single_workload() {
+    let mut h = harness(1280.0, 800.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    let list = view.lists.entry("Deployment.apps".into()).or_default();
+    list.checked.insert(("web".into(), "api-gateway".into()));
+    settle(&mut h);
+    h.get_by_label("Rollout restart").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Restart workload?").is_some());
+    assert!(
+        matches!(
+            &h.state().dialog,
+            Some(kaleido::app::Dialog::Confirm {
+                op: kaleido::app::Op::Restart(obj),
+                ..
+            }) if obj.name == "api-gateway"
+        ),
+        "one row is not asked about as \"1 Deployments\""
+    );
 }

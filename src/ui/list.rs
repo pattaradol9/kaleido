@@ -214,6 +214,7 @@ pub fn show(
 
     // Toolbar: counts and watch state, or the bulk actions while rows are checked; columns on the right.
     let mut reset_widths = false;
+    let can_patch = conn.resource(key).is_some_and(|i| i.can("patch"));
     ui.horizontal(|ui| {
         ui.set_min_height(size::CONTROL);
         ui.spacing_mut().item_spacing.x = space::S;
@@ -254,6 +255,50 @@ pub fn show(
             ui.label(RichText::new(format!("{n} selected")).semibold().color(p.accent));
             if super::tool_button(ui, "Clear", p).clicked() {
                 list.checked.clear();
+            }
+            if can_patch && kinds::is_restartable(key) && super::tool_button(ui, "Rollout restart", p).clicked() {
+                let objs: Vec<ObjRef> = list
+                    .checked
+                    .iter()
+                    .map(|(ns, name)| ObjRef::new(key, ns, name))
+                    .collect();
+                // One checked row is asked about, and reported, as a single workload.
+                actions.push(match objs.as_slice() {
+                    [one] => Action::Confirm {
+                        title: "Restart workload?".into(),
+                        message: format!(
+                            "Roll out new pods for {}. Existing pods are replaced gradually.",
+                            one.label()
+                        ),
+                        op: Op::Restart(one.clone()),
+                    },
+                    _ => Action::Confirm {
+                        title: format!("Restart {n} {}?", kinds::title_for(key)),
+                        message: "Each one rolls out new pods. Existing pods are replaced gradually.".to_string(),
+                        op: Op::RestartMany(objs),
+                    },
+                });
+            }
+            if can_patch && kinds::is_scalable(key) && super::tool_button(ui, "Scale", p).clicked() {
+                let objs: Vec<ObjRef> = list
+                    .checked
+                    .iter()
+                    .map(|(ns, name)| ObjRef::new(key, ns, name))
+                    .collect();
+                // Starts from the first selected workload's replicas; the dialog can change it.
+                let start = list
+                    .checked
+                    .iter()
+                    .next()
+                    .and_then(|id| {
+                        store
+                            .read()
+                            .items
+                            .get(id)
+                            .and_then(|o| util::i64_at(o, "/spec/replicas"))
+                    })
+                    .unwrap_or(1);
+                actions.push(Action::ScaleDialog(objs, start));
             }
             if super::danger_button(ui, "Delete", p).clicked() {
                 let objs: Vec<ObjRef> = list
@@ -1137,7 +1182,7 @@ pub fn object_actions(conn: &Connection, key: &str, obj: &DynamicObject) -> Vec<
             "scale",
             "Scale",
             Icon::Scale,
-            Action::ScaleDialog(obj_ref.clone(), replicas),
+            Action::ScaleDialog(vec![obj_ref.clone()], replicas),
         ));
     }
     if kinds::is_restartable(key) && can("patch") {
