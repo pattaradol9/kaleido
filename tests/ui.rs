@@ -174,6 +174,20 @@ fn workload_drawer_has_config_map_and_secret_tabs_when_used() {
     assert!(h.query_all_by_label_contains("Secrets (").next().is_none());
 }
 
+/// A ConfigMap's values are copied from the value's own button, which then reports that it copied.
+#[test]
+fn config_map_values_can_be_copied_from_the_drawer() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("ConfigMap".into()));
+    open_details(&mut h, "ConfigMap", "api-gateway-config");
+    h.get_all_by_label("Copy value")
+        .next()
+        .expect("a copy button for each value")
+        .click();
+    settle(&mut h);
+    assert!(h.query_by_label("Copied").is_some(), "the button says it copied");
+}
+
 at_sizes!(configure, |h| {
     go(&mut h, Page::Kind("Deployment.apps".into()));
     open_details(&mut h, "Deployment.apps", "api-gateway");
@@ -291,6 +305,12 @@ fn page(harness: &Harness<'_, App>) -> Page {
 #[test]
 fn sidebar_click_opens_a_page() {
     let mut h = harness(1440.0, 900.0);
+    assert!(
+        h.query_by_label("Deployments").is_none(),
+        "Workloads starts collapsed on Cluster Overview"
+    );
+    h.get_by_label("Workloads").click();
+    settle(&mut h);
     h.get_by_label("Deployments").click();
     settle(&mut h);
     assert_eq!(page(&h), Page::Kind("Deployment.apps".into()));

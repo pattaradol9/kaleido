@@ -37,7 +37,7 @@ pub async fn patch(conn: Arc<Connection>, key: String, namespace: String, name: 
     let api = api(&conn, &key, &namespace)?;
     api.patch(&name, &PatchParams::default().dry_run(), &Patch::Merge(patch.clone()))
         .await
-        .map_err(|e| anyhow::anyhow!("The cluster rejected this change: {e}"))?;
+        .context("The cluster rejected this change")?;
     api.patch(&name, &PatchParams::default(), &Patch::Merge(patch)).await?;
     Ok(())
 }
@@ -292,26 +292,6 @@ pub async fn apply_yaml(conn: Arc<Connection>, text: String, default_namespace: 
     Ok(applied)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_manual_job_name_fits_a_label_value() {
-        assert_eq!(manual_job_name("backup", 4242), "backup-manual-4242");
-        let longest = "a".repeat(52);
-        let name = manual_job_name(&longest, 99_999);
-        assert_eq!(name.len(), 63);
-        assert!(name.ends_with("-manual-99999"));
-        // Cut after 50 chars, right after the dot.
-        let dotted = format!("{}.bc", "a".repeat(49));
-        assert_eq!(
-            manual_job_name(&dotted, 99_999),
-            format!("{}-manual-99999", "a".repeat(49))
-        );
-    }
-}
-
 /// A bounded, non-interactive exec. Approval happens in the application before this is called.
 pub async fn mcp_exec(
     conn: Arc<Connection>,
@@ -357,4 +337,24 @@ pub async fn mcp_exec(
     Ok(
         json!({"stdout":String::from_utf8_lossy(&out[..out.len().min(100_000)]),"stderr":String::from_utf8_lossy(&err[..err.len().min(100_000)]),"status":status,"truncated":truncated}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_job_name_fits_a_label_value() {
+        assert_eq!(manual_job_name("backup", 4242), "backup-manual-4242");
+        let longest = "a".repeat(52);
+        let name = manual_job_name(&longest, 99_999);
+        assert_eq!(name.len(), 63);
+        assert!(name.ends_with("-manual-99999"));
+        // Cut after 50 chars, right after the dot.
+        let dotted = format!("{}.bc", "a".repeat(49));
+        assert_eq!(
+            manual_job_name(&dotted, 99_999),
+            format!("{}-manual-99999", "a".repeat(49))
+        );
+    }
 }

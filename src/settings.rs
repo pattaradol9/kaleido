@@ -59,7 +59,9 @@ pub struct Settings {
     pub read_only: bool,
 }
 
-fn enabled_by_default() -> bool { true }
+fn enabled_by_default() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedForward {

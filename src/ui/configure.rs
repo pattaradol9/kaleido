@@ -857,7 +857,7 @@ fn data_section(ui: &mut egui::Ui, data: &mut DataForm, was: &DataForm, shown: &
                         0.0,
                         egui::ScrollArea::vertical().max_height(240.0).id_salt((i, "scroll")),
                         |area, ui| {
-                            area.show(ui, |ui| {
+                            area.auto_shrink([false, true]).show(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut e.value)
                                         .id_salt((i, "value"))

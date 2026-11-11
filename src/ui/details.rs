@@ -1837,6 +1837,7 @@ fn data_card(
     ui: &mut egui::Ui,
     p: &Palette,
     items: impl Iterator<Item = (String, Option<String>)>,
+    copy_scope: Option<(&str, &str, &str)>,
     mut action: impl FnMut(&mut egui::Ui, &str),
 ) {
     super::config_form::card_frame(p).show(ui, |ui| {
@@ -1859,15 +1860,68 @@ fn data_card(
                 .inner_margin(margin_xy(space::M, space::S))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    match value {
-                        Some(text) if text.is_empty() => {
-                            ui.label(RichText::new("empty").italics().color(p.muted));
-                        }
-                        Some(text) => {
-                            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5)).selectable(true));
-                        }
-                        None => {
-                            ui.label(RichText::new("••••••••").color(p.muted));
+                    if let Some(scope) = copy_scope {
+                        ui.horizontal_top(|ui| {
+                            let width =
+                                (ui.available_width() - 2.0 * super::size::CONTROL - ui.spacing().item_spacing.x)
+                                    .max(0.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, super::size::CONTROL_S),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    match value.as_deref() {
+                                        Some("") => {
+                                            ui.label(RichText::new("empty").italics().color(p.muted));
+                                        }
+                                        Some(text) => {
+                                            ui.add(
+                                                egui::Label::new(RichText::new(text).monospace().size(12.5))
+                                                    .wrap()
+                                                    .selectable(true),
+                                            );
+                                        }
+                                        None => {}
+                                    }
+                                },
+                            );
+                            let id = egui::Id::new(("configmap-copied", scope, &key));
+                            let now = ui.input(|input| input.time);
+                            let copied = ui
+                                .data(|data| data.get_temp::<f64>(id))
+                                .is_some_and(|until| now < until);
+                            let clicked = if copied {
+                                ui.add_sized(
+                                    [2.0 * super::size::CONTROL, super::size::CONTROL_S],
+                                    egui::Button::new(RichText::new("Copied").size(11.0).color(p.ok)).frame(false),
+                                )
+                                .clicked()
+                            } else {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(2.0 * super::size::CONTROL, super::size::CONTROL_S),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| super::icon_button(ui, super::Icon::Copy, "Copy value", p).clicked(),
+                                )
+                                .inner
+                            };
+                            if clicked {
+                                ui.ctx().copy_text(value.as_deref().unwrap_or_default().to_owned());
+                                ui.data_mut(|data| data.insert_temp(id, now + 2.0));
+                                ui.ctx().request_repaint();
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+                            }
+                        });
+                    } else {
+                        match value.as_deref() {
+                            Some("") => {
+                                ui.label(RichText::new("empty").italics().color(p.muted));
+                            }
+                            Some(text) => {
+                                ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5)).selectable(true));
+                            }
+                            None => {
+                                ui.label(RichText::new("••••••••").color(p.muted));
+                            }
                         }
                     }
                 });
@@ -1885,6 +1939,11 @@ fn config_map(ui: &mut egui::Ui, obj: &DynamicObject, p: &Palette) {
         p,
         data.iter()
             .map(|(k, v)| (k.clone(), Some(v.as_str().unwrap_or_default().to_string()))),
+        Some((
+            obj.metadata.namespace.as_deref().unwrap_or_default(),
+            obj.metadata.name.as_deref().unwrap_or_default(),
+            obj.metadata.uid.as_deref().unwrap_or_default(),
+        )),
         |_, _| {},
     );
     ui.add_space(space::S);
@@ -1927,7 +1986,7 @@ fn secret_data(
             (k.clone(), shown)
         })
         .collect();
-    data_card(ui, p, items.into_iter(), |ui, key| {
+    data_card(ui, p, items.into_iter(), None, |ui, key| {
         let id = format!("{scope}{key}");
         let shown = revealed.contains(&id);
         if super::small_button(ui, if shown { "Hide" } else { "Show" }, p).clicked() {
@@ -1961,6 +2020,7 @@ fn used_config_maps(
                     p,
                     data.iter()
                         .map(|(k, v)| (k.clone(), Some(v.as_str().unwrap_or_default().to_string()))),
+                    None,
                     |_, _| {},
                 ),
                 _ => {

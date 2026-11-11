@@ -445,7 +445,7 @@ fn poll(dock: &mut Dock, conn: &Connection, actions: &mut Vec<Action>) {
                             ));
                             actions.push(Action::Toast(format!("{} updated", e.obj.label()), false));
                         }
-                        Err(err) => e.error = Some(format!("{err:#}")),
+                        Err(err) => e.error = Some(crate::app::operation_error(&err)),
                     }
                 }
             }
@@ -457,7 +457,7 @@ fn poll(dock: &mut Dock, conn: &Connection, actions: &mut Vec<Action>) {
                             c.message = Some(format!("Created {}", names.join(", ")));
                             actions.push(Action::Toast(format!("Created {}", names.join(", ")), false));
                         }
-                        Err(err) => c.error = Some(format!("{err:#}")),
+                        Err(err) => c.error = Some(crate::app::operation_error(&err)),
                     }
                 }
             }

@@ -171,6 +171,21 @@ impl HelmState {
     }
 }
 
+fn release_error_summary(error: &str) -> &'static str {
+    if error.to_ascii_lowercase().contains("forbidden") {
+        "Access to Helm releases was denied. Ask your cluster administrator for permission to list the release storage resources across namespaces."
+    } else {
+        "Helm could not load releases. Check the details below, then retry."
+    }
+}
+
+pub(super) fn release_error(ui: &mut egui::Ui, error: &str, p: &Palette) {
+    ui.add(egui::Label::new(RichText::new(release_error_summary(error)).color(p.error)).wrap());
+    egui::CollapsingHeader::new("Error details").show(ui, |ui| {
+        ui.add(egui::Label::new(error).wrap().selectable(true));
+    });
+}
+
 pub(super) fn error_or_spinner<T>(ui: &mut egui::Ui, l: &Loadable<T>, p: &Palette) -> bool {
     if l.loading() && l.value.is_none() {
         ui.horizontal(|ui| {
@@ -234,9 +249,12 @@ pub fn releases(
     if refresh {
         state.releases.start(&ctx, h.clone().releases());
     }
-    if error_or_spinner(ui, &state.releases, p) {
+    if let Some(Err(err)) = &state.releases.value {
+        ui.label(RichText::new("Couldn't load releases").semibold().color(p.error));
+        release_error(ui, err, p);
         return;
     }
+    error_or_spinner(ui, &state.releases, p);
     let Some(Ok(list)) = &state.releases.value else { return };
     let needle = view.search.to_lowercase();
     let rows: Vec<&Release> = list
@@ -771,9 +789,11 @@ pub fn charts(
         });
     ui.add_space(space::S);
 
-    if error_or_spinner(ui, &state.charts, p) {
+    if let Some(Err(err)) = &state.charts.value {
+        super::empty_with_icon(ui, "Couldn't load charts", err, super::Icon::Helm, p);
         return;
     }
+    error_or_spinner(ui, &state.charts, p);
     let Some(Ok(list)) = &state.charts.value else { return };
     if list.is_empty() {
         super::empty(ui, "No charts", "Add a Helm repository above, or change the search.", p);
@@ -1070,6 +1090,12 @@ fn table_cells(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_errors_distinguish_denial_from_other_failures() {
+        assert!(release_error_summary("Error: secrets is forbidden").contains("denied"));
+        assert!(!release_error_summary("connection refused").contains("denied"));
+    }
 
     #[test]
     fn tables_become_blocks() {

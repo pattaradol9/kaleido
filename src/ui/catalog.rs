@@ -292,6 +292,16 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 })
                 .cloned()
                 .collect();
+            if rows.is_empty() {
+                super::empty_with_icon(
+                    ui,
+                    "No matching clusters",
+                    "Try a different search.",
+                    super::Icon::Search,
+                    &p,
+                );
+                return;
+            }
 
             let app: &App = app;
             match app.settings.catalog_layout {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align, Layout, RichText};
 
-use super::helm::{Loadable, helm_for};
+use super::helm::{Loadable, helm_for, release_error};
 use super::{margin, space};
 use crate::app::{Action, ClusterView};
 use crate::k8s::conn::Connection;
@@ -423,6 +423,11 @@ pub fn show(
 
     state.poll_background(&cluster, actions);
 
+    let releases_available = state.pinned || matches!(state.releases.value, Some(Ok(_)));
+    if !releases_available {
+        state.wizard_open = false;
+    }
+
     let IstioState {
         mesh,
         releases,
@@ -494,10 +499,13 @@ pub fn show(
         } else {
             "Upgrade"
         };
-        let can_start = (!mesh.planes.is_empty() || active_unfinished || saved.is_some()) && !*wizard_open;
+        let can_start =
+            releases_available && (!mesh.planes.is_empty() || active_unfinished || saved.is_some()) && !*wizard_open;
         if ui
             .add_enabled(can_start, super::Button::new(label, p).primary())
-            .on_disabled_hover_text(if mesh.planes.is_empty() {
+            .on_disabled_hover_text(if !releases_available {
+                "Helm releases must be loaded before upgrading"
+            } else if mesh.planes.is_empty() {
                 "No istiod was found in this cluster"
             } else {
                 "The upgrade wizard is open"
@@ -527,20 +535,20 @@ pub fn show(
             *history_open = !*history_open;
             *wizard_open = false;
         }
-        if let Some(Err(e)) = &releases.value {
-            ui.label(
-                RichText::new(format!("Helm releases are unavailable ({})", first_line(e)))
-                    .color(p.muted)
-                    .size(12.0),
-            );
-        }
     });
 
+    if let Some(Err(e)) = &releases.value {
+        release_error(ui, e, p);
+    } else if !releases_available {
+        ui.label(RichText::new("Loading Helm releases before upgrades can start…").color(p.muted));
+    }
+
     if mesh.planes.is_empty() && !*history_open {
-        super::empty(
+        super::empty_with_icon(
             ui,
             "No Istio control plane",
             "No istiod Deployment was found in this cluster.",
+            super::Icon::Istio,
             p,
         );
         return;
@@ -552,7 +560,15 @@ pub fn show(
         if *history_open {
             history_section(ui, history, &cluster, mesh, &mut history_requests, p);
         } else {
-            control_planes(ui, mesh, removals, confirm_removal, &mut removal_requests, p);
+            control_planes(
+                ui,
+                mesh,
+                releases_available,
+                removals,
+                confirm_removal,
+                &mut removal_requests,
+                p,
+            );
             namespaces(ui, mesh, rollouts, conn, p);
         }
     });
@@ -572,6 +588,13 @@ pub fn show(
         *confirm_removal = None;
     }
     for request in history_requests {
+        if !releases_available {
+            actions.push(Action::Toast(
+                "Load Helm releases before opening an upgrade".into(),
+                true,
+            ));
+            continue;
+        }
         let busy = wizard
             .as_ref()
             .is_some_and(|w| w.runs.iter().any(|r| r.load.loading() || r.check.loading()));
@@ -610,6 +633,7 @@ fn first_line(text: &str) -> &str {
 fn control_planes(
     ui: &mut egui::Ui,
     mesh: &Mesh,
+    releases_available: bool,
     removals: &BTreeMap<String, Loadable<String>>,
     confirm: &mut Option<String>,
     requests: &mut Vec<String>,
@@ -663,9 +687,13 @@ fn control_planes(
                     });
                 }
                 4 => {
-                    ui.label(match &plane.release {
-                        Some(r) => format!("Helm ({})", r.name),
-                        None => "istioctl".to_string(),
+                    ui.label(if !releases_available {
+                        "Unknown".to_string()
+                    } else {
+                        match &plane.release {
+                            Some(r) => format!("Helm ({})", r.name),
+                            None => "istioctl".to_string(),
+                        }
                     });
                 }
                 5 => {
@@ -677,6 +705,10 @@ fn control_planes(
                     ui.label(n.to_string());
                 }
                 _ => {
+                    if !releases_available {
+                        ui.label(RichText::new("Helm releases unavailable").color(p.muted));
+                        return;
+                    }
                     if removals.get(&plane.revision).is_some_and(|l| l.loading()) {
                         ui.label(RichText::new("Removing…").color(p.muted));
                         return;

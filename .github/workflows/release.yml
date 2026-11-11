@@ -28,8 +28,22 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, formats: "nsis,wix" }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, formats: "nsis" }
     runs-on: ${{ matrix.os }}
+    env:
+      KALEIDO_RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v4
+
+      # The binaries report CARGO_PKG_VERSION, and the update checker compares it with the tag.
+      # A tag that disagrees would publish an update the download never claims to be.
+      - name: Check the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          if [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:

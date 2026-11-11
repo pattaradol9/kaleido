@@ -20,7 +20,16 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Istio upgrade | Istio > Upgrade shows the control planes (revision, version, tags), the namespaces they inject and which proxies still run an older version. The wizard walks an **in-place** or **canary** upgrade one step at a time, for a mesh installed with Helm or with `istioctl` (it detects which): each step shows the command it runs, asks before anything destructive, and waits for the one before it. A canary installs the new revision next to the old one, can bind namespaces to a **revision tag**, relabels and restarts them, moves Helm gateways to it by upgrading their release with the new revision (same name and Service, so routes keep working), and only offers to remove the old control plane once no namespace, tag or proxy uses it. Making the new revision the default comes after that. **Promote a tag** moves a tag to another revision; **Abort a canary** returns the namespaces and removes the canary. It follows [Istio's upgrade guide](https://istio.io/latest/docs/setup/upgrade/); ambient mode is not covered. |
 | Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events. |
 | Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Font size (9 to 20 pt, 12 by default) scales text and controls together: pick it in Preferences or press Ctrl/Cmd and + or -, and 0 to reset. Pick one from the gallery in Preferences (its Resource usage page graphs the app's own memory and CPU and counts what it holds for your clusters), or type "theme" in the command palette, which previews each theme as you move through the list. |
-| Navigation | Sidebar with live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
+| Navigation | Sidebar groups start collapsed and open automatically for their current page unless manually collapsed. Live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
+
+Empty and unavailable views show a message explaining the state where possible. For resource
+lists with no search results, the message suggests checking the search and selected namespaces.
+When Kubernetes denies access, resource lists distinguish it from an empty result and write failures
+show the server's permission message. Access is enforced by the cluster; available API verbs do not
+indicate the current user's RBAC permissions. Helm release access failures also prevent Istio upgrades
+until the installation method can be determined.
+ConfigMap Overview lets you copy each text value directly from its value field; the button briefly
+shows "Copied" without covering other controls.
 
 MCP clients can use Kaleido's cluster access and the running app's traffic capture. See [MCP access](docs/mcp.md) for configuration, permissions and confirmation behavior.
 
@@ -33,6 +42,15 @@ cargo build --release
 ./target/release/kaleido my-cluster --page Deployment.apps --select my-namespace/my-deployment
 ./target/release/kaleido --demo                  # a made-up cluster: no kubeconfig, no network
 ```
+
+Non-release builds show a build ID in the bottom-right corner. It changes when the app is rebuilt
+after source or asset changes, without changing the release version. Tagged release workflow builds
+hide the ID; `cargo build --release` alone does not mark a build as a published release.
+Starting a non-release desktop build asks the previous non-release desktop instance to quit
+normally and waits for it to finish saving and shutting down before opening. This also works when
+the old window is hidden in the tray. Published release instances and MCP subprocesses are not
+replaced. If the previous development instance cannot shut down within 15 seconds, the new
+instance exits rather than forcing it to terminate.
 
 `--demo` opens a built-in cluster with pods, workloads, services, config, events and a CRD in
 every common state. Nothing reaches the network, time stands still so ages never change, and

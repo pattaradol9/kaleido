@@ -1,6 +1,6 @@
 [package]
 name = "kaleido"
-version = "1.0.39"
+version = "1.1.0"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
 repository = "https://github.com/pattaradol9/kaleido"

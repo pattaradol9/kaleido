@@ -353,15 +353,8 @@ pub fn show(
             return;
         }
         Some(Err(err)) => {
-            let err = err.clone();
-            centered(ui, |ui| {
-                ui.label(
-                    RichText::new("Couldn't check for the traffic agent")
-                        .size(16.0)
-                        .color(p.error),
-                );
-                ui.add_space(space::S);
-                ui.add(egui::Label::new(RichText::new(err).color(p.muted)).wrap());
+            super::empty_with_icon(ui, "Couldn't check for the traffic agent", err, super::Icon::Network, p);
+            ui.vertical_centered(|ui| {
                 ui.add_space(space::M);
                 if super::tool_button(ui, "Try again", p).clicked() {
                     state.status = None;

@@ -54,6 +54,26 @@ impl ObjRef {
 /// How many objects a bulk action works on at once.
 const BULK_PARALLEL: usize = 8;
 
+pub(crate) fn operation_error(err: &anyhow::Error) -> String {
+    let mut context = Vec::new();
+    for cause in err.chain() {
+        if let Some(kube::Error::Api(status)) = cause.downcast_ref::<kube::Error>() {
+            if status.code == 403 {
+                let explanation = status.message.trim();
+                context.push(if explanation.is_empty() {
+                    "Permission denied by the cluster".to_string()
+                } else {
+                    format!("Permission denied by the cluster: {explanation}")
+                });
+                return context.join(": ");
+            }
+            break;
+        }
+        context.push(cause.to_string());
+    }
+    format!("{err:#}")
+}
+
 /// Runs `act` on each object, a few at a time. Each one is tried on its own, so one that fails
 /// doesn't stop the rest; the failures are named together at the end.
 async fn each_object<F, Fut>(objs: Vec<ObjRef>, act: F) -> anyhow::Result<usize>
@@ -67,7 +87,7 @@ where
         .map(|o| {
             let label = o.label();
             let fut = act(o);
-            async move { fut.await.err().map(|err| format!("{label}: {err:#}")) }
+            async move { fut.await.err().map(|err| format!("{label}: {}", operation_error(&err))) }
         })
         .buffer_unordered(BULK_PARALLEL)
         .filter_map(futures::future::ready)
@@ -268,7 +288,7 @@ impl ClusterView {
             details_view: Default::default(),
             parked: HashMap::new(),
             dock: Dock::default(),
-            expanded: BTreeSet::from(["Workloads".to_string()]),
+            expanded: BTreeSet::new(),
             collapsed: BTreeSet::new(),
             nav_filter: String::new(),
             helm: Default::default(),
@@ -415,6 +435,8 @@ pub struct App {
     menu: Option<crate::app_menu::AppMenu>,
     /// Set when the user asked to quit, so the close request is not turned into a hide.
     quitting: bool,
+    /// Development-only request from a newer desktop instance.
+    replacement_request: Option<PathBuf>,
     /// Menu-bar actions read in [`App::window_events`], waiting for the next drawn frame.
     menu_pending: Vec<Action>,
     /// While set and in the future, the catalog's Reload button shows its busy state.
@@ -489,6 +511,7 @@ impl App {
             tray: None,
             menu: None,
             quitting: false,
+            replacement_request: None,
             menu_pending: Vec::new(),
             catalog_reloading_until: None,
             hidden: false,
@@ -510,6 +533,10 @@ impl App {
     /// Gives the app its native menu bar.
     pub fn set_menu(&mut self, menu: crate::app_menu::AppMenu) {
         self.menu = Some(menu);
+    }
+
+    pub fn set_replacement_request(&mut self, request: Option<PathBuf>) {
+        self.replacement_request = request;
     }
 
     /// The app on the made-up demo cluster, already connected. Settings are read-only, so a demo
@@ -556,6 +583,7 @@ impl App {
             tray: None,
             menu: None,
             quitting: false,
+            replacement_request: None,
             menu_pending: Vec::new(),
             catalog_reloading_until: None,
             hidden: false,
@@ -571,6 +599,15 @@ impl App {
     /// Tray commands, and the window's close button: with a tray icon, closing hides the window
     /// instead of ending the process.
     fn window_events(&mut self, ctx: &egui::Context) {
+        if let Some(request) = &self.replacement_request {
+            if !self.quitting && request.exists() {
+                // Unlike the ordinary quit watchdog, replacement must let eframe save and unwind.
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if let Some(tray) = &self.tray {
             tray.pump();
         }
@@ -1271,7 +1308,7 @@ impl App {
                 let label = &op.label;
                 let toast = match result {
                     Ok(msg) => (format!("{label}: {msg}"), false),
-                    Err(err) => (format!("{label} failed: {err:#}"), true),
+                    Err(err) => (format!("{label} failed: {}", operation_error(&err)), true),
                 };
                 finished.push((toast, op.helm.take(), op.selection.take()));
                 false
@@ -1618,12 +1655,11 @@ impl App {
                                 for i in conflicts.iter().rev() {
                                     if *i < self.forwards.len() {
                                         let stopped = self.forwards.remove(*i);
-                                        if let Some(saved) = self.settings.port_forwards.get_mut(&stopped.cluster_id) {
-                                            if let Some(config) =
+                                        if let Some(saved) = self.settings.port_forwards.get_mut(&stopped.cluster_id)
+                                            && let Some(config) =
                                                 saved.iter_mut().find(|s| s.local_port == stopped.local_port)
-                                            {
-                                                config.active = false;
-                                            }
+                                        {
+                                            config.active = false;
                                         }
                                     }
                                 }
@@ -2289,6 +2325,27 @@ impl App {
 
         ui::catalog::hotbar(root, self, &mut actions);
 
+        if !matches!(self.screen, Screen::Cluster(_))
+            && let Some(id) = option_env!("KALEIDO_BUILD_ID")
+        {
+            egui::Panel::bottom("build-id")
+                .exact_size(ui::size::STATUS_BAR)
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.palette.sidebar)
+                        .inner_margin(ui::margin_xy(space::L, 0.0)),
+                )
+                .show(root, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Build {id}"))
+                                .color(self.palette.muted)
+                                .size(11.5),
+                        );
+                    });
+                });
+        }
+
         match &self.screen {
             Screen::Catalog => ui::catalog::show(root, self, &mut actions),
             Screen::Preferences => ui::prefs::show(root, self, &mut actions),
@@ -2370,6 +2427,58 @@ impl App {
             let focused = ctx.input(|i| i.focused);
             ctx.request_repaint_after(Duration::from_secs(if focused { 1 } else { 15 }));
         }
+    }
+}
+
+#[cfg(test)]
+mod operation_error_tests {
+    use super::*;
+
+    fn api_error(code: u16, message: &str) -> anyhow::Error {
+        kube::Error::Api(Box::new(kube::core::Status {
+            code,
+            message: message.into(),
+            reason: if code == 403 { "Forbidden" } else { "Invalid" }.into(),
+            ..Default::default()
+        }))
+        .into()
+    }
+
+    #[test]
+    fn forbidden_operation_retains_context_and_server_message_without_debug_status() {
+        let error = api_error(403, "deployments.apps \"frontend\" is forbidden: cannot patch resource")
+            .context("The cluster rejected this change")
+            .context("dry run");
+        let toast = format!("Update Deployment web/frontend failed: {}", operation_error(&error));
+        assert_eq!(
+            toast,
+            "Update Deployment web/frontend failed: dry run: The cluster rejected this change: Permission denied by the cluster: deployments.apps \"frontend\" is forbidden: cannot patch resource"
+        );
+    }
+
+    #[test]
+    fn forbidden_without_message_still_explains_denial() {
+        assert_eq!(operation_error(&api_error(403, "")), "Permission denied by the cluster");
+    }
+
+    #[test]
+    fn other_errors_keep_their_original_chain() {
+        let error = api_error(422, "replicas must be nonnegative").context("validating change");
+        assert_eq!(operation_error(&error), format!("{error:#}"));
+        let error = anyhow::anyhow!("connection timed out").context("sending request");
+        assert_eq!(operation_error(&error), "sending request: connection timed out");
+    }
+
+    #[tokio::test]
+    async fn bulk_failures_keep_object_labels_and_readable_permission_errors() {
+        let objects = vec![ObjRef::new("Deployment.apps", "web", "frontend")];
+        let error = each_object(objects, |_| async { Err(api_error(403, "cannot delete deployments")) })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "1 of 1 not done. Deployment web/frontend: Permission denied by the cluster: cannot delete deployments"
+        );
     }
 }
 

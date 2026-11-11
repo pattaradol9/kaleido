@@ -17,6 +17,12 @@ pub type Key = (String, String);
 pub enum StoreState {
     Loading,
     Ready,
+    /// The API rejected a list or watch request; retained items may be stale.
+    AccessDenied {
+        operation: &'static str,
+        unauthorized: bool,
+        detail: String,
+    },
     /// The last watch attempt failed; items may be stale. The watcher keeps retrying with backoff.
     Error(String),
 }
@@ -133,7 +139,7 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Kubernetes watch interrupted; retrying with a fresh list");
-                    snap.state = StoreState::Error(describe_error(&err));
+                    snap.state = error_state(&err);
                 }
             }
             snap.revision += 1;
@@ -158,18 +164,66 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
     }
 }
 
-fn describe_error(err: &watcher::Error) -> String {
-    let text = err.to_string();
-    if text.contains("403") || text.to_lowercase().contains("forbidden") {
-        format!("Access denied: {text}")
-    } else {
-        text
+fn error_state(err: &watcher::Error) -> StoreState {
+    let (operation, status) = match err {
+        watcher::Error::InitialListFailed(kube::Error::Api(status)) => ("list", status.as_ref()),
+        watcher::Error::WatchStartFailed(kube::Error::Api(status))
+        | watcher::Error::WatchFailed(kube::Error::Api(status)) => ("watch", status.as_ref()),
+        watcher::Error::WatchError(status) => ("watch", status.as_ref()),
+        _ => return StoreState::Error(err.to_string()),
+    };
+    match status.code {
+        401 | 403 => StoreState::AccessDenied {
+            operation,
+            unauthorized: status.code == 401,
+            detail: err.to_string(),
+        },
+        _ => StoreState::Error(err.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_api_authorization_errors_by_operation_and_status() {
+        let status = |code| kube::core::Status {
+            code,
+            message: "server message".into(),
+            ..Default::default()
+        };
+        for (err, operation, unauthorized) in [
+            (
+                watcher::Error::InitialListFailed(kube::Error::Api(Box::new(status(403)))),
+                "list",
+                false,
+            ),
+            (
+                watcher::Error::WatchStartFailed(kube::Error::Api(Box::new(status(401)))),
+                "watch",
+                true,
+            ),
+            (
+                watcher::Error::WatchFailed(kube::Error::Api(Box::new(status(403)))),
+                "watch",
+                false,
+            ),
+            (watcher::Error::WatchError(Box::new(status(403))), "watch", false),
+        ] {
+            assert!(matches!(
+                error_state(&err),
+                StoreState::AccessDenied { operation: op, unauthorized: auth, .. }
+                    if op == operation && auth == unauthorized
+            ));
+        }
+        let transient = watcher::Error::InitialListFailed(kube::Error::Api(Box::new(kube::core::Status {
+            code: 503,
+            message: "forbidden 403 in unrelated text".into(),
+            ..Default::default()
+        })));
+        assert!(matches!(error_state(&transient), StoreState::Error(_)));
+    }
 
     #[tokio::test]
     async fn a_broken_watch_relists_and_recovers_without_object_changes() {

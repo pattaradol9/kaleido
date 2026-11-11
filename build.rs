@@ -3,6 +3,19 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icons/icon.ico");
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=crates");
+    println!("cargo:rerun-if-changed=assets");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-env-changed=KALEIDO_RELEASE_BUILD");
+    if std::env::var("KALEIDO_RELEASE_BUILD").as_deref() != Ok("true") {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_millis();
+        println!("cargo:rustc-env=KALEIDO_BUILD_ID={id:x}");
+    }
     // The release asset for this build is named after its target triple (see the release workflow).
     println!("cargo:rustc-env=KALEIDO_TARGET={}", std::env::var("TARGET").unwrap());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

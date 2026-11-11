@@ -24,6 +24,14 @@ fn main() -> Result<()> {
         )
         .init();
 
+    // Published builds and MCP subprocesses never participate in desktop instance replacement.
+    let instance = if option_env!("KALEIDO_BUILD_ID").is_some() {
+        Some(kaleido::dev_instance::DevInstance::acquire()?)
+    } else {
+        None
+    };
+    let replacement_request = instance.as_ref().map(|instance| instance.request_path());
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("kaleido-worker")
@@ -56,7 +64,8 @@ fn main() -> Result<()> {
         options,
         Box::new(move |cc| {
             if demo {
-                let app = app::App::demo(&cc.egui_ctx)?;
+                let mut app = app::App::demo(&cc.egui_ctx)?;
+                app.set_replacement_request(replacement_request);
                 // After the demo's own fonts, which leave the system's out for the UI tests.
                 kaleido::theme::install_fallback_fonts(&cc.egui_ctx);
                 return Ok(Box::new(app));
@@ -65,6 +74,7 @@ fn main() -> Result<()> {
             #[cfg(target_os = "macos")]
             kaleido::reopen::watch(&cc.egui_ctx);
             let mut app = app::App::new(cc);
+            app.set_replacement_request(replacement_request);
             match tray::Tray::new() {
                 Ok(tray) => app.set_tray(tray),
                 Err(err) => tracing::warn!("no tray icon; closing the window will quit: {err}"),

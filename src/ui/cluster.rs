@@ -167,6 +167,9 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::L;
+                    if let Some(id) = option_env!("KALEIDO_BUILD_ID") {
+                        ui.label(item(format!("Build {id}")));
+                    }
                     ui.label(item(format!("v{}", env!("CARGO_PKG_VERSION"))));
                     let mine = forwards.iter().filter(|f| f.cluster_id == view.entry.id).count();
                     if mine > 0 {

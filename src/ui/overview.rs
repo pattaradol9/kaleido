@@ -951,10 +951,10 @@ pub fn forwards(
                     }
                 }
                 _ => {
-                    if let Some(forward) = live {
-                        if super::tool_button(ui, "Open", p).clicked() {
-                            actions.push(Action::OpenUrl(forward.url()));
-                        }
+                    if let Some(forward) = live
+                        && super::tool_button(ui, "Open", p).clicked()
+                    {
+                        actions.push(Action::OpenUrl(forward.url()));
                     }
                     if saved.active {
                         if super::tool_button(ui, "Pause", p).clicked() {

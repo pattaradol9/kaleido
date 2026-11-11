@@ -1276,11 +1276,19 @@ pub fn theme_preview(
 
 /// A centred message for empty or failed states.
 pub fn empty(ui: &mut egui::Ui, title: &str, detail: &str, p: &Palette) {
+    empty_with_icon(ui, title, detail, Icon::Layers, p);
+}
+
+fn empty_with_icon(ui: &mut egui::Ui, title: &str, detail: &str, icon: Icon, p: &Palette) {
     ui.vertical_centered(|ui| {
-        ui.add_space(space::XXL * 2.0);
-        ui.label(RichText::new(title).size(18.0).color(p.muted));
+        ui.add_space((ui.available_height() * 0.28).clamp(space::XXL, 180.0));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
+        icon.paint(ui.painter(), rect.center(), 25.0, p.accent);
+        ui.add_space(space::M);
+        ui.label(RichText::new(title).size(18.0).semibold().color(p.text));
         if !detail.is_empty() {
-            ui.add_space(space::S);
+            ui.add_space(space::XS);
             ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());
         }
     });

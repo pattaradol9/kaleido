@@ -122,6 +122,36 @@ fn build(conn: &Connection, key: &str, view: &ClusterView, sort: (usize, bool), 
     }
 }
 
+fn access_message(state: &StoreState, key: &str, namespaced: bool, has_cached: bool) -> Option<(&'static str, String)> {
+    let StoreState::AccessDenied {
+        operation,
+        unauthorized,
+        ..
+    } = state
+    else {
+        return None;
+    };
+    let scope = if namespaced { " cluster-wide" } else { "" };
+    let (title, mut message) = if *unauthorized {
+        (
+            "Authentication required",
+            format!("Kubernetes did not authenticate the request to {operation} {key}{scope}. Check your credentials."),
+        )
+    } else {
+        (
+            "Access denied",
+            format!("You do not have permission to {operation} {key}{scope}. Ask a cluster administrator for access."),
+        )
+    };
+    if namespaced && !*unauthorized {
+        message.push_str(" Access within individual namespaces may differ.");
+    }
+    if has_cached {
+        message.push_str(" Previously received data may be stale.");
+    }
+    Some((title, message))
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     view: &mut ClusterView,
@@ -212,6 +242,23 @@ pub fn show(
         squeezed += 1;
     }
 
+    if let Some((title, message)) = access_message(
+        &state,
+        key,
+        conn.resource(key).is_some_and(|i| i.namespaced),
+        cache.total > 0,
+    ) {
+        if cache.rows.is_empty() {
+            super::empty(ui, title, &message, p);
+            return;
+        }
+        if let StoreState::AccessDenied { detail, .. } = &state {
+            ui.label(RichText::new(format!("{title}: {message}")).color(p.error))
+                .on_hover_text(detail);
+        }
+        ui.add_space(space::S);
+    }
+
     // Toolbar: counts and watch state, or the bulk actions while rows are checked; columns on the right.
     let mut reset_widths = false;
     let can_patch = conn.resource(key).is_some_and(|i| i.can("patch"));
@@ -243,6 +290,10 @@ pub fn show(
                         .on_hover_text(format!(
                             "{err}\nShowing the last received data. Retrying automatically."
                         ));
+                }
+                StoreState::AccessDenied { .. } => {
+                    super::dot(ui, p.error);
+                    ui.label(RichText::new("Access unavailable").color(p.error));
                 }
                 StoreState::Ready => {
                     super::dot(ui, p.ok);
@@ -361,12 +412,18 @@ pub fn show(
     ui.add_space(space::M);
 
     if cache.rows.is_empty() && state != StoreState::Loading {
-        let detail = if view.search.is_empty() {
-            ""
+        let searching = !view.search.trim().is_empty();
+        let detail = if searching {
+            "Try a different search or check the selected namespaces."
         } else {
-            "Nothing matches the search."
+            "There are no items to display in this view."
         };
-        super::empty(ui, "No items", detail, p);
+        let icon = if searching {
+            super::Icon::Search
+        } else {
+            super::Icon::Layers
+        };
+        super::empty_with_icon(ui, "No items", detail, icon, p);
         return;
     }
 
@@ -1338,4 +1395,34 @@ fn running_containers(obj: &DynamicObject) -> Vec<String> {
         .filter(|c| c.pointer("/state/running").is_some())
         .map(|c| util::vstr(c, "/name").to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_list_and_watch_explain_access_without_claiming_empty() {
+        let denied = |operation, unauthorized| StoreState::AccessDenied {
+            operation,
+            unauthorized,
+            detail: String::new(),
+        };
+        let (title, message) = access_message(&denied("list", false), "Secret", true, false).unwrap();
+        assert_eq!(title, "Access denied");
+        assert!(message.contains("permission to list Secret cluster-wide"));
+        assert!(message.contains("Access within individual namespaces may differ"));
+        assert!(!message.contains("stale"));
+        assert!(!message.contains("No items"));
+        assert!(!message.contains("retrying"));
+
+        let (_, message) = access_message(&denied("watch", false), "Secret", true, true).unwrap();
+        assert!(message.contains("permission to watch Secret"));
+        assert!(message.contains("stale"));
+        let (title, message) = access_message(&denied("list", true), "Node", false, false).unwrap();
+        assert_eq!(title, "Authentication required");
+        assert!(!message.contains("all namespaces"));
+        assert!(access_message(&StoreState::Error("temporary".into()), "Secret", true, false).is_none());
+        assert!(access_message(&StoreState::Ready, "Secret", true, false).is_none());
+    }
 }

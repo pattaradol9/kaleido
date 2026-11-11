@@ -286,9 +286,13 @@ fn cluster_menus(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         changed |= setting(ui, p, "Istio", "Upgrade tools and Istio resources", |ui| {
             super::checkbox(ui, &mut app.settings.show_istio_menu, "", p).changed()
         });
-        changed |= setting(ui, p, "Cert Manager", "Certificates, issuers and ACME resources", |ui| {
-            super::checkbox(ui, &mut app.settings.show_cert_manager_menu, "", p).changed()
-        });
+        changed |= setting(
+            ui,
+            p,
+            "Cert Manager",
+            "Certificates, issuers and ACME resources",
+            |ui| super::checkbox(ui, &mut app.settings.show_cert_manager_menu, "", p).changed(),
+        );
     });
     changed
 }

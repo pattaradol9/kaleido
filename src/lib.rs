@@ -4,6 +4,7 @@ pub mod app;
 pub mod app_menu;
 pub mod catalog;
 pub mod demo;
+pub mod dev_instance;
 pub mod display;
 pub mod icons;
 pub mod k8s;

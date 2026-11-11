@@ -898,7 +898,7 @@ pub fn show(
                 view.smart_form = None;
                 return;
             }
-            Err(err) => form.error = Some(format!("{err:#}")),
+            Err(err) => form.error = Some(crate::app::operation_error(&err)),
         }
     }
     if let Some(result) = task::poll(&mut form.saving) {
