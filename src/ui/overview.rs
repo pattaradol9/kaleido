@@ -859,17 +859,43 @@ fn health_label(key: &str, h: Health) -> &'static str {
     }
 }
 
-pub fn forwards(ui: &mut egui::Ui, cluster_id: &str, forwards: &[Forward], p: &Palette, actions: &mut Vec<Action>) {
-    let mine: Vec<(usize, &Forward)> = forwards
+pub fn forwards(
+    ui: &mut egui::Ui,
+    cluster_id: &str,
+    forwards: &[Forward],
+    saved: &[crate::settings::SavedForward],
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let mut rows: Vec<(crate::settings::SavedForward, Option<&Forward>)> = saved
         .iter()
-        .enumerate()
-        .filter(|(_, f)| f.cluster_id == cluster_id)
+        .map(|saved| {
+            let live = forwards
+                .iter()
+                .find(|f| f.cluster_id == cluster_id && f.local_port == saved.local_port);
+            (saved.clone(), live)
+        })
         .collect();
-    if mine.is_empty() {
+    for live in forwards.iter().filter(|f| f.cluster_id == cluster_id) {
+        if !rows.iter().any(|(saved, _)| saved.local_port == live.local_port) {
+            rows.push((
+                crate::settings::SavedForward {
+                    target: live.target,
+                    namespace: live.namespace.clone(),
+                    name: live.name.clone(),
+                    remote_port: live.remote_port,
+                    local_port: live.local_port,
+                    active: true,
+                },
+                Some(live),
+            ));
+        }
+    }
+    if rows.is_empty() {
         super::empty(
             ui,
             "No port forwards",
-            "Start one from a pod or service: open its details and choose Forward on a port.",
+            "Start one from a pod or service: open its details and choose Forward on a port. Paused forwards stay here until you delete them.",
             p,
         );
         return;
@@ -881,48 +907,64 @@ pub fn forwards(ui: &mut egui::Ui, cluster_id: &str, forwards: &[Forward], p: &P
         ("Pod Port", Some(90.0)),
         ("Local Port", Some(100.0)),
         ("Status", Some(200.0)),
-        ("", Some(220.0)),
+        ("", Some(280.0)),
     ];
     super::card(ui, p, |ui| {
-        super::data_table(ui, "forwards", &headers, mine.len(), p, |ui, row, column| {
-            let (i, f) = mine[row];
-            let key = if f.target == Target::Pod { "Pod" } else { "Service" };
+        super::data_table(ui, "forwards", &headers, rows.len(), p, |ui, row, column| {
+            let (saved, live) = &rows[row];
+            let key = if saved.target == Target::Pod { "Pod" } else { "Service" };
             match column {
                 0 => {
-                    if super::link(ui, &f.name, p) {
-                        actions.push(Action::Select(ObjRef::new(key, &f.namespace, &f.name)));
+                    if super::link(ui, &saved.name, p) {
+                        actions.push(Action::Select(ObjRef::new(key, &saved.namespace, &saved.name)));
                     }
                 }
                 1 => {
-                    ui.label(RichText::new(&f.namespace).color(p.muted));
+                    ui.label(RichText::new(&saved.namespace).color(p.muted));
                 }
                 2 => {
                     ui.label(key.to_lowercase());
                 }
                 3 => {
-                    ui.label(f.remote_port.to_string());
+                    ui.label(saved.remote_port.to_string());
                 }
                 4 => {
-                    ui.label(f.local_port.to_string());
+                    ui.label(saved.local_port.to_string());
                 }
-                5 => match f.state() {
-                    ForwardState::Active => {
-                        let text = format!("Active · {} connections", f.connections.lock().unwrap());
-                        super::pill(ui, &text, p.ok, p);
+                5 => {
+                    if !saved.active {
+                        super::pill(ui, "Inactive", p.muted, p);
+                    } else if let Some(forward) = live {
+                        match forward.state() {
+                            ForwardState::Active => {
+                                let text = format!("Listening · {} open", forward.connections.lock().unwrap());
+                                super::pill(ui, &text, p.ok, p).on_hover_text(
+                                    "The local port is listening. This does not check that the target pod is still reachable.",
+                                );
+                            }
+                            ForwardState::Error(e) => {
+                                super::pill(ui, "Error", p.error, p).on_hover_text(e);
+                            }
+                        }
+                    } else {
+                        super::pill(ui, "Starting…", p.warning, p);
                     }
-                    ForwardState::Error(e) => {
-                        super::pill(ui, "Error", p.error, p).on_hover_text(e);
-                    }
-                },
+                }
                 _ => {
-                    if super::tool_button(ui, "Open", p).clicked() {
-                        actions.push(Action::OpenUrl(f.url()));
+                    if let Some(forward) = live {
+                        if super::tool_button(ui, "Open", p).clicked() {
+                            actions.push(Action::OpenUrl(forward.url()));
+                        }
                     }
-                    if super::tool_button(ui, "Copy URL", p).clicked() {
-                        ui.ctx().copy_text(f.url());
+                    if saved.active {
+                        if super::tool_button(ui, "Pause", p).clicked() {
+                            actions.push(Action::PauseForward(cluster_id.to_string(), saved.local_port));
+                        }
+                    } else if super::tool_button(ui, "Resume", p).clicked() {
+                        actions.push(Action::ResumeForward(cluster_id.to_string(), saved.clone()));
                     }
-                    if super::tool_button(ui, "Stop", p).clicked() {
-                        actions.push(Action::StopForward(i));
+                    if super::tool_button(ui, "Delete", p).clicked() {
+                        actions.push(Action::DeleteForward(cluster_id.to_string(), saved.local_port));
                     }
                 }
             }

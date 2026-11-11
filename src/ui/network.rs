@@ -79,6 +79,8 @@ pub struct NetworkState {
     rec_pick: Option<Task<Option<PathBuf>>>,
     rec_start: Option<Task<Recording>>,
     capture: Option<Capture>,
+    /// Last capture's rows remain visible after its live session is paused.
+    feed: Option<Arc<std::sync::Mutex<observe::Feed>>>,
     /// Edits in the install form; `None` until the user changes them.
     image: Option<String>,
     keep_credentials: bool,
@@ -125,9 +127,11 @@ pub struct NetworkState {
 impl NetworkState {
     /// A page that knows the agent's status and has fetched nothing, for demo mode and tests.
     pub fn fixed(status: Status, capture: Option<Capture>) -> Self {
+        let feed = capture.as_ref().map(|capture| capture.feed.clone());
         Self {
             status: Some(Ok(status)),
             capture,
+            feed,
             fixed: true,
             ..Default::default()
         }
@@ -140,10 +144,7 @@ impl NetworkState {
 
     /// The capture state visible to local MCP clients.
     pub fn mcp_status(&self) -> serde_json::Value {
-        let rows = self
-            .capture
-            .as_ref()
-            .map(|capture| capture.feed.lock().unwrap().rows.len());
+        let rows = self.feed.as_ref().map(|feed| feed.lock().unwrap().rows.len());
         let installed = self
             .status
             .as_ref()
@@ -239,6 +240,7 @@ impl NetworkState {
     pub fn capture_scope(&mut self, scope: Scope) {
         self.scope = Some(scope);
         self.capture = None;
+        self.feed = None;
         self.starting = None;
         self.shown = None;
         self.selected = None;
@@ -431,7 +433,7 @@ pub fn show(
     ui.add_space(space::M - ui.spacing().item_spacing.y);
     session_line(ui, state, &ctx, p);
 
-    let Some(capture) = &state.capture else {
+    let Some(feed) = &state.feed else {
         super::empty(
             ui,
             "Capture is off",
@@ -453,7 +455,7 @@ pub fn show(
     let resolver = state.resolver.as_ref().map(|(_, r)| r);
 
     let (key, nodes, notes, total, lagged) = {
-        let feed = capture.feed.lock().unwrap();
+        let feed = feed.lock().unwrap();
         (
             FilterKey {
                 feed: feed.revision,
@@ -479,7 +481,7 @@ pub fn show(
     };
     let rebuilt = state.shown.as_ref().is_none_or(|(k, _)| *k != key);
     if rebuilt {
-        let feed = capture.feed.lock().unwrap();
+        let feed = feed.lock().unwrap();
         let rows: Vec<Arc<Traffic>> = feed
             .rows
             .iter()
@@ -628,7 +630,7 @@ const CHIPS: [(&str, &str); 9] = [
 ];
 
 /// Queries the syntax help offers to try: what it finds, and the query.
-const EXAMPLES: [(&str, &str); 10] = [
+const EXAMPLES: [(&str, &str); 11] = [
     ("Failed calls", "error:true"),
     ("Server errors from one service", "status:5xx dst:payments"),
     ("Slow calls", "latency:>500ms"),
@@ -639,6 +641,7 @@ const EXAMPLES: [(&str, &str); 10] = [
     ("JSON that mentions an id", "res.body:order_id"),
     ("Slow queries on a table", "sql:*orders* latency:>100ms"),
     ("gRPC failures in the last minute", "proto:grpc grpc:>0 age:<1m"),
+    ("Traffic to a service", "service:checkout"),
 ];
 
 /// Adds a term to the end of a query.
@@ -694,6 +697,20 @@ fn dynamic_values(
         match field {
             Field::Src => add(&mut out, &mut seen, label(resolver, t, true).0),
             Field::Dst => add(&mut out, &mut seen, label(resolver, t, false).0),
+            Field::Service => {
+                for client in [true, false] {
+                    if let Some(named) = resolver.and_then(|r| r.named_end(t, client))
+                        && named.kind.eq_ignore_ascii_case("service")
+                    {
+                        let name = if named.namespace.is_empty() {
+                            named.name
+                        } else {
+                            format!("{}/{}", named.namespace, named.name)
+                        };
+                        add(&mut out, &mut seen, name);
+                    }
+                }
+            }
             Field::Ns | Field::SrcNs | Field::DstNs => {
                 for (client, wanted) in [(true, field != Field::DstNs), (false, field != Field::SrcNs)] {
                     if wanted && let Some(n) = resolver.and_then(|r| r.named_end(t, client)) {
@@ -750,7 +767,7 @@ fn query_field(
                         escape: completion_open,
                     })
                     .font(egui::TextStyle::Monospace)
-                    .hint_text(RichText::new("Query the traffic… e.g. status:5xx dst:checkout").color(p.muted))
+                    .hint_text(RichText::new("Query the traffic… e.g. status:5xx service:checkout").color(p.muted))
                     .frame(egui::Frame::NONE)
                     .desired_width((ui.available_width() - clear).max(40.0))
                     .show(ui);
@@ -775,7 +792,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
     let ctx = ui.ctx().clone();
     let id = egui::Id::new("traffic-query");
     let resolver = state.resolver.take();
-    let feed = state.capture.as_ref().map(|c| c.feed.clone());
+    let feed = state.feed.clone();
 
     // What to suggest follows the text and the caret as the last frame left them. Clicking a
     // suggestion takes the focus off the field before the click lands, so the list also stays
@@ -1096,7 +1113,12 @@ fn poll(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Connection>, a
                 "No agent is ready yet. Give the pods a moment to start, then try again.".into(),
                 true,
             )),
-            Ok((pods, ips)) => state.capture = Some(Capture::start(conn.clone(), pods, ips, ctx.clone())),
+            Ok((pods, ips)) => {
+                let capture = Capture::start(conn.clone(), pods, ips, ctx.clone());
+                state.feed = Some(capture.feed.clone());
+                state.capture = Some(capture);
+                state.shown = None;
+            }
             Err(err) => actions.push(Action::Toast(format!("Couldn't start the capture: {err:#}"), true)),
         }
     }
@@ -1409,25 +1431,30 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
                 }
             }
 
-            if let Some(capture) = &state.capture
+            if let Some(feed) = &state.feed
                 && super::tool_button(ui, "Clear", p).clicked()
             {
-                capture.feed.lock().unwrap().clear();
+                feed.lock().unwrap().clear();
                 state.selected = None;
+                state.shown = None;
             }
 
             if state.capture.is_some() {
                 if ui
-                    .add(super::Button::new("Stop capture", p).icon(super::Icon::Close))
+                    .add(super::Button::new("Pause capture", p).icon(super::Icon::Close))
                     .clicked()
                 {
                     state.capture = None;
-                    state.selected = None;
-                    state.shown = None;
                 }
             } else {
                 let starting = state.starting.is_some();
-                let label = if starting { "Starting…" } else { "Start capture" };
+                let label = if starting {
+                    "Starting…"
+                } else if state.feed.is_some() {
+                    "Resume capture"
+                } else {
+                    "Start capture"
+                };
                 if ui
                     .add_enabled(
                         !starting && status.ready > 0,

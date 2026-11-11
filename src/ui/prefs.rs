@@ -16,6 +16,7 @@ enum Section {
     Appearance,
     Terminal,
     Logs,
+    ClusterMenus,
     Helm,
     Traffic,
     Mcp,
@@ -26,10 +27,11 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 10] = [
+    const ALL: [Section; 11] = [
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
+        Section::ClusterMenus,
         Section::Helm,
         Section::Traffic,
         Section::Mcp,
@@ -44,6 +46,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Terminal => "Terminal",
             Section::Logs => "Logs",
+            Section::ClusterMenus => "Cluster menus",
             Section::Helm => "Helm",
             Section::Traffic => "Traffic",
             Section::Mcp => "MCP",
@@ -61,6 +64,7 @@ impl Section {
             }
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
+            Section::ClusterMenus => "Choose which Kubernetes add-on menus appear in each cluster's sidebar.",
             Section::Helm => {
                 "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions. Kaleido finds istioctl by itself, and can install it."
             }
@@ -133,6 +137,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::Appearance => changed |= appearance(ui, app, actions, &p),
                     Section::Terminal => changed |= terminal(ui, app, &p),
                     Section::Logs => changed |= logs(ui, app, &p),
+                    Section::ClusterMenus => changed |= cluster_menus(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
                     Section::Traffic => changed |= traffic(ui, app, &p),
                     Section::Mcp => mcp(ui, app, &p, actions),
@@ -270,6 +275,22 @@ fn fact(ui: &mut egui::Ui, p: &Palette, label: &str, hint: &str, value: impl Int
         ui.label(RichText::new(value).monospace());
         false
     });
+}
+
+fn cluster_menus(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let mut changed = false;
+    group(ui, p, "Kubernetes add-ons", |ui| {
+        changed |= setting(ui, p, "Helm", "Charts and releases", |ui| {
+            super::checkbox(ui, &mut app.settings.show_helm_menu, "", p).changed()
+        });
+        changed |= setting(ui, p, "Istio", "Upgrade tools and Istio resources", |ui| {
+            super::checkbox(ui, &mut app.settings.show_istio_menu, "", p).changed()
+        });
+        changed |= setting(ui, p, "Cert Manager", "Certificates, issuers and ACME resources", |ui| {
+            super::checkbox(ui, &mut app.settings.show_cert_manager_menu, "", p).changed()
+        });
+    });
+    changed
 }
 
 fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {

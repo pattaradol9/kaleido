@@ -12,7 +12,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::conn::Connection;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Target {
     Pod,
     Service,
@@ -131,11 +132,12 @@ async fn accept_loop(
             }
         };
         *connections.lock().unwrap() += 1;
-        let (conn, namespace, name, state, ctx) = (
+        let (conn, namespace, name, state, connections, ctx) = (
             conn.clone(),
             namespace.clone(),
             name.clone(),
             state.clone(),
+            connections.clone(),
             ctx.clone(),
         );
         transfers.spawn(async move {
@@ -150,16 +152,14 @@ async fn accept_loop(
                 anyhow::Ok(())
             }
             .await;
+            {
+                let mut count = connections.lock().unwrap();
+                *count = count.saturating_sub(1);
+            }
             let mut s = state.lock().unwrap();
             match result {
                 Ok(()) => *s = ForwardState::Active,
-                Err(err) => {
-                    // A client hanging up mid-transfer is routine, not a broken forward.
-                    let text = err.to_string();
-                    if !text.contains("reset by peer") && !text.contains("Broken pipe") {
-                        *s = ForwardState::Error(text);
-                    }
-                }
+                Err(err) => *s = ForwardState::Error(err.to_string()),
             }
             ctx.request_repaint();
         });

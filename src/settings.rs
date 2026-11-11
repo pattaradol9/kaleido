@@ -20,6 +20,8 @@ pub struct Settings {
     pub cluster_names: BTreeMap<String, String>,
     /// Avatar colour or uploaded picture per cluster id.
     pub cluster_icons: BTreeMap<String, ClusterIcon>,
+    /// Port forwards to restore when their cluster reconnects.
+    pub port_forwards: BTreeMap<String, Vec<SavedForward>>,
     /// How the catalog lists clusters.
     pub catalog_layout: CatalogLayout,
     /// Colour theme id from [`crate::theme::THEMES`].
@@ -43,11 +45,36 @@ pub struct Settings {
     /// Path to the istioctl binary; empty means `istioctl` from `PATH`. Upgrades need the istioctl
     /// of the version being installed, so this is the one to change before an upgrade.
     pub istioctl_path: String,
+    /// Whether add-on sections are shown in each cluster's sidebar.
+    #[serde(default = "enabled_by_default")]
+    pub show_helm_menu: bool,
+    #[serde(default = "enabled_by_default")]
+    pub show_istio_menu: bool,
+    #[serde(default = "enabled_by_default")]
+    pub show_cert_manager_menu: bool,
     /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
     pub observe_image: String,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
     pub read_only: bool,
+}
+
+fn enabled_by_default() -> bool { true }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedForward {
+    pub target: crate::k8s::portforward::Target,
+    pub namespace: String,
+    pub name: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    /// Whether Kaleido should run this forward now and restore it on reconnect.
+    #[serde(default = "forward_active_by_default")]
+    pub active: bool,
+}
+
+fn forward_active_by_default() -> bool {
+    true
 }
 
 /// How a cluster's avatar looks. Both parts are optional: without them the avatar is the default
@@ -78,6 +105,7 @@ impl Default for Settings {
             favorite_namespaces: BTreeMap::new(),
             cluster_names: BTreeMap::new(),
             cluster_icons: BTreeMap::new(),
+            port_forwards: BTreeMap::new(),
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
             font_size: DEFAULT_FONT_SIZE,
@@ -91,6 +119,9 @@ impl Default for Settings {
             shell: String::new(),
             helm_path: String::new(),
             istioctl_path: String::new(),
+            show_helm_menu: true,
+            show_istio_menu: true,
+            show_cert_manager_menu: true,
             observe_image: String::new(),
             read_only: false,
         }

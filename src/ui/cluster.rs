@@ -91,7 +91,18 @@ pub fn show(
             Page::ClusterOverview => super::overview::cluster(ui, view, &conn, p, actions),
             Page::WorkloadsOverview => super::overview::workloads(ui, view, &conn, p, actions),
             Page::Kind(key) => super::list::show(ui, view, &conn, &key, p, actions),
-            Page::PortForwards => super::overview::forwards(ui, &view.entry.id, forwards, p, actions),
+            Page::PortForwards => super::overview::forwards(
+                ui,
+                &view.entry.id,
+                forwards,
+                settings
+                    .port_forwards
+                    .get(&view.entry.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                p,
+                actions,
+            ),
             Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
@@ -198,9 +209,15 @@ struct NavSection {
     entries: Vec<(String, Page)>,
 }
 
-fn nav_sections(conn: &Connection) -> Vec<NavSection> {
+fn nav_sections(conn: &Connection, settings: &Settings) -> Vec<NavSection> {
     kinds::sidebar()
         .into_iter()
+        .filter(|section| match section.title {
+            "Helm" => settings.show_helm_menu,
+            "Istio" => settings.show_istio_menu,
+            "Cert Manager" => settings.show_cert_manager_menu,
+            _ => true,
+        })
         .map(|section| NavSection {
             title: section.title,
             icon: section.icon,
@@ -261,7 +278,7 @@ fn sidebar(
             let submitted = find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(space::M);
 
-            let sections = nav_sections(conn);
+            let sections = nav_sections(conn, settings);
             // The bar sits this far inside the sidebar's edge line, rather than on it.
             super::scroll_to_edge(ui, space::M, |ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
@@ -654,13 +671,29 @@ fn top_bar(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
                     create_menu(ui, narrow, p, actions);
-                    let term = if narrow { "" } else { "Terminal" };
                     if ui
-                        .add(super::Button::new(term, p).icon(super::Icon::Terminal))
+                        .add(
+                            super::Button::new("", p)
+                                .icon(super::Icon::Terminal)
+                                .name("Terminal")
+                                .min_width(TOP_ACTION_WIDTH),
+                        )
                         .on_hover_text("Open a terminal with this cluster's kubeconfig")
                         .clicked()
                     {
                         actions.push(Action::OpenTerminal);
+                    }
+                    if ui
+                        .add(
+                            super::Button::new("", p)
+                                .icon(super::Icon::Network)
+                                .name("Port Forwarding")
+                                .min_width(TOP_ACTION_WIDTH),
+                        )
+                        .on_hover_text("Open Network → Port Forwarding")
+                        .clicked()
+                    {
+                        actions.push(Action::Navigate(Page::PortForwards));
                     }
                     // Right to left, so this sits just left of Terminal. It appears only when there is an
                     // update to take, and opens About, where the update is installed.
@@ -689,14 +722,14 @@ fn top_bar(
 }
 
 /// The top bar's Create button, which opens a menu of the two ways to make a resource.
-fn create_menu(ui: &mut egui::Ui, narrow: bool, p: &Palette, actions: &mut Vec<Action>) {
-    let label = if narrow { "" } else { "Create" };
+fn create_menu(ui: &mut egui::Ui, _narrow: bool, p: &Palette, actions: &mut Vec<Action>) {
     let button = ui.add(
-        super::Button::new(label, p)
+        super::Button::new("", p)
             .primary()
             .icon(super::Icon::Plus)
             .chevron()
-            .name("Create"),
+            .name("Create")
+            .min_width(TOP_ACTION_WIDTH),
     );
     egui::Popup::menu(&button)
         .align(egui::RectAlign::BOTTOM_END)
@@ -731,6 +764,7 @@ fn create_menu(ui: &mut egui::Ui, narrow: bool, p: &Palette, actions: &mut Vec<A
 }
 
 const CREATE_MENU_WIDTH: f32 = 290.0;
+const TOP_ACTION_WIDTH: f32 = 52.0;
 
 /// A menu row with an icon, a title and a line on what it does.
 fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str, p: &Palette) -> egui::Response {

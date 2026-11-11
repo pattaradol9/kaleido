@@ -96,6 +96,7 @@ pub enum Field {
     User,
     Src,
     Dst,
+    Service,
     Ns,
     SrcNs,
     DstNs,
@@ -225,6 +226,7 @@ pub const FIELDS: &[FieldInfo] = &[
         "Callee: name, namespace/name, workload or address",
         &[],
     ),
+    info(Field::Service, "service", &["svc"], "Name of either Kubernetes Service", &[]),
     info(Field::Ns, "ns", &["namespace"], "Namespace of either end", &[]),
     info(Field::SrcNs, "src.ns", &[], "Namespace of the caller", &[]),
     info(Field::DstNs, "dst.ns", &[], "Namespace of the callee", &[]),
@@ -684,6 +686,7 @@ impl Parser {
             Field::Text
                 | Field::Src
                 | Field::Dst
+                | Field::Service
                 | Field::Ns
                 | Field::SrcNs
                 | Field::DstNs
@@ -1074,6 +1077,17 @@ fn texts<'a>(field: Field, row: &'a Row) -> Vec<Cow<'a, str>> {
         })],
         (Field::Src, _) => row.src.names(),
         (Field::Dst, _) => row.dst.names(),
+        (Field::Service, _) => [&row.src, &row.dst]
+            .into_iter()
+            .filter(|end| end.kind.eq_ignore_ascii_case("service"))
+            .flat_map(|end| {
+                let mut names = vec![b(end.name.as_str())];
+                if !end.namespace.is_empty() {
+                    names.push(Cow::Owned(format!("{}/{}", end.namespace, end.name)));
+                }
+                names
+            })
+            .collect(),
         (Field::Ns, _) => [&row.src.namespace, &row.dst.namespace]
             .into_iter()
             .filter(|n| !n.is_empty())
@@ -1271,7 +1285,7 @@ pub fn suggest(text: &str, caret: usize, dynamic: &dyn Fn(Field) -> Vec<String>)
 /// Values such as `>=500` and `content-type=` are typed as they are; names with odd characters are quoted.
 fn quote_value(field: Field, v: &str) -> String {
     match field {
-        Field::Src | Field::Dst | Field::Ns | Field::SrcNs | Field::DstNs | Field::Node => quote(v),
+        Field::Src | Field::Dst | Field::Service | Field::Ns | Field::SrcNs | Field::DstNs | Field::Node => quote(v),
         _ => v.to_string(),
     }
 }

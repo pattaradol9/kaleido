@@ -799,7 +799,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Start a localhost pod port forward after confirmation; stop it from Kaleido's Port Forwarding page"
+        description = "Start a localhost pod port forward after confirmation; pause or delete it from Kaleido's Port Forwarding page"
     )]
     async fn kaleido_port_forward(&self, Parameters(req): Parameters<ForwardRequest>) -> CallToolResult {
         result(self.request_mutation("kaleido_port_forward", &req.cluster, json!({"kind":"Pod","namespace":req.namespace,"name":req.pod,"remote_port":req.remote_port,"local_port":req.local_port.unwrap_or(0)})).await)

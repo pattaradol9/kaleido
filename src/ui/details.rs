@@ -427,7 +427,7 @@ fn header(
 }
 
 /// The Service's forwarding in the header's buttons: one button for one port, a menu for several,
-/// and the local address with a Stop button while a forward runs.
+/// and the local address with a Pause button while a forward runs.
 fn service_forward(
     ui: &mut egui::Ui,
     conn: &Connection,
@@ -462,7 +462,7 @@ fn service_forward(
                 && f.name == target.name
         })
         .collect();
-    for (i, f) in &running {
+    for (_, f) in &running {
         let url = f.url();
         if ui
             .add(
@@ -475,11 +475,11 @@ fn service_forward(
         {
             actions.push(Action::OpenUrl(url));
         }
-        if super::tool_button(ui, "Stop", p)
-            .on_hover_text("Stop forwarding")
+        if super::tool_button(ui, "Pause", p)
+            .on_hover_text("Pause forwarding; resume it from Port Forwarding")
             .clicked()
         {
-            actions.push(Action::StopForward(*i));
+            actions.push(Action::PauseForward(f.cluster_id.clone(), f.local_port));
         }
     }
     let free: Vec<&(u16, String)> = ports
@@ -1437,8 +1437,11 @@ fn forward_button(
             if link(ui, &url, p) {
                 actions.push(Action::OpenUrl(url));
             }
-            if super::small_button(ui, "Stop", p).clicked() {
-                actions.push(Action::StopForward(i));
+            if super::small_button(ui, "Pause", p).clicked() {
+                actions.push(Action::PauseForward(
+                    forwards[i].cluster_id.clone(),
+                    forwards[i].local_port,
+                ));
             }
         }
         None => {
