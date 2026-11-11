@@ -42,6 +42,16 @@ pub async fn patch(conn: Arc<Connection>, key: String, namespace: String, name: 
     Ok(())
 }
 
+/// Server-side apply with the same reviewed object used for the dry run and the write.
+pub async fn apply(conn: Arc<Connection>, key: String, namespace: String, name: String, object: Value) -> Result<()> {
+    let api = api(&conn, &key, &namespace)?;
+    let params = PatchParams::apply("kaleido-mcp");
+    api.patch(&name, &params.clone().dry_run(), &Patch::Apply(object.clone()))
+        .await?;
+    api.patch(&name, &params, &Patch::Apply(object)).await?;
+    Ok(())
+}
+
 pub async fn scale(conn: Arc<Connection>, key: String, namespace: String, name: String, replicas: i64) -> Result<()> {
     merge_patch(&conn, &key, &namespace, &name, json!({"spec": {"replicas": replicas}})).await
 }
@@ -300,4 +310,51 @@ mod tests {
             format!("{}-manual-99999", "a".repeat(49))
         );
     }
+}
+
+/// A bounded, non-interactive exec. Approval happens in the application before this is called.
+pub async fn mcp_exec(
+    conn: Arc<Connection>,
+    namespace: String,
+    name: String,
+    container: Option<String>,
+    command: Vec<String>,
+) -> Result<Value> {
+    use tokio::io::AsyncReadExt;
+    let pods: Api<Pod> = Api::namespaced(conn.client.clone(), &namespace);
+    let params = kube::api::AttachParams {
+        container,
+        ..Default::default()
+    };
+    let mut process =
+        tokio::time::timeout(std::time::Duration::from_secs(15), pods.exec(&name, command, &params)).await??;
+    let stdout = process.stdout().context("exec stdout unavailable")?;
+    let stderr = process.stderr().context("exec stderr unavailable")?;
+    let status = process.take_status().context("exec status unavailable")?;
+    let read = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdout = stdout.take(100_001);
+        let mut stderr = stderr.take(100_001);
+        let (a, b, status) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), status);
+        a?;
+        b?;
+        Ok::<_, anyhow::Error>((out, err, status))
+    };
+    let (out, err, status) = match tokio::time::timeout(std::time::Duration::from_secs(30), read).await {
+        Ok(result) => result?,
+        Err(_) => {
+            process.abort();
+            bail!("exec timed out; remote process may continue");
+        }
+    };
+    let truncated = out.len() > 100_000 || err.len() > 100_000;
+    if truncated {
+        process.abort();
+    } else {
+        process.join().await?;
+    }
+    Ok(
+        json!({"stdout":String::from_utf8_lossy(&out[..out.len().min(100_000)]),"stderr":String::from_utf8_lossy(&err[..err.len().min(100_000)]),"status":status,"truncated":truncated}),
+    )
 }

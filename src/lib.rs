@@ -7,6 +7,7 @@ pub mod demo;
 pub mod display;
 pub mod icons;
 pub mod k8s;
+pub mod mcp;
 #[cfg(target_os = "macos")]
 pub mod reopen;
 pub mod settings;

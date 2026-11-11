@@ -11,6 +11,13 @@ fn main() -> Result<()> {
     // Before the runtime starts any thread: Finder-launched apps lack the shell's PATH.
     shell_env::import_login_path();
 
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("mcp") {
+        tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        return runtime.block_on(kaleido::mcp::run(args));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "kaleido=info,kube=warn".into()),

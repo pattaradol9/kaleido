@@ -18,6 +18,7 @@ enum Section {
     Logs,
     Helm,
     Traffic,
+    Mcp,
     Kubeconfig,
     Clusters,
     Resources,
@@ -25,12 +26,13 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    const ALL: [Section; 10] = [
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
         Section::Helm,
         Section::Traffic,
+        Section::Mcp,
         Section::Kubeconfig,
         Section::Clusters,
         Section::Resources,
@@ -44,6 +46,7 @@ impl Section {
             Section::Logs => "Logs",
             Section::Helm => "Helm",
             Section::Traffic => "Traffic",
+            Section::Mcp => "MCP",
             Section::Kubeconfig => "Kubeconfig sources",
             Section::Clusters => "Cluster names",
             Section::Resources => "Resource usage",
@@ -62,6 +65,7 @@ impl Section {
                 "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions. Kaleido finds istioctl by itself, and can install it."
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
+            Section::Mcp => "Control which clusters AI clients may access through Kaleido.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
             Section::Clusters => "Names shown in place of the context name. Clear a name to go back to the context.",
             Section::Resources => {
@@ -131,6 +135,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::Logs => changed |= logs(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
                     Section::Traffic => changed |= traffic(ui, app, &p),
+                    Section::Mcp => mcp(ui, app, &p, actions),
                     Section::Kubeconfig => changed |= kubeconfig(ui, app, actions, &p),
                     Section::Clusters => changed |= clusters(ui, app, &p),
                     Section::Resources => resources(ui, app, &p),
@@ -584,6 +589,481 @@ fn kubeconfig(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
         }
     });
     changed
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpTab {
+    Access,
+    Permissions,
+    Capabilities,
+    Activity,
+}
+
+fn mcp(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>) {
+    if let Some(result) = crate::task::poll(&mut app.mcp_install) {
+        match result {
+            Ok(message) => actions.push(Action::Toast(message, false)),
+            Err(error) => actions.push(Action::Toast(format!("Installation failed: {error:#}"), true)),
+        }
+    }
+    let mut policy = if app.settings.read_only {
+        crate::mcp::policy::Policy::default()
+    } else {
+        match crate::mcp::policy::Policy::load() {
+            Ok(policy) => policy,
+            Err(err) => {
+                ui.colored_label(p.error, format!("Cannot read MCP policy: {err:#}"));
+                return;
+            }
+        }
+    };
+    let id = egui::Id::new("prefs-mcp-tab");
+    let mut tab = ui.ctx().data_mut(|data| data.get_temp(id)).unwrap_or(McpTab::Access);
+    ui.horizontal_wrapped(|ui| {
+        for (item, label) in [
+            (McpTab::Access, "Access methods"),
+            (McpTab::Permissions, "Permissions"),
+            (McpTab::Capabilities, "Capabilities"),
+            (McpTab::Activity, "Activity"),
+        ] {
+            if super::tab(ui, label, tab == item, p).clicked() {
+                tab = item;
+            }
+        }
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(id, tab));
+    ui.add_space(space::XL);
+
+    let changed = match tab {
+        McpTab::Access => {
+            mcp_access(ui, app, p);
+            false
+        }
+        McpTab::Permissions => mcp_permissions(ui, app, p, &mut policy),
+        McpTab::Capabilities => mcp_capabilities(ui, p, &mut policy),
+        McpTab::Activity => {
+            mcp_activity(ui, p);
+            false
+        }
+    };
+    if changed
+        && !app.settings.read_only
+        && let Err(err) = policy.save()
+    {
+        ui.colored_label(p.error, format!("Could not save MCP policy: {err:#}"));
+    }
+}
+
+fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
+    let binary = std::env::var("APPIMAGE")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+    group(ui, p, "Local server", |ui| {
+        fact(
+            ui,
+            p,
+            "Version",
+            "The server is included with Kaleido",
+            env!("CARGO_PKG_VERSION"),
+        );
+        if let Some(binary) = &binary {
+            setting(ui, p, "Executable", binary, |ui| {
+                if super::tool_button(ui, "Copy path", p).clicked() {
+                    ui.ctx().copy_text(binary.clone());
+                }
+                false
+            });
+        }
+        setting(
+            ui,
+            p,
+            "Transport",
+            "Clients start the server automatically using stdio.",
+            |ui| {
+                ui.label(RichText::new("Standard input / output").color(p.muted));
+                false
+            },
+        );
+    });
+    if let Some(binary) = binary {
+        let id = egui::Id::new("mcp-client-filter");
+        let mut filter = ui
+            .ctx()
+            .data_mut(|data| data.get_temp::<String>(id))
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Find a client").color(p.muted));
+            ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Search clients"));
+        });
+        ui.ctx().data_mut(|data| data.insert_temp(id, filter.clone()));
+        group(ui, p, "Client configuration", |ui| {
+            for &agent in crate::mcp::install::Client::ALL {
+                let client = agent.name();
+                if !client.to_lowercase().contains(&filter.to_lowercase()) {
+                    continue;
+                }
+                setting(ui, p, client, agent.hint(), |ui| {
+                    if agent.can_install() {
+                        let install = ui.add_enabled(
+                            !app.settings.read_only && app.mcp_install.is_none(),
+                            egui::Button::new("Install"),
+                        );
+                        install.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                install.enabled(),
+                                format!("Install {client}"),
+                            )
+                        });
+                        if install.clicked() {
+                            let executable = binary.clone();
+                            app.mcp_install = Some(crate::task::Task::spawn(ui.ctx(), async move {
+                                crate::mcp::install::install(agent, executable).await
+                            }));
+                        }
+                    }
+                    let response = super::tool_button(ui, "Copy configuration", p);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            format!("Copy {client} configuration"),
+                        )
+                    });
+                    if response.clicked() {
+                        ui.ctx().copy_text(agent.configuration(&binary));
+                    }
+                    false
+                });
+            }
+        });
+    }
+    group(ui, p, "HTTP access", |ui| {
+        setting(
+            ui,
+            p,
+            "Local HTTP server",
+            "Start with kaleido mcp --http. It listens only on this computer.",
+            |_| false,
+        );
+        let details = std::fs::read(Settings::dir().join("mcp-http.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if let Some(details) = details
+            && let (Some(url), Some(token)) = (details["url"].as_str(), details["token"].as_str())
+        {
+            setting(ui, p, "Last reported URL", url, |ui| {
+                if super::tool_button(ui, "Copy URL", p).clicked() {
+                    ui.ctx().copy_text(url.to_owned());
+                }
+                false
+            });
+            setting(ui, p, "Bearer token", "Keep this token private.", |ui| {
+                if super::tool_button(ui, "Copy token", p).clicked() {
+                    ui.ctx().copy_text(token.to_owned());
+                }
+                false
+            });
+        }
+    });
+}
+
+fn mcp_checkbox(ui: &mut egui::Ui, value: &mut bool, visible: &str, label: &str, p: &Palette) -> bool {
+    let response = super::checkbox(ui, value, visible, p);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label));
+    response.changed()
+}
+
+fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate::mcp::policy::Policy) -> bool {
+    use crate::mcp::policy::Mode;
+    let mut changed = false;
+    ui.label(RichText::new("Only the clusters you allow are available to MCP clients.").color(p.muted));
+    ui.add_space(space::L);
+    group(ui, p, "Access mode", |ui| {
+        let (label, hint) = match policy.mode {
+            Mode::ReadOnly => ("Read only", "Clients can inspect the clusters you allow."),
+            Mode::ReadWrite => ("Read and change", "Resource changes require your approval in Kaleido."),
+            Mode::Full => (
+                "Full",
+                "Changes, node maintenance and debugging require your approval in Kaleido.",
+            ),
+        };
+        changed |= setting(ui, p, "Allowed actions", hint, |ui| {
+            let mut selected = false;
+            super::select(ui, label, CONTROL_WIDTH, p, |ui| {
+                for (mode, title) in [
+                    (Mode::ReadOnly, "Read only"),
+                    (Mode::ReadWrite, "Read and change"),
+                    (Mode::Full, "Full (including deletion)"),
+                ] {
+                    if ui.selectable_label(policy.mode == mode, title).clicked() {
+                        policy.mode = mode;
+                        selected = true;
+                        ui.close();
+                    }
+                }
+            });
+            selected
+        });
+    });
+    group(ui, p, "Allowed clusters", |ui| {
+        if app.catalog.clusters.is_empty() {
+            setting(
+                ui,
+                p,
+                "No clusters found",
+                "Add a kubeconfig source to choose clusters.",
+                |_| false,
+            );
+        }
+        for cluster in &app.catalog.clusters {
+            let name = app.settings.cluster_names.get(&cluster.id).unwrap_or(&cluster.context);
+            let hint = if name == &cluster.context {
+                "Kubernetes context"
+            } else {
+                &cluster.context
+            };
+            let mut allowed = policy.allowed_clusters.contains(&cluster.id);
+            if setting(ui, p, name, hint, |ui| {
+                mcp_checkbox(ui, &mut allowed, "", &format!("Allow {name}"), p)
+            }) {
+                if allowed {
+                    policy.allowed_clusters.insert(cluster.id.clone());
+                } else {
+                    policy.allowed_clusters.remove(&cluster.id);
+                }
+                changed = true;
+            }
+        }
+    });
+    group(ui, p, "Namespace restrictions", |ui| {
+        if !app
+            .catalog
+            .clusters
+            .iter()
+            .any(|cluster| policy.allowed_clusters.contains(&cluster.id))
+        {
+            setting(
+                ui,
+                p,
+                "No clusters allowed",
+                "Allow a cluster above to set its namespace scope.",
+                |_| false,
+            );
+        }
+        for cluster in app
+            .catalog
+            .clusters
+            .iter()
+            .filter(|cluster| policy.allowed_clusters.contains(&cluster.id))
+        {
+            let name = app.settings.cluster_names.get(&cluster.id).unwrap_or(&cluster.context);
+            let mut restricted = policy.namespaces.contains_key(&cluster.id);
+            if setting(
+                ui,
+                p,
+                name,
+                if restricted {
+                    "Only the namespaces below are allowed."
+                } else {
+                    "All namespaces are allowed."
+                },
+                |ui| {
+                    mcp_checkbox(
+                        ui,
+                        &mut restricted,
+                        "Restrict",
+                        &format!("Restrict {name} to selected namespaces"),
+                        p,
+                    )
+                },
+            ) {
+                if restricted {
+                    policy.namespaces.insert(cluster.id.clone(), Default::default());
+                } else {
+                    policy.namespaces.remove(&cluster.id);
+                }
+                changed = true;
+            }
+            if let Some(namespaces) = policy.namespaces.get_mut(&cluster.id) {
+                let id = ui.id().with(("namespaces-draft", &cluster.id));
+                let mut draft = ui
+                    .data_mut(|data| data.get_temp::<String>(id))
+                    .unwrap_or_else(|| namespaces.iter().cloned().collect::<Vec<_>>().join(", "));
+                changed |= setting(
+                    ui,
+                    p,
+                    "Allowed namespaces",
+                    "Separate names with commas. An empty list denies all namespaces.",
+                    |ui| {
+                        let apply = super::tool_button(ui, "Apply", p).clicked();
+                        super::text_field(ui, &mut draft, "shop, payments", 175.0);
+                        if apply {
+                            *namespaces = draft
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                        }
+                        apply
+                    },
+                );
+                ui.data_mut(|data| data.insert_temp(id, draft));
+            }
+        }
+    });
+    group(ui, p, "Sensitive data", |ui| {
+        changed |= setting(
+            ui,
+            p,
+            "Reveal secrets",
+            "Show Secret values and authorization or cookie headers to clients.",
+            |ui| mcp_checkbox(ui, &mut policy.reveal_secrets, "", "Reveal secrets", p),
+        );
+        setting(
+            ui,
+            p,
+            "Other sensitive data",
+            "Helm values, manifests, logs and traffic bodies may contain secrets.",
+            |_| false,
+        );
+    });
+    changed
+}
+
+fn mcp_capabilities(ui: &mut egui::Ui, p: &Palette, policy: &mut crate::mcp::policy::Policy) -> bool {
+    let mut changed = false;
+    let groups: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Clusters and resources",
+            &[
+                ("kaleido_list_clusters", "List clusters"),
+                ("kaleido_list_kinds", "List resource kinds"),
+                ("kaleido_list_resources", "List resources"),
+                ("kaleido_get_resource", "Read a resource"),
+                ("kaleido_get_events", "Read events"),
+                ("kaleido_get_logs", "Read pod logs"),
+                ("kaleido_get_pod_logs", "Read logs by label and time"),
+                ("kaleido_can_i", "Check Kubernetes permissions"),
+                ("kaleido_watch_resources", "Watch resource changes"),
+                ("kaleido_get_node_usage", "Read disk, network and volume usage"),
+                ("kaleido_get_metrics", "Read metrics"),
+                ("kaleido_find_references", "Find references"),
+            ],
+        ),
+        (
+            "Traffic and app",
+            &[
+                ("kaleido_traffic_status", "Traffic status"),
+                ("kaleido_query_traffic", "Search traffic"),
+                ("kaleido_get_traffic_exchange", "Read an exchange"),
+                ("kaleido_service_map", "Service map"),
+                ("kaleido_open_in_app", "Open in Kaleido"),
+            ],
+        ),
+        (
+            "Helm and Istio",
+            &[
+                ("kaleido_list_helm_releases", "List Helm releases"),
+                ("kaleido_get_helm_release", "Read a Helm release"),
+                ("kaleido_istio_status", "Istio status"),
+                ("kaleido_plan_istio_upgrade", "Plan an Istio upgrade"),
+            ],
+        ),
+        (
+            "Changes",
+            &[
+                ("kaleido_scale_resource", "Scale workloads"),
+                ("kaleido_apply_resource", "Apply resources"),
+                ("kaleido_patch_resource", "Patch resources"),
+                ("kaleido_restart_resource", "Restart workloads"),
+                ("kaleido_cordon_node", "Cordon nodes"),
+                ("kaleido_uncordon_node", "Uncordon nodes"),
+                ("kaleido_drain_node", "Drain nodes"),
+                ("kaleido_exec_pod", "Execute pod commands"),
+                ("kaleido_port_forward", "Forward pod ports"),
+                ("kaleido_delete_resource", "Delete resources"),
+            ],
+        ),
+    ];
+    ui.label(RichText::new("Disabled capabilities are hidden from clients. Changes also require the appropriate access mode and your approval.").color(p.muted));
+    ui.add_space(space::L);
+    for (title, tools) in groups {
+        group(ui, p, title, |ui| {
+            for &(tool, label) in *tools {
+                let mut enabled = !policy.disabled_tools.contains(tool);
+                if setting(ui, p, label, tool, |ui| {
+                    mcp_checkbox(ui, &mut enabled, "", &format!("Enable {label}"), p)
+                }) {
+                    if enabled {
+                        policy.disabled_tools.remove(tool);
+                    } else {
+                        policy.disabled_tools.insert(tool.into());
+                    }
+                    changed = true;
+                }
+            }
+        });
+    }
+    changed
+}
+
+fn mcp_activity(ui: &mut egui::Ui, p: &Palette) {
+    ui.label(
+        RichText::new("The most recent calls made through MCP. Request contents are not recorded.").color(p.muted),
+    );
+    ui.add_space(space::L);
+    let id = ui.id().with("mcp-history-cache");
+    let cached: Option<(std::time::Instant, Result<Vec<serde_json::Value>, String>)> =
+        ui.data_mut(|data| data.get_temp(id));
+    let records = match cached {
+        Some((at, records)) if at.elapsed() < std::time::Duration::from_secs(2) => records,
+        _ => {
+            let records = crate::mcp::history::recent(100).map_err(|err| format!("{err:#}"));
+            ui.data_mut(|data| data.insert_temp(id, (std::time::Instant::now(), records.clone())));
+            records
+        }
+    };
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+    group(ui, p, "Recent calls", |ui| match records {
+        Ok(records) if records.is_empty() => {
+            setting(
+                ui,
+                p,
+                "No calls yet",
+                "Calls appear here after a client uses Kaleido.",
+                |_| false,
+            );
+        }
+        Ok(records) => {
+            for record in records {
+                let tool = record["tool"].as_str().unwrap_or("Unknown tool");
+                let time = record["time"].as_str().unwrap_or("Unknown time");
+                let cluster = record["cluster"].as_str().unwrap_or("No cluster");
+                let success = record["success"].as_bool().unwrap_or(false);
+                let duration = record["duration_ms"].as_u64().unwrap_or(0);
+                setting(ui, p, tool, &format!("{time} · {cluster}"), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {duration} ms",
+                            if success { "Succeeded" } else { "Failed" }
+                        ))
+                        .color(if success { p.ok } else { p.error }),
+                    );
+                    false
+                });
+            }
+        }
+        Err(err) => {
+            ui.colored_label(p.error, format!("Cannot read MCP history: {err}"));
+        }
+    });
 }
 
 fn clusters(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {

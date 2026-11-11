@@ -138,6 +138,102 @@ impl NetworkState {
         Self::fixed(status, Some(capture))
     }
 
+    /// The capture state visible to local MCP clients.
+    pub fn mcp_status(&self) -> serde_json::Value {
+        let rows = self
+            .capture
+            .as_ref()
+            .map(|capture| capture.feed.lock().unwrap().rows.len());
+        let installed = self
+            .status
+            .as_ref()
+            .and_then(|status| status.as_ref().ok())
+            .map(|status| status.installed);
+        serde_json::json!({"installed":installed,"capturing":self.capture.is_some(),"rows":rows,"scope":self.scope.as_ref().map(Scope::label)})
+    }
+
+    /// Answers a traffic request without changing the capture or the page's filters.
+    pub fn mcp_traffic(
+        &self,
+        conn: &Connection,
+        tool: &str,
+        args: &serde_json::Value,
+        reveal: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let capture = self
+            .capture
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("start a traffic capture in Kaleido first"))?;
+        let feed = capture
+            .feed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("traffic feed unavailable"))?;
+        let rows: Vec<Arc<Traffic>> = feed
+            .rows
+            .iter()
+            .rev()
+            .map(|item| {
+                let mut row = (**item).clone();
+                if !reveal && let Traffic::Http(http) = &mut row {
+                    for (name, value) in http.request_headers.iter_mut().chain(http.response_headers.iter_mut()) {
+                        if ["authorization", "cookie", "set-cookie"]
+                            .iter()
+                            .any(|s| name.eq_ignore_ascii_case(s))
+                        {
+                            *value = "[REDACTED]".into();
+                        }
+                    }
+                }
+                Arc::new(row)
+            })
+            .collect();
+        drop(feed);
+        let resolver = Resolver::build(conn);
+        if tool == "kaleido_get_traffic_exchange" {
+            let id = args["id"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("exchange id is required"))?;
+            let row = rows
+                .iter()
+                .find(|row| row.id() == id)
+                .ok_or_else(|| anyhow::anyhow!("exchange not found"))?;
+            return traffic_value(row);
+        }
+        if tool == "kaleido_service_map" {
+            let graph = service_map::build(&rows, Some(&resolver), args["include_dns"].as_bool().unwrap_or(false));
+            let truncated = graph.edges.len() > 100;
+            let edges: Vec<_> = graph.edges.iter().take(100).map(|edge| serde_json::json!({
+                "from":graph.nodes[edge.from].key,"to":graph.nodes[edge.to].key,
+                "requests":edge.requests,"errors":edge.errors,"error_rate":edge.error_rate(),"average_latency_us":edge.average_us(),"p95_latency_us":edge.percentile_us(95)
+            })).collect();
+            return Ok(serde_json::json!({"edges":edges,"truncated":truncated}));
+        }
+        let text = args["query"].as_str().unwrap_or("");
+        let query = Query::parse(text).map_err(|err| anyhow::anyhow!("invalid traffic query: {}", err.message))?;
+        let limit = args["limit"].as_u64().unwrap_or(100).clamp(1, 2000) as usize;
+        let now = now_ms().max(0) as u64;
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                let src = end_of(Some(&resolver), row, true);
+                let dst = end_of(Some(&resolver), row, false);
+                query.matches(&Row {
+                    traffic: row,
+                    src: &src,
+                    dst: &dst,
+                    now_ms: now,
+                })
+            })
+            .collect();
+        let truncated = matching.len() > limit;
+        let items = matching
+            .into_iter()
+            .take(limit)
+            .map(|row| traffic_value(row))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(serde_json::json!({"items":items,"truncated":truncated}))
+    }
+
     /// Limits the capture to a pod or workload and starts it once the agent is ready: what the
     /// "Capture traffic" action of a pod or workload does.
     pub fn capture_scope(&mut self, scope: Scope) {
@@ -203,6 +299,14 @@ impl NetworkState {
             .as_ref()
             .and_then(|c| c.feed.lock().unwrap().rows.back().cloned());
     }
+}
+
+fn traffic_value(row: &Traffic) -> anyhow::Result<serde_json::Value> {
+    Ok(match row {
+        Traffic::Http(value) => serde_json::json!({"type":"http","exchange":value}),
+        Traffic::Dns(value) => serde_json::json!({"type":"dns","exchange":value}),
+        Traffic::Query(value) => serde_json::json!({"type":"query","exchange":value}),
+    })
 }
 
 pub fn show(
@@ -1918,6 +2022,44 @@ mod tests {
     use kaleido_observe_proto::DnsExchange;
 
     use super::*;
+
+    #[tokio::test]
+    async fn mcp_redacts_credentials_before_returning_or_searching_traffic() {
+        let ctx = egui::Context::default();
+        let conn = crate::demo::connection(ctx).unwrap();
+        let state = crate::demo::network();
+        let capture = state.capture.as_ref().unwrap();
+        let id = {
+            let mut feed = capture.feed.lock().unwrap();
+            let row = feed
+                .rows
+                .iter_mut()
+                .find(|row| matches!(row.as_ref(), Traffic::Http(_)))
+                .unwrap();
+            let Traffic::Http(http) = Arc::make_mut(row) else {
+                unreachable!()
+            };
+            http.request_headers
+                .push(("Authorization".into(), "private-token-123".into()));
+            http.id
+        };
+        let args = serde_json::json!({"id":id});
+        let masked = state
+            .mcp_traffic(&conn, "kaleido_get_traffic_exchange", &args, false)
+            .unwrap()
+            .to_string();
+        let revealed = state
+            .mcp_traffic(&conn, "kaleido_get_traffic_exchange", &args, true)
+            .unwrap()
+            .to_string();
+        assert!(!masked.contains("private-token-123"));
+        assert!(revealed.contains("private-token-123"));
+        let query = serde_json::json!({"query":"private-token-123"});
+        let hidden = state
+            .mcp_traffic(&conn, "kaleido_query_traffic", &query, false)
+            .unwrap();
+        assert!(hidden["items"].as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn terms_are_added_and_taken_out_of_a_query() {

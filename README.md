@@ -22,6 +22,8 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Font size (9 to 20 pt, 12 by default) scales text and controls together: pick it in Preferences or press Ctrl/Cmd and + or -, and 0 to reset. Pick one from the gallery in Preferences (its Resource usage page graphs the app's own memory and CPU and counts what it holds for your clusters), or type "theme" in the command palette, which previews each theme as you move through the list. |
 | Navigation | Sidebar with live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
 
+MCP clients can use Kaleido's cluster access and the running app's traffic capture. See [MCP access](docs/mcp.md) for configuration, permissions and confirmation behavior.
+
 ## Build and run
 
 ```bash

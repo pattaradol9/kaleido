@@ -2342,3 +2342,120 @@ fn one_checked_workload_is_restarted_as_a_single_workload() {
         "one row is not asked about as \"1 Deployments\""
     );
 }
+
+#[test]
+fn mcp_preferences_tabs_are_accessible_at_small_window_sizes() {
+    let mut h = harness(1024.0, 640.0);
+    open_prefs_section(&mut h, "MCP");
+    assert!(h.query_by_label("Copy Claude Code configuration").is_some());
+    for (tab, content) in [
+        ("Access methods", "Version"),
+        ("Permissions", "Allowed actions"),
+        ("Capabilities", "List clusters"),
+        ("Activity", "RECENT CALLS"),
+    ] {
+        h.get_by_label(tab).click();
+        settle(&mut h);
+        assert!(h.query_all_by_label(content).count() > 0, "{tab} should show {content}");
+    }
+}
+
+#[test]
+fn mcp_client_search_filters_installable_and_manual_clients() {
+    let mut h = harness(1024.0, 640.0);
+    open_prefs_section(&mut h, "MCP");
+    let input = field(&h, "Search clients");
+    input.click();
+    input.type_text("Antigravity");
+    settle(&mut h);
+    assert!(h.query_by_label("Copy Google Antigravity configuration").is_some());
+    assert!(h.query_by_label("Install Google Antigravity").is_some());
+    assert!(h.query_by_label("Copy Claude Code configuration").is_none());
+}
+
+#[test]
+fn mcp_permissions_keep_long_cluster_names_inside_the_window() {
+    let mut h = harness(1024.0, 640.0);
+    let name = "gke_example-development_asia-southeast1_example-development-standard-istio-cluster";
+    h.state_mut().catalog.clusters[0].context = name.into();
+    open_prefs_section(&mut h, "MCP");
+    h.get_by_label("Permissions").click();
+    settle(&mut h);
+    let rectangles: Vec<_> = h.get_all_by_label(name).map(|node| node.rect()).collect();
+    assert!(!rectangles.is_empty());
+    assert!(rectangles.iter().all(|rect| rect.right() <= 1024.0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mcp_permissions_save_cluster_and_access_mode() {
+    if std::env::var_os("KALEIDO_MCP_UI_TEST_CHILD").is_none() {
+        let directory = std::env::temp_dir().join(format!(
+            "kaleido-mcp-ui-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mcp_permissions_save_cluster_and_access_mode", "--nocapture"])
+            .env("KALEIDO_MCP_UI_TEST_CHILD", "1")
+            .env("XDG_CONFIG_HOME", &directory)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let config_dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("isolated config directory"));
+    assert!(config_dir.starts_with(std::env::temp_dir()));
+    assert!(
+        config_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("kaleido-mcp-ui-")
+    );
+    let mut h = harness(1024.0, 640.0);
+    h.state_mut().settings.read_only = false;
+    open_prefs_section(&mut h, "MCP");
+    h.get_by_label("Permissions").click();
+    settle(&mut h);
+    h.get_by_label("Allow demo-cluster").click();
+    settle(&mut h);
+    let policy = kaleido::mcp::policy::Policy::load().unwrap();
+    assert!(policy.allowed_clusters.contains(kaleido::demo::CLUSTER_ID));
+    h.get_by_label("Read only").click();
+    settle(&mut h);
+    h.get_by_label("Read and change").click();
+    settle(&mut h);
+    assert_eq!(
+        kaleido::mcp::policy::Policy::load().unwrap().mode,
+        kaleido::mcp::policy::Mode::ReadWrite
+    );
+    h.get_by_label("Restrict demo-cluster to selected namespaces").click();
+    settle(&mut h);
+    let input = field(&h, "shop, payments");
+    input.click();
+    input.type_text("web, payments");
+    settle(&mut h);
+    h.get_by_label("Apply").click();
+    settle(&mut h);
+    let policy = kaleido::mcp::policy::Policy::load().unwrap();
+    let namespaces = &policy.namespaces[kaleido::demo::CLUSTER_ID];
+    assert!(namespaces.contains("web") && namespaces.contains("payments"));
+    h.get_by_label("Capabilities").click();
+    settle(&mut h);
+    h.get_by_label("Enable Read pod logs").click();
+    settle(&mut h);
+    assert!(
+        kaleido::mcp::policy::Policy::load()
+            .unwrap()
+            .disabled_tools
+            .contains("kaleido_get_logs")
+    );
+}

@@ -316,6 +316,10 @@ pub enum Screen {
 }
 
 pub enum Dialog {
+    McpConfirm {
+        description: String,
+        details: Option<String>,
+    },
     Confirm {
         title: String,
         message: String,
@@ -361,6 +365,11 @@ struct PendingOp {
 
 pub struct App {
     pub settings: Settings,
+    mcp_bridge: Option<crate::mcp::bridge::Bridge>,
+    mcp_pending: Option<crate::mcp::bridge::Pending>,
+    mcp_write_tasks: Vec<tokio::task::JoinHandle<()>>,
+    mcp_forwards: Vec<(Task<Forward>, crate::mcp::bridge::Pending)>,
+    mcp_active_forwards: Vec<(String, u16, String)>,
     pub catalog: Catalog,
     pub clusters: HashMap<String, ClusterView>,
     pub screen: Screen,
@@ -371,6 +380,7 @@ pub struct App {
     pub update: update::State,
     /// The istioctl programs found on this machine and an install under way, for Preferences.
     pub istioctl_setup: ui::prefs::IstioctlSetup,
+    pub mcp_install: Option<crate::task::Task<String>>,
     pub forwards: Vec<Forward>,
     pending_forwards: Vec<(Task<Forward>, bool)>,
     ops: Vec<PendingOp>,
@@ -429,6 +439,17 @@ impl App {
         let fitted = settings.window_fitted;
         Self {
             palette: theme::theme(&settings.theme).palette,
+            mcp_pending: None,
+            mcp_write_tasks: Vec::new(),
+            mcp_forwards: Vec::new(),
+            mcp_active_forwards: Vec::new(),
+            mcp_bridge: match crate::mcp::bridge::Bridge::start(cc.egui_ctx.clone()) {
+                Ok(bridge) => Some(bridge),
+                Err(err) => {
+                    tracing::warn!("MCP bridge unavailable: {err:#}");
+                    None
+                }
+            },
             settings,
             catalog,
             clusters: HashMap::new(),
@@ -438,6 +459,7 @@ impl App {
             // One check at launch, so the top bar can offer an update without About being opened.
             update: update::State::check(&cc.egui_ctx),
             istioctl_setup: Default::default(),
+            mcp_install: None,
             forwards: Vec::new(),
             pending_forwards: Vec::new(),
             ops: Vec::new(),
@@ -488,6 +510,11 @@ impl App {
         view.network = crate::demo::network();
         Ok(Self {
             palette: theme::theme(&settings.theme).palette,
+            mcp_bridge: None,
+            mcp_pending: None,
+            mcp_write_tasks: Vec::new(),
+            mcp_forwards: Vec::new(),
+            mcp_active_forwards: Vec::new(),
             settings,
             catalog: catalog::Catalog {
                 clusters: vec![entry.clone()],
@@ -499,6 +526,7 @@ impl App {
             toasts: Vec::new(),
             update: Default::default(),
             istioctl_setup: Default::default(),
+            mcp_install: None,
             forwards: Vec::new(),
             pending_forwards: Vec::new(),
             ops: Vec::new(),
@@ -1182,6 +1210,7 @@ impl App {
     fn dialogs(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(dialog) = &mut self.dialog else { return };
         let mut close = false;
+        let mut mcp_approved = false;
         let p = self.palette;
         let modal = egui::Modal::new(egui::Id::new("dialog"))
             .frame(ui::dialog_frame(&p))
@@ -1189,6 +1218,23 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(460.0);
                 match dialog {
+                    Dialog::McpConfirm { description, details } => {
+                        ui::dialog_title(ui, "Confirm MCP action", description, &p);
+                        if let Some(details) = details {
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                ui.monospace(details.as_str());
+                            });
+                        }
+                        ui::dialog_footer(ui, |ui| {
+                            if ui::danger_button(ui, "Allow once", &p).clicked() {
+                                mcp_approved = true;
+                                close = true;
+                            }
+                            if ui::tool_button(ui, "Deny", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                     Dialog::Confirm { title, message, op } => {
                         ui::dialog_title(ui, title, message, &p);
                         // Several objects are listed one per line, so they can be checked before
@@ -1442,6 +1488,9 @@ impl App {
                 }
             });
         if close || modal.should_close() {
+            if matches!(self.dialog, Some(Dialog::McpConfirm { .. })) {
+                self.finish_mcp_confirmation(mcp_approved, ctx);
+            }
             self.dialog = None;
         }
     }
@@ -1570,6 +1619,14 @@ fn view_containers(conn: &Connection, namespace: &str, pod: &str) -> Vec<String>
         .unwrap_or_default()
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        for task in &self.mcp_write_tasks {
+            task.abort();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(root);
@@ -1579,6 +1636,7 @@ impl eframe::App for App {
     // tray and show the window again.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_events(ctx);
+        self.pump_mcp(ctx);
         self.fit_display(ctx);
     }
 
@@ -1598,6 +1656,309 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn finish_mcp_confirmation(&mut self, approved: bool, ctx: &egui::Context) {
+        let Some(pending) = self.mcp_pending.take() else {
+            return;
+        };
+        let message = &pending.message;
+        let namespace = message.arguments["namespace"].as_str().unwrap_or_default();
+        let still_allowed = crate::mcp::policy::Policy::load()
+            .is_ok_and(|p| p.permits_write(&message.tool, &message.cluster, namespace));
+        let conn = self
+            .clusters
+            .get(&message.cluster)
+            .and_then(|view| view.conn().cloned());
+        if !approved || !still_allowed || pending.reply.is_closed() || conn.is_none() {
+            if pending
+                .reply
+                .send(serde_json::json!({"error":"action denied, cluster disconnected, or permission changed"}))
+                .is_err()
+            {
+                tracing::debug!("MCP confirmation caller disconnected");
+            }
+            return;
+        }
+        let conn = conn.expect("connection checked above");
+        if message.tool == "kaleido_port_forward" {
+            if let Err(error) = crate::mcp::bridge::validate_mutation(&message.tool, &message.arguments, &conn) {
+                let _ = pending.reply.send(serde_json::json!({"error":error.to_string()}));
+                return;
+            }
+            let namespace = namespace.to_owned();
+            let name = message.arguments["name"].as_str().unwrap_or_default().to_owned();
+            let remote_port = message.arguments["remote_port"].as_u64().unwrap_or_default() as u16;
+            let local_port = message.arguments["local_port"].as_u64().unwrap_or_default() as u16;
+            let ctx = ctx.clone();
+            let task = Task::spawn(&ctx.clone(), async move {
+                Forward::start(conn, Target::Pod, namespace, name, remote_port, local_port, ctx).await
+            });
+            self.mcp_forwards.push((task, pending));
+            return;
+        }
+        self.mcp_write_tasks.retain(|task| !task.is_finished());
+        self.mcp_write_tasks.push(tokio::spawn(async move {
+            let message = pending.message;
+            let namespace = message.arguments["namespace"].as_str().unwrap_or_default().to_owned();
+            let name = message.arguments["name"].as_str().unwrap_or_default().to_owned();
+            let kind = message.arguments["kind"].as_str().unwrap_or_default().to_owned();
+            let outcome = async {
+                anyhow::ensure!(!pending.reply.is_closed(), "caller disconnected");
+                anyhow::ensure!(
+                    crate::mcp::policy::Policy::load()?.permits_write(&message.tool, &message.cluster, &namespace),
+                    "write permission changed"
+                );
+                crate::mcp::bridge::validate_mutation(&message.tool, &message.arguments, &conn)?;
+                let mut output = serde_json::Value::Null;
+                match message.tool.as_str() {
+                    "kaleido_exec_pod" => {
+                        output = crate::k8s::ops::mcp_exec(
+                            conn,
+                            namespace,
+                            name,
+                            message.arguments["container"].as_str().map(str::to_owned),
+                            serde_json::from_value(message.arguments["command"].clone())?,
+                        )
+                        .await?;
+                    }
+                    "kaleido_scale_resource" => {
+                        let replicas = message.arguments["replicas"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| anyhow::anyhow!("invalid replica count"))?;
+                        crate::k8s::ops::scale(conn, kind, namespace, name, i64::from(replicas)).await?;
+                    }
+                    "kaleido_delete_resource" => crate::k8s::ops::delete(conn, kind, namespace, name).await?,
+                    "kaleido_patch_resource" => {
+                        crate::k8s::ops::patch(conn, kind, namespace, name, message.arguments["payload"].clone())
+                            .await?
+                    }
+                    "kaleido_apply_resource" => {
+                        crate::k8s::ops::apply(conn, kind, namespace, name, message.arguments["payload"].clone())
+                            .await?
+                    }
+                    "kaleido_restart_resource" => crate::k8s::ops::restart(conn, kind, namespace, name).await?,
+                    "kaleido_cordon_node" => crate::k8s::ops::set_unschedulable(conn, name, true).await?,
+                    "kaleido_uncordon_node" => crate::k8s::ops::set_unschedulable(conn, name, false).await?,
+                    "kaleido_drain_node" => {
+                        crate::k8s::ops::drain(conn, name).await?;
+                    }
+                    _ => anyhow::bail!("unsupported operation"),
+                }
+                Ok::<_, anyhow::Error>(output)
+            }
+            .await;
+            let response = match outcome {
+                Ok(output) => {
+                    serde_json::json!({"result":{"token":message.arguments["token"],"applied":true,"output":output}})
+                }
+                Err(err) => serde_json::json!({"error":format!("{err:#}")}),
+            };
+            if pending.reply.send(response).is_err() {
+                tracing::debug!("MCP write caller disconnected");
+            }
+        }));
+    }
+
+    fn pump_mcp(&mut self, ctx: &egui::Context) {
+        if !self.mcp_active_forwards.is_empty() || !self.mcp_forwards.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        let policy = (!self.mcp_active_forwards.is_empty()).then(crate::mcp::policy::Policy::load);
+        for (cluster, port, namespace) in &self.mcp_active_forwards {
+            let allowed = self.clusters.get(cluster).and_then(|view| view.conn()).is_some()
+                && policy.as_ref().is_some_and(|result| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|p| p.permits_write("kaleido_port_forward", cluster, namespace))
+                });
+            if !allowed {
+                self.forwards
+                    .retain(|forward| &forward.cluster_id != cluster || forward.local_port != *port);
+            }
+        }
+        self.mcp_active_forwards.retain(|(cluster, port, _)| {
+            self.forwards
+                .iter()
+                .any(|forward| &forward.cluster_id == cluster && forward.local_port == *port)
+        });
+        let mut completed = Vec::new();
+        let mut index = 0;
+        while index < self.mcp_forwards.len() {
+            if let Some(result) = self.mcp_forwards[index].0.take() {
+                let (_, pending) = self.mcp_forwards.remove(index);
+                completed.push((result, pending));
+            } else {
+                index += 1;
+            }
+        }
+        for (result, pending) in completed {
+            let message = &pending.message;
+            let namespace = message.arguments["namespace"].as_str().unwrap_or_default();
+            let allowed = !pending.reply.is_closed()
+                && self
+                    .clusters
+                    .get(&message.cluster)
+                    .and_then(|view| view.conn())
+                    .is_some()
+                && crate::mcp::policy::Policy::load()
+                    .is_ok_and(|p| p.permits_write(&message.tool, &message.cluster, namespace));
+            match result {
+                Ok(forward) if allowed => {
+                    let port = forward.local_port;
+                    let response = serde_json::json!({"result":{"token":message.arguments["token"],"applied":true,"output":{"local_address":format!("127.0.0.1:{port}")}}});
+                    let cluster = forward.cluster_id.clone();
+                    let namespace = forward.namespace.clone();
+                    if pending.reply.send(response).is_ok() {
+                        self.mcp_active_forwards.push((cluster, port, namespace));
+                        self.forwards.push(forward);
+                    }
+                }
+                Ok(_) => {
+                    let _ = pending
+                        .reply
+                        .send(serde_json::json!({"error":"permission changed or cluster disconnected"}));
+                }
+                Err(error) => {
+                    let _ = pending.reply.send(serde_json::json!({"error":format!("{error:#}")}));
+                }
+            }
+        }
+        if self
+            .mcp_pending
+            .as_ref()
+            .is_some_and(|pending| pending.reply.is_closed())
+        {
+            self.mcp_pending = None;
+            if matches!(self.dialog, Some(Dialog::McpConfirm { .. })) {
+                self.dialog = None;
+            }
+        }
+        while let Some(pending) = self.mcp_bridge.as_ref().and_then(|bridge| bridge.next()) {
+            if pending.reply.is_closed() {
+                continue;
+            }
+            if crate::mcp::bridge::is_mutation(&pending.message.tool) {
+                let message = &pending.message;
+                let namespace = message.arguments["namespace"].as_str().unwrap_or_default();
+                let name = message.arguments["name"].as_str().unwrap_or_default();
+                let kind = message.arguments["kind"].as_str().unwrap_or_default();
+                let token = message.arguments["token"].as_str().unwrap_or_default();
+                let permitted = crate::mcp::policy::Policy::load()
+                    .is_ok_and(|p| p.permits_write(&message.tool, &message.cluster, namespace));
+                let valid = self
+                    .clusters
+                    .get(&message.cluster)
+                    .and_then(|view| view.conn())
+                    .is_some_and(|conn| {
+                        crate::mcp::bridge::validate_mutation(&message.tool, &message.arguments, conn).is_ok()
+                    });
+                if !permitted || !valid || self.dialog.is_some() || self.mcp_pending.is_some() || token.len() != 43 {
+                    let _ = pending
+                        .reply
+                        .send(serde_json::json!({"error":"confirmation unavailable or access denied"}));
+                    continue;
+                }
+                let detail = match message.tool.as_str() {
+                    "kaleido_scale_resource" => format!("Scale to {} replicas", message.arguments["replicas"]),
+                    "kaleido_delete_resource" => "Delete resource".into(),
+                    "kaleido_exec_pod" => format!("Execute command in container {:?}", message.arguments["container"]),
+                    "kaleido_port_forward" => format!(
+                        "Forward localhost port {} to pod port {}. Stop it in Port Forwarding.",
+                        message.arguments["local_port"], message.arguments["remote_port"]
+                    ),
+                    "kaleido_patch_resource" => "Apply JSON merge patch".into(),
+                    "kaleido_apply_resource" => "Server-side apply".into(),
+                    "kaleido_restart_resource" => "Restart rollout".into(),
+                    "kaleido_cordon_node" => "Cordon node".into(),
+                    "kaleido_uncordon_node" => "Uncordon node".into(),
+                    "kaleido_drain_node" => {
+                        "Drain node: cordon and evict pods. An interruption can leave it cordoned or partially drained."
+                            .into()
+                    }
+                    _ => unreachable!(),
+                };
+                let description = format!(
+                    "{detail}\nCluster: {:?}\nKind: {kind}\nNamespace: {namespace}\nName: {name}",
+                    message.cluster
+                );
+                let details = message
+                    .arguments
+                    .get(if message.tool == "kaleido_exec_pod" {
+                        "command"
+                    } else {
+                        "payload"
+                    })
+                    .and_then(|v| serde_json::to_string_pretty(v).ok());
+                self.dialog = Some(Dialog::McpConfirm { description, details });
+                self.mcp_pending = Some(pending);
+                self.show_window(ctx);
+                continue;
+            }
+            let message = pending.message;
+            let response = (|| -> anyhow::Result<serde_json::Value> {
+                let policy = crate::mcp::policy::Policy::load()?;
+                let namespace = if message.tool == "kaleido_open_in_app" {
+                    message.arguments["namespace"].as_str()
+                } else {
+                    None
+                };
+                anyhow::ensure!(
+                    policy.permits(&message.tool, &message.cluster, namespace),
+                    "access denied by MCP policy"
+                );
+                let view = self
+                    .clusters
+                    .get_mut(&message.cluster)
+                    .ok_or_else(|| anyhow::anyhow!("open the cluster in Kaleido first"))?;
+                match message.tool.as_str() {
+                    "kaleido_traffic_status" => Ok(view.network.mcp_status()),
+                    "kaleido_query_traffic" | "kaleido_get_traffic_exchange" | "kaleido_service_map" => {
+                        let ConnState::Ready(conn) = &view.state else {
+                            anyhow::bail!("cluster is not connected");
+                        };
+                        view.network
+                            .mcp_traffic(conn, &message.tool, &message.arguments, policy.reveal_secrets)
+                    }
+                    "kaleido_open_in_app" => {
+                        let kind = message.arguments["kind"]
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("kind is required"))?;
+                        let name = message.arguments["name"]
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("name is required"))?;
+                        let namespace = message.arguments["namespace"].as_str().unwrap_or_default();
+                        let conn = view.conn().ok_or_else(|| anyhow::anyhow!("cluster is not connected"))?;
+                        let resource = conn
+                            .resource(kind)
+                            .ok_or_else(|| anyhow::anyhow!("unknown resource kind"))?;
+                        anyhow::ensure!(!name.is_empty(), "name is required");
+                        if resource.namespaced {
+                            anyhow::ensure!(crate::mcp::bridge::valid_name(namespace, 63), "namespace is required");
+                        } else {
+                            anyhow::ensure!(
+                                namespace.is_empty() && !policy.namespaces.contains_key(&message.cluster),
+                                "cluster-scoped resources require unrestricted access"
+                            );
+                        }
+                        view.set_page(Page::Kind(kind.to_owned()));
+                        view.details = Some(ObjRef::new(kind, namespace, name));
+                        self.screen = Screen::Cluster(message.cluster);
+                        self.show_window(ctx);
+                        Ok(serde_json::json!({"opened":true}))
+                    }
+                    _ => anyhow::bail!("unsupported bridge operation"),
+                }
+            })();
+            let body = match response {
+                Ok(value) => serde_json::json!({"result":value}),
+                Err(err) => serde_json::json!({"error":format!("{err:#}")}),
+            };
+            if pending.reply.send(body).is_err() {
+                tracing::debug!("MCP bridge caller disconnected");
+            }
+        }
+    }
+
     /// The zoom the interface runs at: the Font size times the Display scale, which is the
     /// monitor's own factor unless the user chose one.
     pub fn scale(&self) -> f32 {
@@ -1776,5 +2137,228 @@ impl App {
             let focused = ctx.input(|i| i.focused);
             ctx.request_repaint_after(Duration::from_secs(if focused { 1 } else { 15 }));
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bridge_rechecks_policy_before_confirmed_writes() {
+        if std::env::var_os("KALEIDO_MCP_TEST_CHILD").is_none() {
+            let directory = std::env::temp_dir().join(format!(
+                "kaleido-bridge-test-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::mcp_tests::bridge_rechecks_policy_before_confirmed_writes",
+                    "--nocapture",
+                ])
+                .env("KALEIDO_MCP_TEST_CHILD", "1")
+                .env("XDG_CONFIG_HOME", &directory)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(directory).unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::demo(&ctx).unwrap();
+        app.mcp_bridge = Some(crate::mcp::bridge::Bridge::start(ctx.clone()).unwrap());
+        let mut policy = crate::mcp::policy::Policy::default();
+        policy.allowed_clusters.insert(crate::demo::CLUSTER_ID.into());
+        policy.mode = crate::mcp::policy::Mode::Full;
+        policy.save().unwrap();
+        let message = crate::mcp::bridge::Message {
+            tool: "kaleido_delete_resource".into(),
+            cluster: crate::demo::CLUSTER_ID.into(),
+            arguments: serde_json::json!({"namespace":"default","name":"example","kind":"Pod","token":"a".repeat(43)}),
+        };
+        let call = tokio::task::spawn_blocking(move || crate::mcp::bridge::call(&message));
+        for _ in 0..100 {
+            app.pump_mcp(&ctx);
+            if app.mcp_pending.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.mcp_pending.is_some(), "confirmation was not requested");
+        policy.mode = crate::mcp::policy::Mode::ReadOnly;
+        policy.save().unwrap();
+        app.finish_mcp_confirmation(true, &egui::Context::default());
+        let response = call.await.unwrap().unwrap();
+        assert!(response["error"].is_string());
+        assert!(app.mcp_write_tasks.is_empty());
+
+        app.dialog = None;
+        policy
+            .namespaces
+            .insert(crate::demo::CLUSTER_ID.into(), ["web".into()].into());
+        policy.save().unwrap();
+        let open = crate::mcp::bridge::Message {
+            tool: "kaleido_open_in_app".into(),
+            cluster: crate::demo::CLUSTER_ID.into(),
+            arguments: serde_json::json!({"namespace":"web","name":"frontend","kind":"Deployment.apps"}),
+        };
+        let call = tokio::task::spawn_blocking(move || crate::mcp::bridge::call(&open));
+        for _ in 0..100 {
+            app.pump_mcp(&ctx);
+            if call.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(call.await.unwrap().unwrap()["result"]["opened"], true);
+        let open = crate::mcp::bridge::Message {
+            tool: "kaleido_open_in_app".into(),
+            cluster: crate::demo::CLUSTER_ID.into(),
+            arguments: serde_json::json!({"namespace":"web","name":"node-1","kind":"Node"}),
+        };
+        let call = tokio::task::spawn_blocking(move || crate::mcp::bridge::call(&open));
+        for _ in 0..100 {
+            app.pump_mcp(&ctx);
+            if call.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(call.await.unwrap().unwrap()["error"].is_string());
+
+        // A confirmed scale goes to a local mock Kubernetes API, never a real cluster.
+        policy.mode = crate::mcp::policy::Mode::ReadWrite;
+        policy.save().unwrap();
+        app.dialog = None;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let view = app.clusters.get_mut(crate::demo::CLUSTER_ID).unwrap();
+        let ConnState::Ready(conn) = &mut view.state else {
+            panic!("demo cluster disconnected")
+        };
+        let conn = Arc::get_mut(conn).expect("demo connection shared unexpectedly");
+        conn.client = kube::Client::try_from(kube::Config::new(format!("http://{address}").parse().unwrap())).unwrap();
+        let message = crate::mcp::bridge::Message {
+            tool: "kaleido_scale_resource".into(),
+            cluster: crate::demo::CLUSTER_ID.into(),
+            arguments: serde_json::json!({"namespace":"web","name":"frontend","kind":"Deployment.apps","replicas":3,"token":"b".repeat(43)}),
+        };
+        let call = tokio::task::spawn_blocking(move || crate::mcp::bridge::call(&message));
+        for _ in 0..100 {
+            app.pump_mcp(&ctx);
+            if app.mcp_pending.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.mcp_pending.is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "write was sent before approval"
+        );
+        let api = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buffer[..n]);
+                if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..at]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(':').and_then(|(key, val)| {
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| val.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= at + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let body =
+                r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"frontend","namespace":"web"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(bytes).unwrap()
+        });
+        app.finish_mcp_confirmation(true, &egui::Context::default());
+        let response = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["result"]["applied"], true);
+        let request = api.await.unwrap();
+        assert!(
+            request.starts_with("PATCH /apis/apps/v1/namespaces/web/deployments/frontend"),
+            "{request}"
+        );
+        assert!(request.contains("\"replicas\":3"), "{request}");
+
+        // A localhost forward is kept by the app and closed when its MCP permission is revoked.
+        policy.mode = crate::mcp::policy::Mode::Full;
+        policy.save().unwrap();
+        let (reply, mut response) = tokio::sync::oneshot::channel();
+        app.mcp_pending = Some(crate::mcp::bridge::Pending {
+            message: crate::mcp::bridge::Message {
+                tool: "kaleido_port_forward".into(),
+                cluster: crate::demo::CLUSTER_ID.into(),
+                arguments: serde_json::json!({"namespace":"web","name":"frontend","kind":"Pod","remote_port":8080,"local_port":0,"token":"c".repeat(43)}),
+            },
+            reply,
+        });
+        app.finish_mcp_confirmation(true, &ctx);
+        for _ in 0..100 {
+            app.pump_mcp(&ctx);
+            if !app.forwards.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let value = response.try_recv().expect("forward response");
+        assert_eq!(value["result"]["applied"], true);
+        assert_eq!(app.forwards.len(), 1);
+        let port = app.forwards[0].local_port;
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+        policy.mode = crate::mcp::policy::Mode::ReadOnly;
+        policy.save().unwrap();
+        app.pump_mcp(&ctx);
+        assert!(app.forwards.is_empty());
+        tokio::task::yield_now().await;
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn refusing_confirmation_never_dispatches_the_write() {
+        let mut app = App::demo(&egui::Context::default()).unwrap();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        app.mcp_pending = Some(crate::mcp::bridge::Pending {
+            message: crate::mcp::bridge::Message {
+                tool: "kaleido_delete_resource".into(),
+                cluster: crate::demo::CLUSTER_ID.into(),
+                arguments: serde_json::json!({"namespace":"default", "name":"example", "kind":"Pod", "token":"test"}),
+            },
+            reply,
+        });
+        app.finish_mcp_confirmation(false, &egui::Context::default());
+        assert!(response.await.unwrap()["error"].is_string());
+        assert!(app.mcp_write_tasks.is_empty());
     }
 }

@@ -1,0 +1,170 @@
+//! Persistent, fail-closed access policy for MCP clients.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::{catalog, settings::Settings};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub version: u32,
+    pub mode: Mode,
+    pub allowed_clusters: BTreeSet<String>,
+    pub namespaces: BTreeMap<String, BTreeSet<String>>,
+    pub disabled_tools: BTreeSet<String>,
+    pub reveal_secrets: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    ReadOnly,
+    ReadWrite,
+    Full,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            mode: Mode::ReadOnly,
+            allowed_clusters: BTreeSet::new(),
+            namespaces: BTreeMap::new(),
+            disabled_tools: BTreeSet::new(),
+            reveal_secrets: false,
+        }
+    }
+}
+
+impl Policy {
+    pub fn load() -> Result<Self> {
+        Self::load_from(&Settings::dir().join("mcp.json"))
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        let policy: Self = serde_json::from_slice(&bytes).with_context(|| format!("invalid {}", path.display()))?;
+        if policy.version != 1 {
+            bail!("unsupported MCP policy version {}", policy.version);
+        }
+        Ok(policy)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = Settings::dir();
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        catalog::write_private(&dir.join("mcp.json"), &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn permits_write(&self, tool: &str, cluster: &str, namespace: &str) -> bool {
+        let namespaced = !namespace.is_empty();
+        let mode_allowed = match tool {
+            "kaleido_scale_resource" | "kaleido_restart_resource" => {
+                namespaced && matches!(self.mode, Mode::ReadWrite | Mode::Full)
+            }
+            "kaleido_patch_resource" | "kaleido_apply_resource" => {
+                (namespaced && matches!(self.mode, Mode::ReadWrite | Mode::Full))
+                    || (!namespaced && self.mode == Mode::Full)
+            }
+            "kaleido_delete_resource" | "kaleido_exec_pod" | "kaleido_port_forward" => {
+                namespaced && self.mode == Mode::Full
+            }
+            "kaleido_cordon_node" | "kaleido_uncordon_node" | "kaleido_drain_node" => {
+                !namespaced && self.mode == Mode::Full
+            }
+            _ => false,
+        };
+        mode_allowed && self.permits(tool, cluster, namespaced.then_some(namespace))
+    }
+
+    pub fn permits(&self, tool: &str, cluster: &str, namespace: Option<&str>) -> bool {
+        if self.disabled_tools.contains(tool) || !self.allowed_clusters.contains(cluster) {
+            return false;
+        }
+        match self.namespaces.get(cluster) {
+            None => true,
+            Some(allowed) => namespace.is_some_and(|name| allowed.contains(name)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_denies_every_cluster() {
+        assert!(!Policy::default().permits("kaleido_get_resource", "cluster", Some("shop")));
+    }
+
+    #[test]
+    fn restricted_namespaces_never_allow_an_unscoped_request() {
+        let mut policy = Policy::default();
+        policy.allowed_clusters.insert("cluster".into());
+        policy.namespaces.insert("cluster".into(), ["shop".into()].into());
+        assert!(policy.permits("tool", "cluster", Some("shop")));
+        assert!(!policy.permits("tool", "cluster", None));
+        assert!(!policy.permits("tool", "cluster", Some("other")));
+        policy.disabled_tools.insert("tool".into());
+        assert!(!policy.permits("tool", "cluster", Some("shop")));
+    }
+
+    #[test]
+    fn new_operations_respect_mode_scope_and_disabled_tools() {
+        let mut policy = Policy::default();
+        policy.allowed_clusters.insert("cluster".into());
+        for tool in [
+            "kaleido_patch_resource",
+            "kaleido_restart_resource",
+            "kaleido_drain_node",
+            "kaleido_exec_pod",
+            "kaleido_port_forward",
+        ] {
+            assert!(!policy.permits_write(tool, "cluster", "shop"));
+        }
+        policy.mode = Mode::ReadWrite;
+        assert!(policy.permits_write("kaleido_patch_resource", "cluster", "shop"));
+        assert!(policy.permits_write("kaleido_restart_resource", "cluster", "shop"));
+        assert!(!policy.permits_write("kaleido_patch_resource", "cluster", ""));
+        assert!(!policy.permits_write("kaleido_exec_pod", "cluster", "shop"));
+        policy.mode = Mode::Full;
+        assert!(policy.permits_write("kaleido_drain_node", "cluster", ""));
+        assert!(policy.permits_write("kaleido_port_forward", "cluster", "shop"));
+        policy.namespaces.insert("cluster".into(), ["shop".into()].into());
+        assert!(!policy.permits_write("kaleido_drain_node", "cluster", ""));
+        assert!(!policy.permits_write("kaleido_exec_pod", "cluster", "other"));
+        policy.disabled_tools.insert("kaleido_exec_pod".into());
+        assert!(!policy.permits_write("kaleido_exec_pod", "cluster", "shop"));
+    }
+
+    #[test]
+    fn writes_require_the_right_mode_and_scope() {
+        let mut policy = Policy::default();
+        policy.allowed_clusters.insert("cluster".into());
+        assert!(!policy.permits_write("kaleido_scale_resource", "cluster", "shop"));
+        policy.mode = Mode::ReadWrite;
+        assert!(policy.permits_write("kaleido_scale_resource", "cluster", "shop"));
+        assert!(!policy.permits_write("kaleido_delete_resource", "cluster", "shop"));
+        policy.namespaces.insert("cluster".into(), ["shop".into()].into());
+        policy.mode = Mode::Full;
+        assert!(policy.permits_write("kaleido_delete_resource", "cluster", "shop"));
+        assert!(!policy.permits_write("kaleido_delete_resource", "cluster", "other"));
+        assert!(!policy.permits_write("unknown", "cluster", "shop"));
+    }
+
+    #[test]
+    fn invalid_and_unknown_policies_fail_closed() {
+        assert!(serde_json::from_str::<Policy>("{}").is_err());
+        let mut value = serde_json::to_value(Policy::default()).unwrap();
+        value["mode"] = "unsupported".into();
+        assert!(serde_json::from_value::<Policy>(value).is_err());
+    }
+}

@@ -14,12 +14,16 @@ members = ["crates/proto", "crates/agent"]
 [dependencies]
 kaleido-observe-proto = { path = "crates/proto" }
 anyhow = "1.0.104"
+axum = "0.8"
+rand = "0.9"
+tokio-util = "0.7"
 base64 = "0.23.1"
 dirs = "7.0.0"
 eframe = { version = "0.36", features = ["persistence"] }
 egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
 egui_extras = { version = "0.36", features = ["svg"] }
 futures = "0.3.34"
+fs2 = "0.4"
 jiff = "0.2.38"
 k8s-openapi = { version = "0.28", features = ["latest"] }
 kube = { version = "4.2", features = ["runtime", "client", "ws"] }
@@ -39,14 +43,19 @@ semver = "1.0.28"
 sha2 = "0.10"
 tar = "0.4"
 regex = "1"
+rmcp = { version = "3.9.0", features = ["transport-io", "transport-streamable-http-server"] }
 flate2 = "1.1.10"
 ureq = "3.4.2"
 http = "1.5.0"
+toml_edit = "0.25"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 # The font parser egui itself uses (through epaint), to check a system font before handing it over.
 skrifa = "0.44"
 
 # The tray icon on Linux is driven by GTK, which winit does not run.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 
@@ -58,6 +67,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSOperation", "NSString", "block2"] }
 
 [dev-dependencies]
+tempfile = "3"
 kaleido-observe-proto = { path = "crates/proto" }
 egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }
 
