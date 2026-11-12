@@ -22,6 +22,8 @@ pub struct Settings {
     pub cluster_icons: BTreeMap<String, ClusterIcon>,
     /// Port forwards to restore when their cluster reconnects.
     pub port_forwards: BTreeMap<String, Vec<SavedForward>>,
+    /// Named snapshots of port forwards, scoped to a cluster.
+    pub forward_groups: BTreeMap<String, Vec<ForwardGroup>>,
     /// How the catalog lists clusters.
     pub catalog_layout: CatalogLayout,
     /// Colour theme id from [`crate::theme::THEMES`].
@@ -75,6 +77,12 @@ pub struct SavedForward {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForwardGroup {
+    pub name: String,
+    pub forwards: Vec<SavedForward>,
+}
+
 fn forward_active_by_default() -> bool {
     true
 }
@@ -108,6 +116,7 @@ impl Default for Settings {
             cluster_names: BTreeMap::new(),
             cluster_icons: BTreeMap::new(),
             port_forwards: BTreeMap::new(),
+            forward_groups: BTreeMap::new(),
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
             font_size: DEFAULT_FONT_SIZE,

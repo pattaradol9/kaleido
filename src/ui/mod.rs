@@ -401,6 +401,18 @@ pub fn data_table(
     headers: &[(&str, Option<f32>)],
     rows: usize,
     p: &Palette,
+    cell: impl FnMut(&mut egui::Ui, usize, usize),
+) {
+    data_table_with_selection(ui, id, headers, rows, p, None, cell);
+}
+
+pub fn data_table_with_selection(
+    ui: &mut egui::Ui,
+    id: &str,
+    headers: &[(&str, Option<f32>)],
+    rows: usize,
+    p: &Palette,
+    mut select_all: Option<&mut bool>,
     mut cell: impl FnMut(&mut egui::Ui, usize, usize),
 ) {
     use egui_extras::{Column, TableBuilder};
@@ -431,10 +443,16 @@ pub fn data_table(
         }
         table
             .header(28.0, |mut header| {
-                for (title, _) in headers {
+                for (index, (title, _)) in headers.iter().enumerate() {
                     header.col(|ui| {
                         let r = ui.max_rect().expand2(gap);
                         ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.border));
+                        if index == 0
+                            && let Some(checked) = select_all.as_deref_mut()
+                        {
+                            checkbox_centered(ui, checked, p).on_hover_text("Select all");
+                            return;
+                        }
                         ui.label(
                             RichText::new(title.to_uppercase())
                                 .semibold()

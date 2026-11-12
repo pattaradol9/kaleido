@@ -866,7 +866,9 @@ pub fn forwards(
     settings: &crate::settings::Settings,
     p: &Palette,
     actions: &mut Vec<Action>,
+    body_height: f32,
 ) {
+    let initial_actions = actions.len();
     let saved = settings
         .port_forwards
         .get(cluster_id)
@@ -896,16 +898,173 @@ pub fn forwards(
             ));
         }
     }
+    let selection_id = egui::Id::new(("forward_group_selection", cluster_id));
+    let mut selected: Vec<crate::settings::SavedForward> =
+        ui.ctx().data_mut(|d| d.get_temp(selection_id).unwrap_or_default());
+    selected = selected
+        .into_iter()
+        .filter_map(|item| {
+            rows.iter()
+                .find(|(row, _)| {
+                    row.local_port == item.local_port
+                        && row.target == item.target
+                        && row.namespace == item.namespace
+                        && row.name == item.name
+                        && row.remote_port == item.remote_port
+                })
+                .map(|(row, _)| row.clone())
+        })
+        .collect();
+    if let Some(groups) = settings.forward_groups.get(cluster_id) {
+        if !groups.is_empty() {
+            const GROUP_PAGE_SIZE: usize = 5;
+            let page_id = egui::Id::new(("forward_groups_page", cluster_id));
+            let page_count = groups.len().div_ceil(GROUP_PAGE_SIZE);
+            let mut page = ui
+                .ctx()
+                .data_mut(|d| d.get_temp::<usize>(page_id).unwrap_or_default())
+                .min(page_count - 1);
+            let start = page * GROUP_PAGE_SIZE;
+            let visible_groups = &groups[start..(start + GROUP_PAGE_SIZE).min(groups.len())];
+            ui.label(RichText::new("Saved groups").strong());
+            ui.add_space(super::space::S);
+            super::card(ui, p, |ui| {
+                let headers = [("Name", None), ("Connections", Some(130.0)), ("", Some(280.0))];
+                super::data_table(
+                    ui,
+                    "forward_groups",
+                    &headers,
+                    visible_groups.len(),
+                    p,
+                    |ui, row, column| {
+                        let group = &visible_groups[row];
+                        match column {
+                            0 => {
+                                ui.add(egui::Label::new(&group.name).truncate())
+                                    .on_hover_text(&group.name);
+                            }
+                            1 => {
+                                ui.label(RichText::new(group.forwards.len().to_string()).color(p.muted));
+                            }
+                            _ => {
+                                if super::tool_button(ui, "Show", p).clicked() {
+                                    actions.push(Action::ShowForwardGroup(cluster_id.to_string(), group.clone()));
+                                }
+                                if super::tool_button(ui, "Resume", p).clicked() {
+                                    actions.push(Action::ResumeForwardGroup(cluster_id.to_string(), group.clone()));
+                                }
+                                if super::tool_button(ui, "Delete", p).clicked() {
+                                    actions
+                                        .push(Action::DeleteForwardGroup(cluster_id.to_string(), group.name.clone()));
+                                }
+                            }
+                        }
+                    },
+                );
+                if page_count > 1 {
+                    ui.add_space(super::space::S);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}–{} of {} groups",
+                                start + 1,
+                                start + visible_groups.len(),
+                                groups.len()
+                            ))
+                            .color(p.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled_ui(page + 1 < page_count, |ui| super::tool_button(ui, "Next", p))
+                                .inner
+                                .clicked()
+                            {
+                                page += 1;
+                            }
+                            ui.label(RichText::new(format!("{} / {}", page + 1, page_count)).color(p.muted));
+                            if ui
+                                .add_enabled_ui(page > 0, |ui| super::tool_button(ui, "Previous", p))
+                                .inner
+                                .clicked()
+                            {
+                                page -= 1;
+                            }
+                        });
+                    });
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(page_id, page));
+            ui.add_space(super::space::M);
+        }
+    }
+    if !rows.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(format!("{} selected", selected.len()));
+            let active: Vec<_> = selected.iter().filter(|f| f.active).map(|f| f.local_port).collect();
+            let inactive: Vec<_> = selected.iter().filter(|f| !f.active).cloned().collect();
+            if ui
+                .add_enabled_ui(!active.is_empty(), |ui| super::tool_button(ui, "Pause", p))
+                .inner
+                .clicked()
+            {
+                actions.push(Action::PauseSelectedForwards(cluster_id.to_string(), active));
+            }
+            if ui
+                .add_enabled_ui(!inactive.is_empty(), |ui| super::tool_button(ui, "Resume", p))
+                .inner
+                .clicked()
+            {
+                actions.push(Action::ApplyForwardGroup(cluster_id.to_string(), inactive));
+            }
+            if ui
+                .add_enabled_ui(!selected.is_empty(), |ui| super::tool_button(ui, "Delete", p))
+                .inner
+                .clicked()
+            {
+                actions.push(Action::DeleteSelectedForwards(
+                    cluster_id.to_string(),
+                    selected.iter().map(|f| f.local_port).collect(),
+                ));
+            }
+
+            if ui
+                .add_enabled_ui(
+                    !selected.is_empty()
+                        && settings
+                            .forward_groups
+                            .get(cluster_id)
+                            .is_some_and(|groups| !groups.is_empty()),
+                    |ui| super::tool_button(ui, "Add to group", p),
+                )
+                .inner
+                .clicked()
+            {
+                actions.push(Action::AddToForwardGroup(cluster_id.to_string(), selected.clone()));
+            }
+            if ui
+                .add_enabled_ui(!selected.is_empty(), |ui| super::tool_button(ui, "Save group", p))
+                .inner
+                .clicked()
+            {
+                actions.push(Action::SaveForwardGroup(cluster_id.to_string(), selected.clone()));
+            }
+        });
+        ui.add_space(super::space::S);
+    }
     if rows.is_empty() {
-        super::empty(
-            ui,
-            "No port forwards",
-            "Start one from a pod or service: open its details and choose Forward on a port. Paused forwards stay here until you delete them.",
-            p,
-        );
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), body_height), egui::Layout::top_down(egui::Align::Center), |ui| {
+            ui.set_min_height(body_height);
+            super::empty(
+                ui,
+                "No port forwards",
+                "Start one from a pod or service: open its details and choose Forward on a port. Paused forwards stay here until you delete them.",
+                p,
+            );
+        });
         return;
     }
     let headers = [
+        ("", Some(40.0)),
         ("Name", None),
         ("Namespace", Some(150.0)),
         ("Kind", Some(90.0)),
@@ -914,65 +1073,114 @@ pub fn forwards(
         ("Status", Some(200.0)),
         ("", Some(280.0)),
     ];
+    let mut all_checked = selected.len() == rows.len();
+    let was_all_checked = all_checked;
     super::card(ui, p, |ui| {
-        super::data_table(ui, "forwards", &headers, rows.len(), p, |ui, row, column| {
-            let (saved, live) = &rows[row];
-            let key = if saved.target == Target::Pod { "Pod" } else { "Service" };
-            match column {
-                0 => {
-                    if super::link(ui, &saved.name, p) {
-                        actions.push(Action::Select(ObjRef::new(key, &saved.namespace, &saved.name)));
+        ui.set_min_height((body_height - 2.0 * super::space::L).max(220.0));
+        super::data_table_with_selection(
+            ui,
+            "forwards",
+            &headers,
+            rows.len(),
+            p,
+            Some(&mut all_checked),
+            |ui, row, column| {
+                let (saved, live) = &rows[row];
+                let key = if saved.target == Target::Pod { "Pod" } else { "Service" };
+                if column == 0 {
+                    let mut checked = selected.contains(saved);
+                    if super::checkbox_centered(ui, &mut checked, p).changed() {
+                        selected.retain(|item| item != saved);
+                        if checked {
+                            selected.push(saved.clone());
+                        }
                     }
+                    return;
                 }
-                1 => {
-                    ui.label(RichText::new(&saved.namespace).color(p.muted));
-                }
-                2 => {
-                    ui.label(key.to_lowercase());
-                }
-                3 => {
-                    ui.label(saved.remote_port.to_string());
-                }
-                4 => {
-                    ui.label(saved.local_port.to_string());
-                }
-                5 => {
-                    if !saved.active {
-                        super::pill(ui, "Inactive", p.muted, p);
-                    } else if let Some(forward) = live {
-                        match forward.state() {
-                            ForwardState::Active => {
-                                let text = format!("Listening · {} open", forward.connections.lock().unwrap());
-                                super::pill(ui, &text, p.ok, p).on_hover_text(
+                match column - 1 {
+                    0 => {
+                        if super::link(ui, &saved.name, p) {
+                            actions.push(Action::Select(ObjRef::new(key, &saved.namespace, &saved.name)));
+                        }
+                    }
+                    1 => {
+                        ui.label(RichText::new(&saved.namespace).color(p.muted));
+                    }
+                    2 => {
+                        ui.label(key.to_lowercase());
+                    }
+                    3 => {
+                        ui.label(saved.remote_port.to_string());
+                    }
+                    4 => {
+                        ui.label(saved.local_port.to_string());
+                    }
+                    5 => {
+                        if !saved.active {
+                            super::pill(ui, "Inactive", p.muted, p);
+                        } else if let Some(forward) = live {
+                            match forward.state() {
+                                ForwardState::Active => {
+                                    let text = format!("Listening · {} open", forward.connections.lock().unwrap());
+                                    super::pill(ui, &text, p.ok, p).on_hover_text(
                                     "The local port is listening. This does not check that the target pod is still reachable.",
                                 );
+                                }
+                                ForwardState::Error(e) => {
+                                    super::pill(ui, "Error", p.error, p).on_hover_text(e);
+                                }
                             }
-                            ForwardState::Error(e) => {
-                                super::pill(ui, "Error", p.error, p).on_hover_text(e);
-                            }
+                        } else {
+                            super::pill(ui, "Starting…", p.warning, p);
                         }
-                    } else {
-                        super::pill(ui, "Starting…", p.warning, p);
+                    }
+                    _ => {
+                        if let Some(forward) = live
+                            && super::tool_button(ui, "Open", p).clicked()
+                        {
+                            actions.push(Action::OpenUrl(forward.url()));
+                        }
+                        if saved.active {
+                            if super::tool_button(ui, "Pause", p).clicked() {
+                                actions.push(Action::PauseForward(cluster_id.to_string(), saved.local_port));
+                            }
+                        } else if super::tool_button(ui, "Resume", p).clicked() {
+                            actions.push(Action::ResumeForward(cluster_id.to_string(), saved.clone()));
+                        }
+                        if super::tool_button(ui, "Delete", p).clicked() {
+                            actions.push(Action::DeleteForward(cluster_id.to_string(), saved.local_port));
+                        }
                     }
                 }
-                _ => {
-                    if let Some(forward) = live
-                        && super::tool_button(ui, "Open", p).clicked()
-                    {
-                        actions.push(Action::OpenUrl(forward.url()));
-                    }
-                    if saved.active {
-                        if super::tool_button(ui, "Pause", p).clicked() {
-                            actions.push(Action::PauseForward(cluster_id.to_string(), saved.local_port));
-                        }
-                    } else if super::tool_button(ui, "Resume", p).clicked() {
-                        actions.push(Action::ResumeForward(cluster_id.to_string(), saved.clone()));
-                    }
-                    if super::tool_button(ui, "Delete", p).clicked() {
-                        actions.push(Action::DeleteForward(cluster_id.to_string(), saved.local_port));
-                    }
-                }
-            }
-        });
+            },
+        );
     });
+    if all_checked != was_all_checked {
+        selected = if all_checked {
+            rows.iter().map(|(saved, _)| saved.clone()).collect()
+        } else {
+            Vec::new()
+        };
+    }
+    if actions[initial_actions..].iter().any(|action| {
+        matches!(
+            action,
+            Action::ShowForwardGroup(..)
+                | Action::SaveForwardGroup(..)
+                | Action::AddToForwardGroup(..)
+                | Action::ResumeForwardGroup(..)
+                | Action::DeleteForwardGroup(..)
+                | Action::ApplyForwardGroup(..)
+                | Action::PauseSelectedForwards(..)
+                | Action::DeleteSelectedForwards(..)
+                | Action::PauseForward(..)
+                | Action::ResumeForward(..)
+                | Action::DeleteForward(..)
+                | Action::OpenUrl(..)
+                | Action::Select(..)
+        )
+    }) {
+        selected.clear();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(selection_id, selected));
 }

@@ -93,8 +93,9 @@ pub fn show(
             Page::WorkloadsOverview => super::overview::workloads(ui, view, &conn, p, actions),
             Page::Kind(key) => super::list::show(ui, view, &conn, &key, p, actions),
             Page::PortForwards => {
-                super::scroll_to_edge(ui, space::M, |ui| {
-                    super::overview::forwards(ui, &view.entry.id, forwards, settings, p, actions)
+                let body_height = ui.available_height();
+                super::scroll_to_edge(ui, space::XL, |ui| {
+                    super::overview::forwards(ui, &view.entry.id, forwards, settings, p, actions, body_height)
                 });
             }
             Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),

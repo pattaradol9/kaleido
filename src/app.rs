@@ -184,6 +184,14 @@ pub enum Action {
         name: String,
         port: u16,
     },
+    AddToForwardGroup(String, Vec<crate::settings::SavedForward>),
+    ShowForwardGroup(String, crate::settings::ForwardGroup),
+    SaveForwardGroup(String, Vec<crate::settings::SavedForward>),
+    ResumeForwardGroup(String, crate::settings::ForwardGroup),
+    DeleteForwardGroup(String, String),
+    ApplyForwardGroup(String, Vec<crate::settings::SavedForward>),
+    PauseSelectedForwards(String, Vec<u16>),
+    DeleteSelectedForwards(String, Vec<u16>),
     PauseForward(String, u16),
     ResumeForward(String, crate::settings::SavedForward),
     DeleteForward(String, u16),
@@ -363,6 +371,27 @@ pub enum Dialog {
         local: String,
         open: bool,
     },
+    AddToForwardGroup {
+        cluster_id: String,
+        forwards: Vec<crate::settings::SavedForward>,
+        selected_group: Option<String>,
+    },
+    ShowForwardGroup {
+        cluster_id: String,
+        group: crate::settings::ForwardGroup,
+        editing: bool,
+        remove: Vec<bool>,
+    },
+    SaveForwardGroup {
+        cluster_id: String,
+        forwards: Vec<crate::settings::SavedForward>,
+        name: String,
+    },
+    ResumeForwardGroup {
+        cluster_id: String,
+        forwards: Vec<crate::settings::SavedForward>,
+        ports: Vec<String>,
+    },
     AddKubeconfig {
         path: String,
         pasted: String,
@@ -394,7 +423,15 @@ struct PendingOp {
     selection: Option<(String, Vec<ObjRef>)>,
 }
 
+#[derive(Default)]
+struct ForwardRestore {
+    remaining: usize,
+    restored: usize,
+    errors: Vec<String>,
+}
+
 struct PendingForward {
+    restore: Option<std::rc::Rc<std::cell::RefCell<ForwardRestore>>>,
     task: Task<Forward>,
     open: bool,
     cluster_id: String,
@@ -413,6 +450,32 @@ fn remember_forward(settings: &mut Settings, cluster_id: &str, forward: crate::s
 
 fn same_forward_target(a: &crate::settings::SavedForward, b: &crate::settings::SavedForward) -> bool {
     a.target == b.target && a.namespace == b.namespace && a.name == b.name && a.remote_port == b.remote_port
+}
+
+fn merge_group_forwards(
+    existing: &mut Vec<crate::settings::SavedForward>,
+    incoming: &[crate::settings::SavedForward],
+) -> (usize, usize) {
+    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+    let mut duplicates = 0;
+    for forward in existing.drain(..) {
+        if merged.iter().any(|saved| same_forward_target(saved, &forward)) {
+            duplicates += 1;
+        } else {
+            merged.push(forward);
+        }
+    }
+    let mut added = 0;
+    for forward in incoming {
+        if merged.iter().any(|saved| same_forward_target(saved, forward)) {
+            duplicates += 1;
+        } else {
+            merged.push(forward.clone());
+            added += 1;
+        }
+    }
+    *existing = merged;
+    (added, duplicates)
 }
 
 fn saved_from_live(forward: &Forward) -> crate::settings::SavedForward {
@@ -1083,8 +1146,113 @@ impl App {
                     name,
                     port,
                     local: String::new(),
-                    open: true,
+                    open: false,
                 });
+            }
+            Action::AddToForwardGroup(cluster_id, forwards) => {
+                self.dialog = Some(Dialog::AddToForwardGroup {
+                    cluster_id,
+                    forwards,
+                    selected_group: None,
+                });
+            }
+            Action::ShowForwardGroup(cluster_id, group) => {
+                let remove = vec![false; group.forwards.len()];
+                self.dialog = Some(Dialog::ShowForwardGroup {
+                    cluster_id,
+                    group,
+                    editing: false,
+                    remove,
+                });
+            }
+            Action::SaveForwardGroup(cluster_id, forwards) => {
+                self.dialog = Some(Dialog::SaveForwardGroup {
+                    cluster_id,
+                    forwards,
+                    name: String::new(),
+                });
+            }
+            Action::DeleteForwardGroup(cluster_id, name) => {
+                if let Some(groups) = self.settings.forward_groups.get_mut(&cluster_id) {
+                    groups.retain(|group| group.name != name);
+                    self.settings.save();
+                }
+            }
+            Action::ResumeForwardGroup(cluster_id, group) => {
+                let forwards: Vec<_> =
+                    group
+                        .forwards
+                        .into_iter()
+                        .filter(|requested| {
+                            !self.forwards.iter().any(|f| {
+                                f.cluster_id == cluster_id && same_forward_target(&saved_from_live(f), requested)
+                            }) && !self
+                                .pending_forwards
+                                .iter()
+                                .any(|f| f.cluster_id == cluster_id && same_forward_target(&f.requested, requested))
+                        })
+                        .collect();
+                if forwards.is_empty() {
+                    self.toast("All group connections are already running or starting", false);
+                } else {
+                    let ports = forwards.iter().map(|f| f.local_port.to_string()).collect();
+                    self.dialog = Some(Dialog::ResumeForwardGroup {
+                        cluster_id,
+                        forwards,
+                        ports,
+                    });
+                }
+            }
+            Action::ApplyForwardGroup(cluster_id, forwards) => {
+                let restore = std::rc::Rc::new(std::cell::RefCell::new(ForwardRestore::default()));
+                for forward in forwards {
+                    if let Err(error) = self.resume_forward(ctx, cluster_id.clone(), forward, Some(restore.clone())) {
+                        restore.borrow_mut().errors.push(error);
+                    }
+                }
+                if restore.borrow().remaining == 0 && !restore.borrow().errors.is_empty() {
+                    self.toast(
+                        format!("Failed to resume connections: {}", restore.borrow().errors.join("; ")),
+                        true,
+                    );
+                }
+            }
+            Action::PauseSelectedForwards(cluster_id, ports) => {
+                self.forwards
+                    .retain(|f| f.cluster_id != cluster_id || !ports.contains(&f.local_port));
+                if let Some(saved) = self.settings.port_forwards.get_mut(&cluster_id) {
+                    for config in saved.iter_mut().filter(|f| ports.contains(&f.local_port)) {
+                        config.active = false;
+                    }
+                    self.settings.save();
+                }
+                self.toast(
+                    format!(
+                        "Paused {} port forward{}",
+                        ports.len(),
+                        if ports.len() == 1 { "" } else { "s" }
+                    ),
+                    false,
+                );
+            }
+            Action::DeleteSelectedForwards(cluster_id, ports) => {
+                self.forwards
+                    .retain(|f| f.cluster_id != cluster_id || !ports.contains(&f.local_port));
+                if let Some(saved) = self.settings.port_forwards.get_mut(&cluster_id) {
+                    saved.retain(|f| !ports.contains(&f.local_port));
+                    if saved.is_empty() {
+                        self.settings.port_forwards.remove(&cluster_id);
+                    }
+                    self.settings.save();
+                }
+                self.toast(
+                    format!(
+                        "Deleted {} port forward{}",
+                        ports.len(),
+                        if ports.len() == 1 { "" } else { "s" }
+                    ),
+                    false,
+                );
             }
             Action::PauseForward(cluster_id, local_port) => {
                 self.forwards
@@ -1098,7 +1266,9 @@ impl App {
                 self.toast(format!("Paused forwarding on localhost:{local_port}"), false);
             }
             Action::ResumeForward(cluster_id, requested) => {
-                self.resume_forward(ctx, cluster_id, requested);
+                if let Err(error) = self.resume_forward(ctx, cluster_id, requested, None) {
+                    self.toast(error, true);
+                }
             }
             Action::DeleteForward(cluster_id, local_port) => {
                 self.forwards
@@ -1239,7 +1409,8 @@ impl App {
         ctx: &egui::Context,
         cluster_id: String,
         mut requested: crate::settings::SavedForward,
-    ) {
+        restore: Option<std::rc::Rc<std::cell::RefCell<ForwardRestore>>>,
+    ) -> Result<(), String> {
         let duplicate = self
             .forwards
             .iter()
@@ -1271,18 +1442,15 @@ impl App {
                     })
             });
         if let Some(reason) = duplicate {
-            self.toast(reason, true);
-            return;
+            return Err(reason);
         }
         let Some(conn) = self.clusters.get(&cluster_id).and_then(|v| v.conn().cloned()) else {
-            self.toast("Connect to this cluster to resume the port forward", true);
-            return;
+            return Err("Connect to this cluster to resume the port forward".into());
         };
         requested.active = true;
         let configs = self.settings.port_forwards.entry(cluster_id.clone()).or_default();
-        if let Some(config) = configs.iter_mut().find(|s| s.local_port == requested.local_port) {
-            config.active = true;
-            requested = config.clone();
+        if let Some(config) = configs.iter_mut().find(|s| same_forward_target(s, &requested)) {
+            *config = requested.clone();
         } else {
             configs.push(requested.clone());
         }
@@ -1298,12 +1466,17 @@ impl App {
         let task = Task::spawn(ctx, async move {
             Forward::start(conn, target, namespace, name, remote_port, local_port, repaint).await
         });
+        if let Some(restore) = &restore {
+            restore.borrow_mut().remaining += 1;
+        }
         self.pending_forwards.push(PendingForward {
+            restore,
             task,
             open: false,
             cluster_id,
             requested,
         });
+        Ok(())
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -1329,6 +1502,7 @@ impl App {
         }
         for (id, conn) in connected {
             if let Some(saved) = self.settings.port_forwards.get(&id).cloned() {
+                let restore = std::rc::Rc::new(std::cell::RefCell::new(ForwardRestore::default()));
                 for forward in saved {
                     if !forward.active {
                         continue;
@@ -1357,7 +1531,9 @@ impl App {
                     let task = Task::spawn(ctx, async move {
                         Forward::start(conn, t, ns, name, remote, local, repaint).await
                     });
+                    restore.borrow_mut().remaining += 1;
                     self.pending_forwards.push(PendingForward {
+                        restore: Some(restore.clone()),
                         task,
                         open: false,
                         cluster_id: id.clone(),
@@ -1415,12 +1591,15 @@ impl App {
                     pending.open,
                     pending.cluster_id.clone(),
                     pending.requested.clone(),
+                    pending.restore.clone(),
                 ));
                 false
             }
             None => true,
         });
-        for (result, open, cluster_id, requested) in started {
+        for (result, open, cluster_id, requested, restore) in started {
+            let mut restored = false;
+            let mut restore_error = None;
             match result {
                 // The cluster was disconnected while the forward was starting: dropping it stops it,
                 // instead of leaving a listener on a cluster that is no longer open.
@@ -1434,22 +1613,26 @@ impl App {
                             .is_some_and(|saved| saved.iter().any(|entry| entry == &requested && entry.active));
                     if !still_active {
                         drop(forward);
-                        continue;
+                    } else {
+                        let url = forward.url();
+                        if restore.is_some() {
+                            restored = true;
+                        } else {
+                            self.toast(
+                                format!(
+                                    "Forwarding {url} -> {}/{}:{}",
+                                    forward.namespace, forward.name, forward.remote_port
+                                ),
+                                false,
+                            );
+                        }
+                        if open {
+                            let _ = open::that_detached(&url);
+                        }
+                        let saved = saved_from_live(&forward);
+                        remember_forward(&mut self.settings, &forward.cluster_id, saved);
+                        self.forwards.push(forward);
                     }
-                    let url = forward.url();
-                    self.toast(
-                        format!(
-                            "Forwarding {url} -> {}/{}:{}",
-                            forward.namespace, forward.name, forward.remote_port
-                        ),
-                        false,
-                    );
-                    if open {
-                        let _ = open::that_detached(&url);
-                    }
-                    let saved = saved_from_live(&forward);
-                    remember_forward(&mut self.settings, &forward.cluster_id, saved);
-                    self.forwards.push(forward);
                 }
                 Err(err) => {
                     if requested.local_port != 0
@@ -1459,7 +1642,37 @@ impl App {
                         entry.active = false;
                         self.settings.save();
                     }
-                    self.toast(format!("Port forward failed: {err:#}"), true);
+                    if restore.is_some() {
+                        restore_error = Some(format!(
+                            "{}/{}:{}: {err:#}",
+                            requested.namespace, requested.name, requested.remote_port
+                        ));
+                    } else {
+                        self.toast(format!("Port forward failed: {err:#}"), true);
+                    }
+                }
+            }
+            if let Some(restore) = restore {
+                let mut restore = restore.borrow_mut();
+                restore.remaining -= 1;
+                restore.restored += usize::from(restored);
+                if let Some(error) = restore_error {
+                    restore.errors.push(error);
+                }
+                if restore.remaining == 0 && (restore.restored > 0 || !restore.errors.is_empty()) {
+                    let mut message = format!(
+                        "Restored {} port forward{}",
+                        restore.restored,
+                        if restore.restored == 1 { "" } else { "s" }
+                    );
+                    if !restore.errors.is_empty() {
+                        message.push_str(&format!(
+                            "; {} failed: {}",
+                            restore.errors.len(),
+                            restore.errors.join("; ")
+                        ));
+                    }
+                    self.toast(message, !restore.errors.is_empty());
                 }
             }
         }
@@ -1632,6 +1845,365 @@ impl App {
                             }
                         });
                     }
+                    Dialog::AddToForwardGroup {
+                        cluster_id,
+                        forwards,
+                        selected_group,
+                    } => {
+                        ui::dialog_title(
+                            ui,
+                            "Add to group",
+                            &format!("Choose a group for {} selected connections.", forwards.len()),
+                            &p,
+                        );
+                        ui.label(RichText::new("Group").color(p.muted));
+                        ui.add_space(space::XS);
+                        let label = selected_group.as_deref().unwrap_or("Choose a group…").to_string();
+                        let width = ui.available_width();
+                        ui::select(ui, &label, width, &p, |ui| {
+                            let menu_width = ui.available_width();
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_min_width(menu_width);
+                                    if let Some(groups) = self.settings.forward_groups.get(cluster_id) {
+                                        for group in groups {
+                                            let option = egui::Button::selectable(
+                                                selected_group.as_ref() == Some(&group.name),
+                                                "",
+                                            );
+                                            let response =
+                                                ui.add_sized([ui.available_width(), ui::size::CONTROL], option);
+                                            let font = egui::TextStyle::Body.resolve(ui.style());
+                                            let count = format!("{} connections", group.forwards.len());
+                                            let count_width = ui
+                                                .painter()
+                                                .layout_no_wrap(count.clone(), font.clone(), p.muted)
+                                                .size()
+                                                .x;
+                                            let rect = response.rect.shrink2(egui::vec2(space::M, 0.0));
+                                            let name_rect = egui::Rect::from_min_max(
+                                                rect.min,
+                                                egui::pos2(
+                                                    (rect.right() - count_width - space::M).max(rect.left()),
+                                                    rect.bottom(),
+                                                ),
+                                            );
+                                            ui.painter().with_clip_rect(name_rect).text(
+                                                name_rect.left_center(),
+                                                egui::Align2::LEFT_CENTER,
+                                                &group.name,
+                                                font.clone(),
+                                                p.text,
+                                            );
+                                            ui.painter().text(
+                                                rect.right_center(),
+                                                egui::Align2::RIGHT_CENTER,
+                                                count,
+                                                font,
+                                                p.muted,
+                                            );
+                                            if response.on_hover_text(&group.name).clicked() {
+                                                *selected_group = Some(group.name.clone());
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                        ui::dialog_footer(ui, |ui| {
+                            if ui
+                                .add_enabled_ui(selected_group.is_some(), |ui| ui::primary_button(ui, "Add", &p))
+                                .inner
+                                .clicked()
+                            {
+                                if let Some(group) =
+                                    self.settings.forward_groups.get_mut(cluster_id).and_then(|groups| {
+                                        groups
+                                            .iter_mut()
+                                            .find(|group| Some(&group.name) == selected_group.as_ref())
+                                    })
+                                {
+                                    let (added, duplicates) = merge_group_forwards(&mut group.forwards, forwards);
+                                    let mut message = format!(
+                                        "Added {added} connection{} to {}",
+                                        if added == 1 { "" } else { "s" },
+                                        group.name
+                                    );
+                                    if duplicates > 0 {
+                                        message.push_str(&format!(
+                                            "; removed {duplicates} duplicate{}",
+                                            if duplicates == 1 { "" } else { "s" }
+                                        ));
+                                    }
+                                    self.settings.save();
+                                    actions.push(Action::Toast(message, false));
+                                }
+                                close = true;
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::ShowForwardGroup {
+                        cluster_id,
+                        group,
+                        editing,
+                        remove,
+                    } => {
+                        let subtitle = if *editing {
+                            "Select connections to remove from this group."
+                        } else {
+                            "Connections saved in this group."
+                        };
+                        ui::dialog_title(ui, &group.name, subtitle, &p);
+                        if group.forwards.is_empty() {
+                            ui.label(RichText::new("No connections in this group.").color(p.muted));
+                        } else {
+                            let mut table = egui_extras::TableBuilder::new(ui)
+                                .id_salt("show_group_connections")
+                                .max_scroll_height(320.0)
+                                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+                            if *editing {
+                                table = table.column(egui_extras::Column::exact(32.0));
+                            }
+                            table = table
+                                .column(egui_extras::Column::remainder().clip(true))
+                                .column(egui_extras::Column::exact(88.0));
+                            table
+                                .header(ui::size::TABLE_HEADER, |mut header| {
+                                    if *editing {
+                                        header.col(|ui| {
+                                            let mut all = remove.iter().all(|selected| *selected);
+                                            if ui::checkbox_centered(ui, &mut all, &p).changed() {
+                                                remove.fill(all);
+                                            }
+                                        });
+                                    }
+                                    for title in ["CONNECTION", "LOCAL PORT"] {
+                                        header.col(|ui| {
+                                            ui.label(RichText::new(title).size(11.0).strong().color(p.muted));
+                                        });
+                                    }
+                                })
+                                .body(|body| {
+                                    body.rows(64.0, group.forwards.len(), |mut row| {
+                                        let i = row.index();
+                                        let forward = &group.forwards[i];
+                                        if *editing {
+                                            row.col(|ui| {
+                                                ui::checkbox_centered(ui, &mut remove[i], &p);
+                                            });
+                                        }
+                                        let kind = if forward.target == Target::Pod {
+                                            "Pod"
+                                        } else {
+                                            "Service"
+                                        };
+                                        let details = format!(
+                                            "{kind} · {} · target port {}",
+                                            forward.namespace, forward.remote_port
+                                        );
+                                        row.col(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = space::XXS;
+                                                ui.add(
+                                                    egui::Label::new(RichText::new(&forward.name).strong()).truncate(),
+                                                )
+                                                .on_hover_text(&forward.name);
+                                                ui.add(
+                                                    egui::Label::new(RichText::new(&details).color(p.muted)).truncate(),
+                                                )
+                                                .on_hover_text(&details);
+                                            });
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(forward.local_port.to_string());
+                                        });
+                                    });
+                                });
+                        }
+                        ui::dialog_footer(ui, |ui| {
+                            if *editing {
+                                let count = remove.iter().filter(|selected| **selected).count();
+                                if ui
+                                    .add_enabled_ui(count > 0, |ui| {
+                                        ui::primary_button(ui, &format!("Remove selected ({count})"), &p)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    let mut index = 0;
+                                    group.forwards.retain(|_| {
+                                        let keep = !remove[index];
+                                        index += 1;
+                                        keep
+                                    });
+                                    if let Some(saved) = self
+                                        .settings
+                                        .forward_groups
+                                        .get_mut(cluster_id)
+                                        .and_then(|groups| groups.iter_mut().find(|saved| saved.name == group.name))
+                                    {
+                                        saved.forwards = group.forwards.clone();
+                                        self.settings.save();
+                                    }
+                                    *remove = vec![false; group.forwards.len()];
+                                    *editing = false;
+                                }
+                                if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                    remove.fill(false);
+                                    *editing = false;
+                                }
+                            } else {
+                                if !group.forwards.is_empty() && ui::primary_button(ui, "Edit", &p).clicked() {
+                                    *editing = true;
+                                }
+                                if ui::tool_button(ui, "Close", &p).clicked() {
+                                    close = true;
+                                }
+                            }
+                        });
+                    }
+                    Dialog::SaveForwardGroup {
+                        cluster_id,
+                        forwards,
+                        name,
+                    } => {
+                        ui::dialog_title(
+                            ui,
+                            "Save port forwarding group",
+                            "Save the selected connections for this cluster.",
+                            &p,
+                        );
+                        ui::text_field(ui, name, "Group name", 260.0);
+                        let valid = !name.trim().is_empty()
+                            && !self
+                                .settings
+                                .forward_groups
+                                .get(cluster_id)
+                                .is_some_and(|groups| groups.iter().any(|g| g.name == name.trim()));
+                        if !valid {
+                            ui.label(RichText::new("Enter a unique group name.").color(p.muted));
+                        }
+                        ui::dialog_footer(ui, |ui| {
+                            if valid && ui::primary_button(ui, "Save", &p).clicked() {
+                                self.settings
+                                    .forward_groups
+                                    .entry(cluster_id.clone())
+                                    .or_default()
+                                    .push(crate::settings::ForwardGroup {
+                                        name: name.trim().to_owned(),
+                                        forwards: forwards.clone(),
+                                    });
+                                self.settings.save();
+                                close = true;
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::ResumeForwardGroup {
+                        cluster_id,
+                        forwards,
+                        ports,
+                    } => {
+                        ui::dialog_title(
+                            ui,
+                            "Resume group connections",
+                            "Choose a unique local port for each connection. Existing connections are kept.",
+                            &p,
+                        );
+                        let mut valid = true;
+                        let parsed: Vec<_> = ports
+                            .iter()
+                            .map(|port| port.trim().parse::<u16>().ok().filter(|p| *p != 0))
+                            .collect();
+                        let conflicts: Vec<bool> = forwards
+                            .iter()
+                            .enumerate()
+                            .map(|(i, forward)| {
+                                parsed[i].is_none_or(|port| {
+                                    parsed
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(j, other)| j != i && *other == Some(port))
+                                        || self.forwards.iter().any(|f| f.local_port == port)
+                                        || self.pending_forwards.iter().any(|f| f.requested.local_port == port)
+                                        || self.settings.port_forwards.get(cluster_id).is_some_and(|saved| {
+                                            saved
+                                                .iter()
+                                                .any(|f| f.local_port == port && !same_forward_target(f, forward))
+                                        })
+                                })
+                            })
+                            .collect();
+                        valid &= !conflicts.iter().any(|conflict| *conflict);
+                        egui_extras::TableBuilder::new(ui)
+                            .id_salt("resume_group_connections")
+                            .max_scroll_height(320.0)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(egui_extras::Column::remainder().clip(true))
+                            .column(egui_extras::Column::exact(88.0))
+                            .header(ui::size::TABLE_HEADER, |mut header| {
+                                for title in ["CONNECTION", "LOCAL PORT"] {
+                                    header.col(|ui| {
+                                        ui.label(RichText::new(title).size(11.0).strong().color(p.muted));
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(64.0, forwards.len(), |mut row| {
+                                    let i = row.index();
+                                    let forward = &forwards[i];
+                                    let kind = if forward.target == Target::Pod {
+                                        "Pod"
+                                    } else {
+                                        "Service"
+                                    };
+                                    let details =
+                                        format!("{kind} · {} · target port {}", forward.namespace, forward.remote_port);
+                                    row.col(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = space::XXS;
+                                            ui.add(egui::Label::new(RichText::new(&forward.name).strong()).truncate())
+                                                .on_hover_text(&forward.name);
+                                            ui.add(egui::Label::new(RichText::new(&details).color(p.muted)).truncate())
+                                                .on_hover_text(&details);
+                                            if conflicts[i] {
+                                                ui.label(
+                                                    RichText::new("Choose an available local port").color(p.warning),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    row.col(|ui| {
+                                        ui::text_field(ui, &mut ports[i], "Local port", 88.0);
+                                    });
+                                });
+                            });
+                        ui::dialog_footer(ui, |ui| {
+                            if valid && ui::primary_button(ui, "Resume connections", &p).clicked() {
+                                let requested = forwards
+                                    .iter()
+                                    .zip(&parsed)
+                                    .map(|(f, port)| {
+                                        let mut f = f.clone();
+                                        f.local_port = port.unwrap();
+                                        f
+                                    })
+                                    .collect();
+                                actions.push(Action::ApplyForwardGroup(cluster_id.clone(), requested));
+                                close = true;
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                     Dialog::Forward {
                         target,
                         namespace,
@@ -1704,6 +2276,7 @@ impl App {
                                                 Forward::start(conn, t, ns, n, rp, local_port, c).await
                                             });
                                             self.pending_forwards.push(PendingForward {
+                                                restore: None,
                                                 task,
                                                 open: *open,
                                                 cluster_id: id.clone(),
@@ -1749,6 +2322,7 @@ impl App {
                                         Forward::start(conn, t, ns, n, rp, local_port, c).await
                                     });
                                     self.pending_forwards.push(PendingForward {
+                                        restore: None,
                                         task,
                                         open: *open,
                                         cluster_id: id.clone(),
@@ -2814,5 +3388,29 @@ mod mcp_tests {
         app.finish_mcp_confirmation(false, &egui::Context::default());
         assert!(response.await.unwrap()["error"].is_string());
         assert!(app.mcp_write_tasks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod forward_group_merge_tests {
+    use super::*;
+
+    fn forward(name: &str, port: u16) -> crate::settings::SavedForward {
+        crate::settings::SavedForward {
+            target: Target::Service,
+            namespace: "shop".into(),
+            name: name.into(),
+            remote_port: 80,
+            local_port: port,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn merge_preserves_existing_ports_and_reports_all_duplicates() {
+        let mut existing = vec![forward("api", 8000), forward("api", 8001)];
+        let incoming = vec![forward("api", 9000), forward("web", 8002), forward("web", 9002)];
+        assert_eq!(merge_group_forwards(&mut existing, &incoming), (1, 3));
+        assert_eq!(existing, vec![forward("api", 8000), forward("web", 8002)]);
     }
 }
