@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the agent this build of the app installs. It is also the image tag, so bump it only
 /// together with a new agent image.
-pub const AGENT_VERSION: &str = "0.5.0";
+pub const AGENT_VERSION: &str = "0.0.1";
 /// Image repository the app installs from unless the user points it elsewhere.
 pub const IMAGE_REPO: &str = "ghcr.io/pattaradol9/kaleido-agent";
 /// Namespace that holds everything the app installs. Deleting it uninstalls the lot.
