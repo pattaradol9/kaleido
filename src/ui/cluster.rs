@@ -19,6 +19,7 @@ pub fn show(
     root: &mut egui::Ui,
     view: &mut ClusterView,
     settings: &Settings,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
     p: &Palette,
     forwards: &[Forward],
     update: &crate::update::State,
@@ -71,7 +72,7 @@ pub fn show(
         }
     };
 
-    sidebar(root, view, &conn, settings, p, actions);
+    sidebar(root, view, &conn, settings, textures, p, actions);
     top_bar(root, view, &conn, p, update, actions);
     // The details drawer floats over the page instead of taking width from it. It is measured before
     // the dock so it runs down to the status bar and stays above the dock, even when the dock is maximized.
@@ -244,6 +245,7 @@ fn sidebar(
     view: &mut ClusterView,
     conn: &Connection,
     settings: &Settings,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -274,7 +276,7 @@ fn sidebar(
                 frame.y_range(),
                 Stroke::new(1.0, p.border),
             );
-            cluster_header(ui, view, conn, settings, p);
+            cluster_header(ui, view, conn, settings, textures, p);
             ui.add_space(space::L);
             let width = ui.available_width();
             let find = super::search_field(ui, &mut view.nav_filter, "Find a resource", width, p);
@@ -308,7 +310,14 @@ fn sidebar(
 }
 
 /// The cluster's avatar, name and version, with a dot for the connection state.
-fn cluster_header(ui: &mut egui::Ui, view: &ClusterView, conn: &Connection, settings: &Settings, p: &Palette) {
+fn cluster_header(
+    ui: &mut egui::Ui,
+    view: &ClusterView,
+    conn: &Connection,
+    settings: &Settings,
+    textures: &std::collections::HashMap<String, egui::TextureHandle>,
+    p: &Palette,
+) {
     let name = settings
         .cluster_names
         .get(&view.entry.id)
@@ -316,7 +325,7 @@ fn cluster_header(ui: &mut egui::Ui, view: &ClusterView, conn: &Connection, sett
         .unwrap_or(view.entry.context.clone());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::M;
-        let badge = avatar(ui, &name, 36.0);
+        let badge = super::catalog::avatar_in(ui, textures, &settings.cluster_icons, &view.entry.id, &name, 36.0);
         ui.painter().circle_filled(badge.rect.right_bottom(), 5.5, p.sidebar);
         ui.painter().circle_filled(badge.rect.right_bottom(), 3.8, p.ok);
         ui.vertical(|ui| {
@@ -801,25 +810,6 @@ fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str
         painter.galley(egui::pos2(left, rect.center().y + 2.0), galley, p.muted);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
-    paint_avatar(ui.painter(), rect, name);
-    response
-}
-
-/// A rounded square in the cluster's colour with its initials.
-pub fn paint_avatar(painter: &egui::Painter, rect: egui::Rect, name: &str) {
-    let size = rect.height();
-    painter.rect_filled(rect, size * 0.24, theme::avatar_color(name));
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        theme::initials(name),
-        egui::FontId::new(size * 0.38, theme::semibold()),
-        egui::Color32::WHITE,
-    );
 }
 
 fn namespace_picker(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, width: f32, p: &Palette) {

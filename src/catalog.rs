@@ -119,6 +119,23 @@ pub fn save_pasted(dir: &Path, text: &str) -> Result<PathBuf> {
     unreachable!("exhausted kubeconfig file names")
 }
 
+/// Saves text edited in the app over the kubeconfig at `path`. The text must parse as a kubeconfig,
+/// so a typo can't leave a file the catalog can't read. The previous file is kept as a backup in the
+/// app's config directory, not beside it: a folder added as a source is read file by file, and a
+/// backup there would show its clusters twice.
+pub fn save_edited(path: &Path, text: &str) -> Result<()> {
+    let _: Kubeconfig = serde_yaml_ng::from_str(text).context("not a valid kubeconfig")?;
+    if path.exists() {
+        let previous = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = crate::settings::Settings::dir().join("backups");
+        std::fs::create_dir_all(&dir)?;
+        let stamp = jiff::Timestamp::now().as_nanosecond();
+        write_private(&dir.join(format!("{name}-{stamp}.bak")), &previous)?;
+    }
+    write_private(path, text.as_bytes())
+}
+
 /// Whether `path` is a kubeconfig that [`save_pasted`] stored under `dir`, which only Kaleido made
 /// and so may delete.
 pub fn is_pasted(dir: &Path, path: &Path) -> bool {

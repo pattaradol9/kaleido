@@ -200,6 +200,10 @@ pub enum Action {
     Restart(std::path::PathBuf),
     Pin(String),
     Unpin(String),
+    /// Moves a pinned cluster to a slot in the hotbar's pinned list, before the item now there.
+    MoveHotbar(String, usize),
+    /// Opens the editor for the kubeconfig file at this path.
+    EditKubeconfig(std::path::PathBuf),
     AddKubeconfig,
     ReloadCatalog,
     CommandPalette,
@@ -362,6 +366,11 @@ pub enum Dialog {
     AddKubeconfig {
         path: String,
         pasted: String,
+        error: Option<String>,
+    },
+    EditKubeconfig {
+        path: std::path::PathBuf,
+        text: String,
         error: Option<String>,
     },
     About,
@@ -1159,6 +1168,25 @@ impl App {
                 self.settings.hotbar.retain(|h| *h != id);
                 self.settings.save();
             }
+            Action::MoveHotbar(id, slot) => {
+                if let Some(from) = self.settings.hotbar.iter().position(|h| *h == id) {
+                    let item = self.settings.hotbar.remove(from);
+                    // Taking the item out shifts the slots after it up by one.
+                    let to = if from < slot { slot - 1 } else { slot };
+                    self.settings.hotbar.insert(to.min(self.settings.hotbar.len()), item);
+                    self.settings.save();
+                }
+            }
+            Action::EditKubeconfig(path) => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    self.dialog = Some(Dialog::EditKubeconfig {
+                        path,
+                        text,
+                        error: None,
+                    })
+                }
+                Err(err) => self.toast(format!("Couldn't read {}: {err}", path.display()), true),
+            },
             Action::AddKubeconfig => {
                 self.dialog = Some(Dialog::AddKubeconfig {
                     path: String::new(),
@@ -1689,6 +1717,49 @@ impl App {
                                     });
                                 }
                                 close = true;
+                            }
+                            if ui::tool_button(ui, "Cancel", &p).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::EditKubeconfig { path, text, error } => {
+                        ui::dialog_title(
+                            ui,
+                            "Edit kubeconfig",
+                            &format!(
+                                "{}. Saving keeps the old file in Kaleido's backups folder.",
+                                path.display()
+                            ),
+                            &p,
+                        );
+                        crate::ui::scroll_within(
+                            ui,
+                            space::XL,
+                            egui::ScrollArea::vertical().max_height(380.0),
+                            |area, ui| {
+                                area.show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .code_editor()
+                                            .desired_rows(22)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                })
+                            },
+                        );
+                        if let Some(err) = error {
+                            ui.colored_label(p.error, err.as_str());
+                        }
+                        ui::dialog_footer(ui, |ui| {
+                            if ui::primary_button(ui, "Save", &p).clicked() {
+                                match catalog::save_edited(path, text) {
+                                    Ok(()) => {
+                                        actions.push(Action::ReloadCatalog);
+                                        close = true;
+                                    }
+                                    Err(err) => *error = Some(format!("{err:#}")),
+                                }
                             }
                             if ui::tool_button(ui, "Cancel", &p).clicked() {
                                 close = true;
@@ -2352,9 +2423,11 @@ impl App {
             Screen::Cluster(id) => {
                 let id = id.clone();
                 let (settings, palette, forwards) = (&self.settings, self.palette, &self.forwards);
-                let update = &self.update;
+                let (textures, update) = (&self.icon_textures, &self.update);
                 match self.clusters.get_mut(&id) {
-                    Some(view) => ui::cluster::show(root, view, settings, &palette, forwards, update, &mut actions),
+                    Some(view) => {
+                        ui::cluster::show(root, view, settings, textures, &palette, forwards, update, &mut actions)
+                    }
                     None => self.screen = Screen::Catalog,
                 }
             }

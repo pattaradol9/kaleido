@@ -1,12 +1,13 @@
 //! The hotbar on the far left and the cluster catalog page.
 
-use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Stroke};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 
 use super::{margin_xy, radius, space};
 
 use crate::app::{Action, App, ConnState, Screen};
+use std::collections::{BTreeMap, HashMap};
+
 use crate::catalog::ClusterEntry;
-use crate::settings::CatalogLayout;
 use crate::theme::Weight as _;
 use crate::theme::{self, Palette};
 
@@ -51,15 +52,25 @@ fn parse_hex(hex: &str) -> Option<Color32> {
 /// A cluster's avatar: its uploaded picture, else its chosen colour, else the default colour with
 /// its initials. Used everywhere a cluster is shown with an icon.
 pub fn cluster_avatar(ui: &mut egui::Ui, app: &App, id: &str, name: &str, size: f32) -> egui::Response {
+    avatar_in(ui, &app.icon_textures, &app.settings.cluster_icons, id, name, size)
+}
+
+/// [`cluster_avatar`] from the parts it reads, for code that has them without the whole app.
+pub fn avatar_in(
+    ui: &mut egui::Ui,
+    textures: &HashMap<String, egui::TextureHandle>,
+    icons: &BTreeMap<String, crate::settings::ClusterIcon>,
+    id: &str,
+    name: &str,
+    size: f32,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let corner = size * 0.24;
-    if let Some(texture) = app.icon_textures.get(id) {
+    if let Some(texture) = textures.get(id) {
         egui::Image::new(texture).corner_radius(corner).paint_at(ui, rect);
         return response;
     }
-    let chosen = app
-        .settings
-        .cluster_icons
+    let chosen = icons
         .get(id)
         .and_then(|icon| icon.color.as_deref())
         .and_then(parse_hex);
@@ -150,7 +161,21 @@ pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         });
 }
 
+/// A pinned avatar being dragged to a new place in the hotbar. Only the left button starts one, so
+/// right-clicking an avatar still opens its menu.
+#[derive(Clone)]
+struct HotbarDrag {
+    id: String,
+    name: String,
+    press: egui::Pos2,
+    moving: bool,
+}
+
+/// How far the pointer travels before a press counts as a drag, so a plain click still connects.
+const DRAG_SLOP: f32 = 4.0;
+
 /// Pinned clusters, then connected ones that aren't pinned. The open one gets an accent ring.
+/// Press the left button on a pinned avatar and drag to reorder: it snaps into the nearest gap.
 fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>) {
     let pinned = &app.settings.hotbar;
     let mut ids = pinned.clone();
@@ -159,6 +184,11 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
             ids.push(id.clone());
         }
     }
+    let drag_key = egui::Id::new("hotbar-drag");
+    let mut drag: Option<HotbarDrag> = ui.data(|d| d.get_temp(drag_key));
+    // Each pinned avatar's place in the pinned list and where it is on screen, for snapping.
+    let mut slots: Vec<(usize, egui::Rect)> = Vec::new();
+
     // Room for each avatar's ring (3 points out, 2 wide) with a gap between neighbours.
     let previous_spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = space::L;
@@ -169,6 +199,21 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
         let name = display_name(app, entry);
         let active = matches!(&app.screen, Screen::Cluster(a) if *a == id);
         let r = cluster_avatar(ui, app, &id, &name, 36.0);
+        if let Some(index) = pinned.iter().position(|h| *h == id) {
+            slots.push((index, r.rect));
+            if drag.is_none()
+                && r.contains_pointer()
+                && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+            {
+                let press = ui.ctx().pointer_interact_pos().unwrap_or(r.rect.center());
+                drag = Some(HotbarDrag {
+                    id: id.clone(),
+                    name: name.clone(),
+                    press,
+                    moving: false,
+                });
+            }
+        }
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         if active {
             ui.painter().rect_stroke(
@@ -208,9 +253,84 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
                 actions.push(Action::EditIcon(id.clone()));
                 ui.close();
             }
+            if ui.button("Edit kubeconfig…").clicked() {
+                actions.push(Action::EditKubeconfig(entry.kubeconfig.clone()));
+                ui.close();
+            }
         });
     }
     ui.spacing_mut().item_spacing.y = previous_spacing;
+    hotbar_drag(ui, app, p, drag, drag_key, &slots, actions);
+}
+
+/// Carries a pinned avatar with the pointer once the left button has moved past the slop, shows
+/// the slot it would snap into, and on release moves it there.
+fn hotbar_drag(
+    ui: &mut egui::Ui,
+    app: &App,
+    p: &Palette,
+    drag: Option<HotbarDrag>,
+    key: egui::Id,
+    slots: &[(usize, egui::Rect)],
+    actions: &mut Vec<Action>,
+) {
+    let Some(mut drag) = drag else {
+        ui.data_mut(|d| d.remove::<HotbarDrag>(key));
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let pos = ctx.pointer_interact_pos();
+    if !ui.input(|i| i.pointer.primary_down()) {
+        // Released: move it to the slot it snapped to, unless it was only a click or stayed put.
+        if drag.moving
+            && let Some(pos) = pos
+            && let Some(from) = app.settings.hotbar.iter().position(|h| *h == drag.id)
+        {
+            let (slot, _) = snap(slots, pos.y, app.settings.hotbar.len());
+            if slot != from && slot != from + 1 {
+                actions.push(Action::MoveHotbar(drag.id.clone(), slot));
+            }
+        }
+        ui.data_mut(|d| d.remove::<HotbarDrag>(key));
+        return;
+    }
+    if let Some(pos) = pos {
+        if !drag.moving && pos.distance(drag.press) > DRAG_SLOP {
+            drag.moving = true;
+        }
+        if drag.moving {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            egui::Area::new(egui::Id::new("hotbar-ghost"))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .fixed_pos(pos - egui::vec2(18.0, 18.0))
+                .show(&ctx, |ui| {
+                    cluster_avatar(ui, app, &drag.id, &drag.name, 36.0);
+                });
+            if let Some(from) = app.settings.hotbar.iter().position(|h| *h == drag.id)
+                && let Some((_, first)) = slots.first()
+            {
+                let (slot, y) = snap(slots, pos.y, app.settings.hotbar.len());
+                if slot != from && slot != from + 1 {
+                    ui.painter()
+                        .hline(first.x_range(), y, Stroke::new(2.0, p.accent));
+                }
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(key, drag));
+}
+
+/// The slot nearest the pointer's height, as an index into the pinned list to insert at, and the
+/// y of the line that marks it. Slots sit in the gaps between the avatars.
+fn snap(slots: &[(usize, egui::Rect)], y: f32, pinned_len: usize) -> (usize, f32) {
+    match slots.iter().find(|(_, r)| y < r.center().y) {
+        Some((index, r)) => (*index, r.top() - space::L / 2.0),
+        None => match slots.last() {
+            Some((index, r)) => (index + 1, r.bottom() + space::L / 2.0),
+            None => (pinned_len, y),
+        },
+    }
 }
 
 pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
@@ -222,16 +342,16 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 .inner_margin(margin_xy(space::XXL, space::XL)),
         )
         .show(root, |ui| {
-            let mut picked_layout = None;
+            // Header: the title with a live count, and the actions on the right.
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = space::XXS;
-                    ui.label(RichText::new("Catalog").size(24.0).semibold());
+                    ui.label(RichText::new("Cluster catalog").size(22.0).semibold());
                     let n = app.catalog.clusters.len();
                     let connected = app.clusters.len();
                     ui.label(
                         RichText::new(format!(
-                            "{n} cluster{} from your kubeconfig files · {connected} connected",
+                            "{n} cluster{} · {connected} connected",
                             if n == 1 { "" } else { "s" }
                         ))
                         .color(p.muted),
@@ -257,16 +377,11 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     {
                         actions.push(Action::ReloadCatalog);
                     }
-                    super::search_box(ui, &mut app.catalog_view.search, "Filter clusters", &p);
-                    picked_layout = layout_switch(ui, app.settings.catalog_layout, &p);
                 });
             });
             ui.add_space(space::L);
-            if let Some(layout) = picked_layout {
-                app.settings.catalog_layout = layout;
-                app.settings.save();
-            }
-
+            super::search_box(ui, &mut app.catalog_view.search, "Filter clusters", &p);
+            ui.add_space(space::M);
             for (path, err) in &app.catalog.errors {
                 ui.colored_label(p.error, format!("{}: {err}", path.display()));
             }
@@ -287,6 +402,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 .iter()
                 .filter(|c| {
                     needle.is_empty()
+                        || display_name(app, c).to_lowercase().contains(&needle)
                         || c.context.to_lowercase().contains(&needle)
                         || c.server.to_lowercase().contains(&needle)
                 })
@@ -304,259 +420,91 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
             }
 
             let app: &App = app;
-            match app.settings.catalog_layout {
-                CatalogLayout::List => list(ui, app, &rows, &p, actions),
-                layout => {
-                    let card_w = if layout == CatalogLayout::Compact { 240.0 } else { 330.0 };
-                    super::scroll_to_edge(ui, space::XXL, |ui| {
-                        let gap = 16.0;
-                        let per_row = ((ui.available_width() + gap) / (card_w + gap)).floor().max(1.0) as usize;
-                        for chunk in rows.chunks(per_row) {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for c in chunk {
-                                    if layout == CatalogLayout::Compact {
-                                        compact_card(ui, app, c, card_w, &p, actions);
-                                    } else {
-                                        cluster_card(ui, app, c, card_w, &p, actions);
-                                    }
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    });
-                }
-            }
+            grid(ui, app, &rows, &p, actions);
         });
 }
 
-/// The Cards / Compact / List switch. Returns the layout clicked, if any.
-fn layout_switch(ui: &mut egui::Ui, current: CatalogLayout, p: &Palette) -> Option<CatalogLayout> {
-    let mut picked = None;
-    for (layout, label) in [
-        (CatalogLayout::Cards, "Cards"),
-        (CatalogLayout::Compact, "Compact"),
-        (CatalogLayout::List, "List"),
-    ] {
-        if super::tab(ui, label, layout == current, p).clicked() && layout != current {
-            picked = Some(layout);
+/// Narrowest card the grid hands out, before it starts dropping columns.
+const MIN_CARD: f32 = 300.0;
+/// Widest card. A row with room to spare stays left-aligned rather than stretching cards further.
+const MAX_CARD: f32 = 420.0;
+/// Every card is at least this tall, so the cards in a row line up whatever their text.
+const CARD_HEIGHT: f32 = 128.0;
+
+/// The grid of cluster cards, in kubeconfig order. Starring a card doesn't move it.
+fn grid(ui: &mut egui::Ui, app: &App, rows: &[ClusterEntry], p: &Palette, actions: &mut Vec<Action>) {
+    let gap = space::M;
+    // The scroll bar sits in the page's gutter, like every other scrolling page.
+    super::scroll_to_edge(ui, space::XXL, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+        // As many cards per row as fit at a readable width; the row shares the width evenly.
+        let avail = ui.available_width();
+        let cols = (((avail + gap) / (MIN_CARD + gap)).floor() as usize).max(1);
+        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(MAX_CARD);
+        for chunk in rows.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                for c in chunk {
+                    ui.vertical(|ui| {
+                        ui.set_width(card_w);
+                        cluster_card(ui, app, c, card_w, p, actions);
+                    });
+                }
+            });
         }
-    }
-    picked
+    });
 }
 
+/// One cluster card: avatar and name up top, where the cluster lives, and its connection details
+/// and actions below. Every card in a row is `width` wide and `CARD_HEIGHT` tall.
 fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &Palette, actions: &mut Vec<Action>) {
     let name = display_name(app, c);
     let status = status_of(app, &c.id, p);
+    let connected = app.clusters.contains_key(&c.id);
     let pinned = app.settings.hotbar.contains(&c.id);
-    // The card's click area is registered before its contents, so the buttons on it sit on top and
-    // get their own clicks; anywhere else on the card connects with one click.
-    let builder = egui::UiBuilder::new()
-        .id_salt(("cluster-card", &c.id))
-        .sense(egui::Sense::click());
-    let response = ui
-        .scope_builder(builder, |ui| {
-            let hovered = ui.response().contains_pointer();
-            let mut frame = super::card_frame(p);
-            if hovered {
-                frame = frame
-                    .fill(p.tint(p.text, p.card, 0.03))
-                    .stroke(Stroke::new(1.0, p.tint(p.accent, p.border, 0.55)));
-            }
-            frame.show(ui, |ui| {
-                ui.vertical(|ui| card_body(ui, app, &name, c, status, pinned, width - 34.0, p, actions));
-            });
-        })
-        .response;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-    if response.contains_pointer() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if response.clicked() {
-        actions.push(Action::Connect(c.id.clone()));
-    }
-    response.context_menu(|ui| card_menu(ui, c, pinned, actions));
-}
+    let path = c.kubeconfig.display().to_string();
 
-/// The compact card: avatar, name and status. Every action is in its right-click menu.
-fn compact_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &Palette, actions: &mut Vec<Action>) {
-    let name = display_name(app, c);
-    let status = status_of(app, &c.id, p);
-    let pinned = app.settings.hotbar.contains(&c.id);
-    let builder = egui::UiBuilder::new()
-        .id_salt(("compact-card", &c.id))
-        .sense(egui::Sense::click());
-    let response = ui
-        .scope_builder(builder, |ui| {
-            let hovered = ui.response().contains_pointer();
-            let mut frame = super::card_frame(p);
-            if hovered {
-                frame = frame
-                    .fill(p.tint(p.text, p.card, 0.03))
-                    .stroke(Stroke::new(1.0, p.tint(p.accent, p.border, 0.55)));
+    let inner = super::card_frame(p).show(ui, |ui| {
+        // The frame adds its margin and border around this, so take those off both sizes. Set from
+        // the card's width, not from what is left of the row, so every card in a row matches.
+        ui.set_width(width - 2.0 * space::L - 2.0);
+        ui.set_min_height(CARD_HEIGHT - 2.0 * space::L - 2.0);
+        ui.spacing_mut().item_spacing.y = space::S;
+        // Head: avatar, then the name and server. The text column is sized to leave the star its
+        // slot, so a long name truncates instead of pushing the star out of the card.
+        ui.horizontal(|ui| {
+            let avatar = cluster_avatar(ui, app, &c.id, &name, 36.0);
+            if let Some((color, _)) = status {
+                let dot = avatar.rect.right_bottom() + egui::vec2(-1.0, -1.0);
+                ui.painter().circle_filled(dot, 5.5, p.card);
+                ui.painter().circle_filled(dot, 3.8, color);
             }
-            frame.show(ui, |ui| {
-                ui.set_width(width - 32.0);
-                ui.horizontal(|ui| {
-                    cluster_avatar(ui, app, &c.id, &name, 36.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = space::XS;
-                        ui.add(egui::Label::new(RichText::new(&name).semibold()).truncate());
-                        match status {
-                            Some((color, text)) => super::pill(ui, text, color, p),
-                            None => super::pill(ui, "disconnected", p.muted, p),
-                        };
-                    });
-                });
-            });
-        })
-        .response;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-    if response.contains_pointer() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if response.clicked() {
-        actions.push(Action::Connect(c.id.clone()));
-    }
-    response.context_menu(|ui| card_menu(ui, c, pinned, actions));
-}
-
-/// The table layout: one cluster per row.
-fn list(ui: &mut egui::Ui, app: &App, rows: &[ClusterEntry], p: &Palette, actions: &mut Vec<Action>) {
-    let headers = [
-        ("Name", None),
-        ("Server", None),
-        ("Status", Some(130.0)),
-        ("Kubeconfig", None),
-        ("", Some(200.0)),
-    ];
-    super::data_table(ui, "catalog-list", &headers, rows.len(), p, |ui, row, col| {
-        let c = &rows[row];
-        let name = display_name(app, c);
-        match col {
-            0 => {
-                ui.horizontal(|ui| {
-                    cluster_avatar(ui, app, &c.id, &name, 24.0);
-                    // The name connects, like the Connect button beside it.
-                    if super::link(ui, &name, p) {
+            ui.add_space(space::S);
+            // Leave room for the star and the gap before it, or the card grows past its column.
+            let text_w = ui.available_width() - super::size::CONTROL - space::S;
+            // Set the width, not just the space: the star then sits in the same place on every card.
+            ui.scope(|ui| {
+                ui.set_width(text_w);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = space::XXS;
+                    // The name connects, like the Connect button at the foot of the card.
+                    let name = ui
+                        .add(
+                            egui::Label::new(RichText::new(&name).size(15.0).semibold())
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(&name)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    name.context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
+                    if name.clicked() {
                         actions.push(Action::Connect(c.id.clone()));
                     }
-                });
-            }
-            1 => {
-                ui.add(egui::Label::new(RichText::new(&c.server).color(p.muted)).truncate());
-            }
-            2 => match status_of(app, &c.id, p) {
-                Some((color, text)) => {
-                    super::pill(ui, text, color, p);
-                }
-                None => {
-                    super::pill(ui, "disconnected", p.muted, p);
-                }
-            },
-            3 => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(c.kubeconfig.display().to_string())
-                            .size(12.0)
-                            .color(p.muted),
+                    ui.add(
+                        egui::Label::new(RichText::new(&c.server).size(12.0).color(p.muted)).truncate(),
                     )
-                    .truncate(),
-                );
-            }
-            _ => {
-                ui.horizontal(|ui| {
-                    let connected = app.clusters.contains_key(&c.id);
-                    let open = if connected { "Open" } else { "Connect" };
-                    if super::small_button(ui, open, p).clicked() {
-                        actions.push(Action::Connect(c.id.clone()));
-                    }
-                    let pinned = app.settings.hotbar.contains(&c.id);
-                    let (icon, tip) = if pinned {
-                        (super::Icon::StarFilled, "Unpin from hotbar")
-                    } else {
-                        (super::Icon::Star, "Pin to hotbar")
-                    };
-                    if super::icon_button(ui, icon, tip, p).clicked() {
-                        actions.push(if pinned {
-                            Action::Unpin(c.id.clone())
-                        } else {
-                            Action::Pin(c.id.clone())
-                        });
-                    }
+                    .on_hover_text(&c.server);
                 });
-            }
-        }
-    });
-}
-
-/// Right-click menu on a catalog card.
-fn card_menu(ui: &mut egui::Ui, c: &ClusterEntry, pinned: bool, actions: &mut Vec<Action>) {
-    if ui.button("Change icon…").clicked() {
-        actions.push(Action::EditIcon(c.id.clone()));
-        ui.close();
-    }
-    if pinned {
-        if ui.button("Remove from hotbar").clicked() {
-            actions.push(Action::Unpin(c.id.clone()));
-            ui.close();
-        }
-    } else if ui.button("Pin to hotbar").clicked() {
-        actions.push(Action::Pin(c.id.clone()));
-        ui.close();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn card_body(
-    ui: &mut egui::Ui,
-    app: &App,
-    name: &str,
-    c: &ClusterEntry,
-    status: Option<(egui::Color32, &'static str)>,
-    pinned: bool,
-    width: f32,
-    p: &Palette,
-    actions: &mut Vec<Action>,
-) {
-    ui.set_width(width);
-    ui.horizontal(|ui| {
-        cluster_avatar(ui, app, &c.id, name, 42.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = space::XXS;
-            ui.add(egui::Label::new(RichText::new(name).semibold().size(14.5)).truncate());
-            ui.add(egui::Label::new(RichText::new(&c.server).color(p.muted).size(12.0)).truncate());
-        });
-    });
-    ui.add_space(space::M);
-    ui.horizontal(|ui| {
-        match status {
-            Some((color, text)) => super::pill(ui, text, color, p),
-            None => super::pill(ui, "disconnected", p.muted, p),
-        };
-        if let Some(ns) = &c.namespace {
-            ui.label(RichText::new(ns.to_string()).size(12.0).color(p.muted));
-        }
-    });
-    ui.add_space(space::XS);
-    ui.add(
-        egui::Label::new(
-            RichText::new(c.kubeconfig.display().to_string())
-                .size(11.5)
-                .color(p.muted),
-        )
-        .truncate(),
-    );
-    ui.add_space(space::M);
-    ui.horizontal(|ui| {
-        let open = if status.is_some() { "Open" } else { "Connect" };
-        if super::primary_button(ui, open, p).clicked() {
-            actions.push(Action::Connect(c.id.clone()));
-        }
-        if status.is_some() && super::tool_button(ui, "Disconnect", p).clicked() {
-            actions.push(Action::Disconnect(c.id.clone()));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            });
             let (icon, tip) = if pinned {
                 (super::Icon::StarFilled, "Unpin from hotbar")
             } else {
@@ -570,10 +518,67 @@ fn card_body(
                 });
             }
         });
+        ui.add(egui::Label::new(RichText::new(&path).size(11.0).color(p.muted)).truncate())
+            .on_hover_text(&path);
+        // Foot: the status on the left, the connect action on the right.
+        ui.horizontal(|ui| {
+            match status {
+                Some((color, text)) => super::pill(ui, text, color, p),
+                None => super::pill(ui, "disconnected", p.muted, p),
+            };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Same width for both, so the button doesn't change size when a cluster connects.
+                let open = if connected { "Open" } else { "Connect" };
+                if ui.add(super::Button::new(open, p).small().min_width(96.0)).clicked() {
+                    actions.push(Action::Connect(c.id.clone()));
+                }
+            });
+        });
     });
+    // Lift the card a little under the pointer.
+    if inner.response.hovered() {
+        ui.painter().rect_stroke(
+            inner.response.rect,
+            radius::L,
+            Stroke::new(1.0, p.tint(p.text, p.border, 0.45)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    inner.response.context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
 }
 
-/// The window for changing one cluster's colour and picture. Open from a card or hotbar menu.
+/// Right-click menu on a catalog card.
+fn card_menu(
+    ui: &mut egui::Ui,
+    c: &ClusterEntry,
+    connected: bool,
+    pinned: bool,
+    actions: &mut Vec<Action>,
+) {
+    if ui.button("Change icon…").clicked() {
+        actions.push(Action::EditIcon(c.id.clone()));
+        ui.close();
+    }
+    if ui.button("Edit kubeconfig…").clicked() {
+        actions.push(Action::EditKubeconfig(c.kubeconfig.clone()));
+        ui.close();
+    }
+    if pinned {
+        if ui.button("Remove from hotbar").clicked() {
+            actions.push(Action::Unpin(c.id.clone()));
+            ui.close();
+        }
+    } else if ui.button("Pin to hotbar").clicked() {
+        actions.push(Action::Pin(c.id.clone()));
+        ui.close();
+    }
+    if connected && ui.button("Disconnect").clicked() {
+        actions.push(Action::Disconnect(c.id.clone()));
+        ui.close();
+    }
+}
+
+/// The dialog for changing one cluster's colour and picture. Open from a card or hotbar menu.
 pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>) {
     let Some(id) = app.catalog_view.icon_editor.clone() else {
         return;
@@ -585,19 +590,20 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
     let p = app.palette;
     let name = display_name(app, &entry);
     let current = app.settings.cluster_icons.get(&id).cloned().unwrap_or_default();
-    let mut open = true;
     let mut done = false;
-    egui::Window::new("Cluster icon")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    let modal = egui::Modal::new(egui::Id::new("cluster-icon"))
+        .frame(super::dialog_frame(&p))
+        .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(380.0);
+            // The avatar at its real size, with the name it belongs to.
             ui.horizontal(|ui| {
-                cluster_avatar(ui, app, &id, &name, 64.0);
+                cluster_avatar(ui, app, &id, &name, 72.0);
+                ui.add_space(space::S);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&name).semibold().size(15.0));
+                    ui.spacing_mut().item_spacing.y = space::XXS;
+                    ui.add(egui::Label::new(RichText::new(&name).size(15.0).semibold()).truncate())
+                        .on_hover_text(&name);
                     ui.label(
                         RichText::new("Shown in the catalog and on the hotbar.")
                             .size(12.0)
@@ -606,44 +612,96 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                 });
             });
             ui.add_space(space::L);
+
             caption(ui, "COLOUR", &p);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
                 for hex in ICON_COLORS {
-                    let selected = current.color.as_deref() == Some(hex);
+                    let selected = current.color.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(hex));
                     if swatch(ui, parse_hex(hex).unwrap_or(Color32::GRAY), selected, &p).clicked() {
                         actions.push(Action::SetClusterColor(id.clone(), Some(hex.to_string())));
                     }
                 }
             });
-            ui.add_space(space::S);
+            // A colour of its own sits apart from the presets, labelled, with its code shown.
+            ui.add_space(space::M);
+            let chosen = current.color.as_deref().and_then(parse_hex);
+            let custom = chosen.filter(|c| !ICON_COLORS.iter().any(|h| parse_hex(h) == Some(*c)));
+            let start = chosen.unwrap_or_else(|| theme::avatar_color(&name));
+            let mut rgb = [start.r(), start.g(), start.b()];
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::M;
+                let picker = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().interact_size = egui::vec2(32.0, 32.0);
+                        ui.color_edit_button_srgb(&mut rgb)
+                    })
+                    .inner
+                    .on_hover_text("Pick any colour");
+                if custom.is_some() {
+                    ui.painter().rect_stroke(
+                        picker.rect.expand(3.0),
+                        radius::M,
+                        Stroke::new(2.0, p.accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if picker.changed() {
+                    let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                    actions.push(Action::SetClusterColor(id.clone(), Some(hex)));
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = space::XXS;
+                    match (&current.color, custom) {
+                        (Some(hex), Some(_)) => {
+                            ui.label(RichText::new(format!("Custom {hex}")).size(13.0).semibold());
+                            ui.label(RichText::new("Click the swatch to change it.").size(12.0).color(p.muted));
+                        }
+                        _ => {
+                            ui.label(RichText::new("Custom colour").size(13.0).semibold());
+                            ui.label(RichText::new("Click the swatch to pick any colour.").size(12.0).color(p.muted));
+                        }
+                    }
+                });
+            });
+            ui.add_space(space::M);
             if super::small_button(ui, "Automatic colour", &p).clicked() {
                 actions.push(Action::SetClusterColor(id.clone(), None));
             }
+
             ui.add_space(space::L);
             caption(ui, "PICTURE", &p);
-            ui.horizontal(|ui| {
-                if super::tool_button(ui, "Upload picture…", &p).clicked() {
-                    actions.push(Action::PickClusterImage(id.clone()));
-                }
-                if current.image.is_some() && super::small_button(ui, "Remove picture", &p).clicked() {
-                    actions.push(Action::ClearClusterImage(id.clone()));
-                }
-            });
-            ui.add_space(space::XS);
-            ui.label(
-                RichText::new("PNG or JPEG. Scaled to fit the avatar.")
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            ui.add_space(space::L);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::Frame::new()
+                .fill(p.tint(p.text, p.panel, 0.03))
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(radius::M)
+                .inner_margin(super::margin(space::M))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = space::XXS;
+                            ui.label(RichText::new("Use your own image").size(13.0).semibold());
+                            ui.label(RichText::new("PNG or JPEG, scaled to fit.").size(12.0).color(p.muted));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if super::tool_button(ui, "Upload…", &p).clicked() {
+                                actions.push(Action::PickClusterImage(id.clone()));
+                            }
+                            if current.image.is_some() && super::small_button(ui, "Remove", &p).clicked() {
+                                actions.push(Action::ClearClusterImage(id.clone()));
+                            }
+                        });
+                    });
+                });
+
+            super::dialog_footer(ui, |ui| {
                 if super::primary_button(ui, "Done", &p).clicked() {
                     done = true;
                 }
             });
         });
-    if !open || done {
+    if done || modal.should_close() {
         app.catalog_view.icon_editor = None;
     }
 }
@@ -653,16 +711,33 @@ fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.add_space(space::XS);
 }
 
-/// A colour choice: a filled dot, ringed when it is the current one.
+/// A colour choice: a rounded tile in the colour, with a check and an accent ring when chosen.
 fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-    ui.painter().circle_filled(rect.center(), 10.0, color);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::M, color);
     if selected {
-        ui.painter()
-            .circle_stroke(rect.center(), 13.0, Stroke::new(2.0, p.accent));
+        painter.rect_stroke(
+            rect.expand(3.0),
+            radius::M,
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Outside,
+        );
+        // Dark ticks on light colours, white on dark ones, so the check always reads.
+        let bright = (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) > 150.0;
+        let ink = if bright { Color32::from_gray(20) } else { Color32::WHITE };
+        let c = rect.center();
+        painter.line(
+            vec![c + egui::vec2(-6.0, 0.5), c + egui::vec2(-2.0, 4.5), c + egui::vec2(6.0, -4.0)],
+            Stroke::new(2.0, ink),
+        );
     } else if response.hovered() {
-        ui.painter()
-            .circle_stroke(rect.center(), 13.0, Stroke::new(1.5, p.muted));
+        painter.rect_stroke(
+            rect.expand(3.0),
+            radius::M,
+            Stroke::new(1.5, p.muted),
+            egui::StrokeKind::Outside,
+        );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

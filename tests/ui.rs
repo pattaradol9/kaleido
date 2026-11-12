@@ -501,25 +501,17 @@ fn catalog_connect_button_takes_one_click() {
 }
 
 #[test]
-fn catalog_card_opens_on_one_click() {
+fn catalog_name_opens_on_one_click() {
     let mut h = harness(1440.0, 900.0);
     on_catalog(&mut h);
     let _runtime = runtime().enter();
-    // The middle of the card, between the status pill and the kubeconfig path, away from its buttons.
-    // The widest node with the cluster's name is the card; the hotbar avatar has it too.
-    let card = h
+    let name = h
         .get_all_by_label("demo-cluster")
-        .map(|n| n.rect())
-        .max_by(|a, b| a.width().total_cmp(&b.width()))
-        .expect("demo card");
-    h.hover_at(egui::pos2(card.center().x, card.center().y));
+        .max_by(|a, b| a.rect().width().total_cmp(&b.rect().width()))
+        .expect("cluster name");
+    name.click();
     settle(&mut h);
-    h.snapshot("catalog_hover");
-    h.drag_at(egui::pos2(card.center().x, card.center().y));
-    h.step();
-    h.drop_at(egui::pos2(card.center().x, card.center().y));
-    settle(&mut h);
-    assert!(screen_is_cluster(&h), "one click on the card must open the cluster");
+    assert!(screen_is_cluster(&h), "one click on the cluster name must open it");
 }
 
 #[test]
@@ -547,12 +539,14 @@ fn pods_follow_a_live_resize() {
 }
 
 #[test]
-fn catalog_compact_layout() {
+fn catalog_saved_compact_layout_uses_list() {
     let mut h = harness(1440.0, 900.0);
     h.state_mut().settings.catalog_layout = kaleido::settings::CatalogLayout::Compact;
     h.state_mut().screen = Screen::Catalog;
     settle(&mut h);
-    h.snapshot("catalog_compact");
+    assert!(h.query_all_by_label("Compact").next().is_none());
+    assert!(h.query_all_by_label("Cards").next().is_none());
+    h.snapshot("catalog_list");
 }
 
 #[test]
