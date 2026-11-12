@@ -18,7 +18,7 @@ use crate::theme::{self, Palette};
 pub fn show(
     root: &mut egui::Ui,
     view: &mut ClusterView,
-    settings: &Settings,
+    settings: &mut Settings,
     textures: &std::collections::HashMap<String, egui::TextureHandle>,
     p: &Palette,
     forwards: &[Forward],
@@ -92,18 +92,11 @@ pub fn show(
             Page::ClusterOverview => super::overview::cluster(ui, view, &conn, p, actions),
             Page::WorkloadsOverview => super::overview::workloads(ui, view, &conn, p, actions),
             Page::Kind(key) => super::list::show(ui, view, &conn, &key, p, actions),
-            Page::PortForwards => super::overview::forwards(
-                ui,
-                &view.entry.id,
-                forwards,
-                settings
-                    .port_forwards
-                    .get(&view.entry.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-                p,
-                actions,
-            ),
+            Page::PortForwards => {
+                super::scroll_to_edge(ui, space::M, |ui| {
+                    super::overview::forwards(ui, &view.entry.id, forwards, settings, p, actions)
+                });
+            }
             Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),

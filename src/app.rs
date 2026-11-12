@@ -411,6 +411,21 @@ fn remember_forward(settings: &mut Settings, cluster_id: &str, forward: crate::s
     settings.save();
 }
 
+fn same_forward_target(a: &crate::settings::SavedForward, b: &crate::settings::SavedForward) -> bool {
+    a.target == b.target && a.namespace == b.namespace && a.name == b.name && a.remote_port == b.remote_port
+}
+
+fn saved_from_live(forward: &Forward) -> crate::settings::SavedForward {
+    crate::settings::SavedForward {
+        target: forward.target,
+        namespace: forward.namespace.clone(),
+        name: forward.name.clone(),
+        remote_port: forward.remote_port,
+        local_port: forward.local_port,
+        active: true,
+    }
+}
+
 pub struct App {
     pub settings: Settings,
     mcp_bridge: Option<crate::mcp::bridge::Bridge>,
@@ -1083,48 +1098,7 @@ impl App {
                 self.toast(format!("Paused forwarding on localhost:{local_port}"), false);
             }
             Action::ResumeForward(cluster_id, requested) => {
-                if self
-                    .forwards
-                    .iter()
-                    .any(|f| f.cluster_id == cluster_id && f.local_port == requested.local_port)
-                    || self
-                        .pending_forwards
-                        .iter()
-                        .any(|p| p.cluster_id == cluster_id && p.requested.local_port == requested.local_port)
-                {
-                    return;
-                }
-                let Some(conn) = self.clusters.get(&cluster_id).and_then(|v| v.conn().cloned()) else {
-                    self.toast("Connect to this cluster to resume the port forward", true);
-                    return;
-                };
-                let mut requested = requested;
-                requested.active = true;
-                let configs = self.settings.port_forwards.entry(cluster_id.clone()).or_default();
-                if let Some(config) = configs.iter_mut().find(|s| s.local_port == requested.local_port) {
-                    config.active = true;
-                    requested = config.clone();
-                } else {
-                    configs.push(requested.clone());
-                }
-                self.settings.save();
-                let (target, namespace, name, remote_port, local_port, repaint) = (
-                    requested.target,
-                    requested.namespace.clone(),
-                    requested.name.clone(),
-                    requested.remote_port,
-                    requested.local_port,
-                    ctx.clone(),
-                );
-                let task = Task::spawn(ctx, async move {
-                    Forward::start(conn, target, namespace, name, remote_port, local_port, repaint).await
-                });
-                self.pending_forwards.push(PendingForward {
-                    task,
-                    open: false,
-                    cluster_id,
-                    requested,
-                });
+                self.resume_forward(ctx, cluster_id, requested);
             }
             Action::DeleteForward(cluster_id, local_port) => {
                 self.forwards
@@ -1258,6 +1232,78 @@ impl App {
             Action::CloseWindow => self.quit(ctx),
             Action::Quit => self.quit(ctx),
         }
+    }
+
+    fn resume_forward(
+        &mut self,
+        ctx: &egui::Context,
+        cluster_id: String,
+        mut requested: crate::settings::SavedForward,
+    ) {
+        let duplicate = self
+            .forwards
+            .iter()
+            .filter(|forward| forward.cluster_id == cluster_id)
+            .find_map(|forward| {
+                let active = saved_from_live(forward);
+                (same_forward_target(&active, &requested)
+                    || (requested.local_port != 0 && active.local_port == requested.local_port))
+                    .then(|| {
+                        format!(
+                            "{}/{} port {} is already connected",
+                            requested.namespace, requested.name, requested.remote_port
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.pending_forwards
+                    .iter()
+                    .filter(|pending| pending.cluster_id == cluster_id)
+                    .find_map(|pending| {
+                        (same_forward_target(&pending.requested, &requested)
+                            || (requested.local_port != 0 && pending.requested.local_port == requested.local_port))
+                            .then(|| {
+                                format!(
+                                    "{}/{} port {} is already connecting",
+                                    requested.namespace, requested.name, requested.remote_port
+                                )
+                            })
+                    })
+            });
+        if let Some(reason) = duplicate {
+            self.toast(reason, true);
+            return;
+        }
+        let Some(conn) = self.clusters.get(&cluster_id).and_then(|v| v.conn().cloned()) else {
+            self.toast("Connect to this cluster to resume the port forward", true);
+            return;
+        };
+        requested.active = true;
+        let configs = self.settings.port_forwards.entry(cluster_id.clone()).or_default();
+        if let Some(config) = configs.iter_mut().find(|s| s.local_port == requested.local_port) {
+            config.active = true;
+            requested = config.clone();
+        } else {
+            configs.push(requested.clone());
+        }
+        self.settings.save();
+        let (target, namespace, name, remote_port, local_port, repaint) = (
+            requested.target,
+            requested.namespace.clone(),
+            requested.name.clone(),
+            requested.remote_port,
+            requested.local_port,
+            ctx.clone(),
+        );
+        let task = Task::spawn(ctx, async move {
+            Forward::start(conn, target, namespace, name, remote_port, local_port, repaint).await
+        });
+        self.pending_forwards.push(PendingForward {
+            task,
+            open: false,
+            cluster_id,
+            requested,
+        });
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -1401,14 +1447,7 @@ impl App {
                     if open {
                         let _ = open::that_detached(&url);
                     }
-                    let saved = crate::settings::SavedForward {
-                        target: forward.target,
-                        namespace: forward.namespace.clone(),
-                        name: forward.name.clone(),
-                        remote_port: forward.remote_port,
-                        local_port: forward.local_port,
-                        active: true,
-                    };
+                    let saved = saved_from_live(&forward);
                     remember_forward(&mut self.settings, &forward.cluster_id, saved);
                     self.forwards.push(forward);
                 }
@@ -2422,7 +2461,7 @@ impl App {
             Screen::Preferences => ui::prefs::show(root, self, &mut actions),
             Screen::Cluster(id) => {
                 let id = id.clone();
-                let (settings, palette, forwards) = (&self.settings, self.palette, &self.forwards);
+                let (settings, palette, forwards) = (&mut self.settings, self.palette, &self.forwards);
                 let (textures, update) = (&self.icon_textures, &self.update);
                 match self.clusters.get_mut(&id) {
                     Some(view) => {

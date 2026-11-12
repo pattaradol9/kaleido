@@ -131,6 +131,9 @@ async fn accept_loop(
                 continue;
             }
         };
+        // A new client reached the local listener, so an error from an earlier transfer is stale.
+        // The transfer task below will publish a fresh error if this attempt also fails.
+        *state.lock().unwrap() = ForwardState::Active;
         *connections.lock().unwrap() += 1;
         let (conn, namespace, name, state, connections, ctx) = (
             conn.clone(),
@@ -159,7 +162,11 @@ async fn accept_loop(
             let mut s = state.lock().unwrap();
             match result {
                 Ok(()) => *s = ForwardState::Active,
-                Err(err) => *s = ForwardState::Error(err.to_string()),
+                // Browser reloads and clients that close early can reset one TCP stream while
+                // the listener and Kubernetes tunnel remain healthy. Do not leave the whole
+                // forward in Error for these per-connection disconnects.
+                Err(err) if transfer_error_is_transient(&err) => *s = ForwardState::Active,
+                Err(err) => *s = ForwardState::Error(format!("{err:#}")),
             }
             ctx.request_repaint();
         });
@@ -172,6 +179,16 @@ fn accept_error_is_transient(err: &std::io::Error) -> bool {
         err.kind(),
         ConnectionAborted | ConnectionReset | Interrupted | WouldBlock
     )
+}
+
+fn transfer_error_is_transient(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    err.downcast_ref::<std::io::Error>().is_some_and(|err| {
+        matches!(
+            err.kind(),
+            BrokenPipe | ConnectionAborted | ConnectionReset | Interrupted | UnexpectedEof | WouldBlock
+        )
+    })
 }
 
 /// Picks the pod and container port behind a forward target. Services go to a ready pod matching
@@ -194,17 +211,24 @@ async fn resolve(conn: &Connection, target: Target, namespace: &str, name: &str,
         .join(",");
     let pods: Api<Pod> = Api::namespaced(conn.client.clone(), namespace);
     let list = pods.list(&ListParams::default().labels(&label_selector)).await?;
+    // Forward only to a pod Kubernetes currently considers a ready service endpoint. Falling
+    // back to the first selector match can pick a starting, terminating, or unhealthy pod; the
+    // local listener then appears healthy while every request fails with a reset from that pod.
     let pod = list
         .items
         .iter()
         .find(|p| {
-            p.status
-                .as_ref()
-                .and_then(|s| s.conditions.as_ref())
-                .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
+            p.metadata.deletion_timestamp.is_none()
+                && p.status.as_ref().is_some_and(|status| {
+                    status.phase.as_deref() == Some("Running")
+                        && status.conditions.as_ref().is_some_and(|conditions| {
+                            conditions
+                                .iter()
+                                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+                        })
+                })
         })
-        .or(list.items.first())
-        .context("no pods back this service")?;
+        .with_context(|| format!("service {name} has no ready pods matching its selector"))?;
 
     let svc_port = spec
         .ports

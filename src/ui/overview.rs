@@ -863,10 +863,15 @@ pub fn forwards(
     ui: &mut egui::Ui,
     cluster_id: &str,
     forwards: &[Forward],
-    saved: &[crate::settings::SavedForward],
+    settings: &crate::settings::Settings,
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    let saved = settings
+        .port_forwards
+        .get(cluster_id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut rows: Vec<(crate::settings::SavedForward, Option<&Forward>)> = saved
         .iter()
         .map(|saved| {
