@@ -56,6 +56,8 @@ struct FilterKey {
     clock: u64,
     /// Leave out the caller's view of a call between meshed workloads (the callee's shows it).
     hide_duplicates: bool,
+    /// Keep only requests from outside the cluster.
+    inbound: bool,
     /// Only the requests of one line of the map: the keys of the caller and the callee.
     pair: Option<(String, String)>,
 }
@@ -120,6 +122,8 @@ pub struct NetworkState {
     suggest_closed: Option<(String, usize)>,
     /// Show both sidecar views of a call between meshed workloads.
     both_legs: bool,
+    /// Keep only requests from outside the cluster; in-cluster calls are hidden.
+    inbound_only: bool,
     resolver: Option<(u64, Resolver)>,
     shown: Option<(FilterKey, Vec<Arc<Traffic>>)>,
     view: View,
@@ -424,9 +428,7 @@ pub fn show(
             ui.label(RichText::new("Filter traffic").semibold().color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Type to search · Ctrl+Space for suggestions")
-                        .size(11.5)
-                        .color(p.muted),
+                    RichText::new("Ctrl+Space for suggestions").size(11.5).color(p.muted),
                 );
             });
         });
@@ -470,6 +472,7 @@ pub fn show(
                     0
                 },
                 hide_duplicates: !state.both_legs,
+                inbound: state.inbound_only,
                 pair: if state.view == View::List {
                     state.pair.clone()
                 } else {
@@ -505,6 +508,11 @@ pub fn show(
                 state.view = view;
             }
         }
+        ui.add_space(space::M);
+        super::checkbox(ui, &mut state.inbound_only, "Inbound only", p).on_hover_text(
+            "Show only traffic from outside the cluster. Requests between in-cluster workloads \
+             — health checks, DNS lookups and pod-to-pod calls — are hidden.",
+        );
         if notes.keys().any(|(_, topic)| topic == "Sidecars") {
             ui.add_space(space::M);
             super::checkbox(ui, &mut state.both_legs, "Both sidecar views", p).on_hover_text(
@@ -590,10 +598,8 @@ pub fn show(
     }
     let headers = [
         ("Time", Some(104.0)),
-        ("Source", Some(190.0)),
-        ("Destination", Some(190.0)),
         ("", Some(64.0)),
-        ("Request", None),
+        ("Path", None),
         ("Status", Some(150.0)),
         ("Latency", Some(80.0)),
         ("Size", Some(76.0)),
@@ -604,7 +610,7 @@ pub fn show(
         super::card(ui, p, |ui| {
             super::data_table(ui, "traffic", &headers, rows.len(), p, |ui, row, column| {
                 let t = &rows[row];
-                cell(ui, t, column, resolver, p, &mut open, &mut add_term);
+                cell(ui, t, column, p, &mut open, &mut add_term);
             });
         });
     });
@@ -874,20 +880,25 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         });
     });
 
-    ui.horizontal(|ui| {
-        let (label, icon) = if state.filter_builder_open {
-            ("Close builder", super::Icon::Close)
-        } else {
-            ("Build filter", super::Icon::Sliders)
-        };
-        if ui.add(super::Button::new(label, p).small().icon(icon)).clicked() {
+    // The one-click quick filters directly under the field, with the guided builder as the last
+    // chip of the row, so every easy path sits in one place.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
+        ui.label(RichText::new("Quick filters").size(12.0).color(p.muted));
+        for (label, term) in CHIPS {
+            let on = term_position(&state.query, term).is_some();
+            if chip(ui, label, on, p).on_hover_text(term).clicked() {
+                toggle_term(&mut state.query, term);
+                state.caret = state.query.chars().count();
+                state.reparse();
+            }
+        }
+        if chip(ui, "Build filter", state.filter_builder_open, p)
+            .on_hover_text("Choose a field and value; Kaleido writes the term for you")
+            .clicked()
+        {
             state.filter_builder_open = !state.filter_builder_open;
         }
-        ui.label(
-            RichText::new("Choose a field and value; Kaleido writes the query for you")
-                .size(12.0)
-                .color(p.muted),
-        );
     });
     if state.filter_builder_open {
         let field_help = traffic_query::FIELDS
@@ -996,7 +1007,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
     // The list of suggestions, under the field.
     state.suggest_area = None;
     let mut clicked = None;
-    if !suggestions.items.is_empty() {
+    if !suggestions.items.is_empty() && field_rect.is_positive() {
         let list = egui::Area::new(id.with("suggestions"))
             .order(egui::Order::Foreground)
             .fixed_pos(field_rect.left_bottom() + egui::vec2(0.0, space::XS))
@@ -1096,7 +1107,13 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
-        ui.label(RichText::new("Ask AI").semibold().color(p.accent));
+        // The label sits in a slot as tall as the field, centred the same way its text is, so
+        // the two line up instead of the label riding the top of the row.
+        ui.allocate_ui_with_layout(
+            egui::vec2(0.0, super::size::CONTROL - 2.0),
+            Layout::left_to_right(Align::Center),
+            |ui| ui.label(RichText::new("Ask AI").semibold().color(p.accent)),
+        );
         let field_width = (ui.available_width() - 124.0).max(120.0);
         let (response, _) = query_field(
             ui,
@@ -1122,8 +1139,9 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                     let endpoint = settings.ai_endpoint.clone();
                     let model = settings.ai_model.clone();
                     let question = state.ai_question.trim().to_string();
+                    let context = ai_context(feed.as_ref(), resolver.as_ref().map(|(_, r)| r), &state.query);
                     state.ai_task = Some(Task::spawn(&ctx, async move {
-                        crate::ai::suggest_query(provider, endpoint, model, key, question).await
+                        crate::ai::suggest_query(provider, endpoint, model, key, question, context).await
                     }));
                 }
                 Ok(None) => {
@@ -1140,7 +1158,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Suggested:").color(p.muted));
             ui.label(RichText::new(&proposal).monospace().color(p.accent));
-            if super::small_button(ui, "Use query", p).clicked() {
+            if ui.add(super::Button::new("Use query", p).small().primary()).clicked() {
                 state.set_query(&proposal);
                 state.ai_proposal = None;
             }
@@ -1153,19 +1171,36 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p.error)).wrap());
     }
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
-        ui.label(RichText::new("Quick filters").size(12.0).color(p.muted));
-        for (label, term) in CHIPS {
-            let on = term_position(&state.query, term).is_some();
-            if chip(ui, label, on, p).on_hover_text(term).clicked() {
-                toggle_term(&mut state.query, term);
-                state.caret = state.query.chars().count();
-                state.reparse();
-            }
-        }
-    });
     state.resolver = resolver;
+}
+
+/// What the AI query helper is told about the capture: the query being refined, and the service
+/// and namespace names it actually holds, so a suggestion can use real names.
+fn ai_context(
+    feed: Option<&Arc<std::sync::Mutex<observe::Feed>>>,
+    resolver: Option<&Resolver>,
+    query: &str,
+) -> String {
+    let mut context = format!(
+        "Current query: {}\n",
+        if query.trim().is_empty() { "(none)" } else { query.trim() }
+    );
+    let names = |field: Field| -> String {
+        dynamic_values(feed, resolver, field)
+            .into_iter()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let services = names(Field::Service);
+    if !services.is_empty() {
+        context.push_str(&format!("Services in this capture: {services}\n"));
+    }
+    let namespaces = names(Field::Ns);
+    if !namespaces.is_empty() {
+        context.push_str(&format!("Namespaces in this capture: {namespaces}\n"));
+    }
+    context
 }
 
 /// A quick filter: a rounded label that fills with the accent colour while it is on.
@@ -1742,6 +1777,12 @@ fn matches(t: &Traffic, key: &FilterKey, query: &Query, resolver: Option<&Resolv
     {
         return false;
     }
+    // An inbound request comes from outside the cluster: its caller isn't any workload, service
+    // or node the cluster knows. The rest — health checks, DNS lookups, pod-to-pod calls — is
+    // internal.
+    if key.inbound && resolver.and_then(|r| r.named_end(t, true)).is_some() {
+        return false;
+    }
     if let Some((from, to)) = &key.pair {
         let group = |e: &Endpoint, is_client: bool| {
             resolver
@@ -1825,7 +1866,6 @@ fn cell(
     ui: &mut egui::Ui,
     t: &Arc<Traffic>,
     column: usize,
-    resolver: Option<&Resolver>,
     p: &Palette,
     open: &mut Option<Arc<Traffic>>,
     add_term: &mut Option<String>,
@@ -1842,14 +1882,7 @@ fn cell(
                     .color(p.muted),
             );
         }
-        1 | 2 => {
-            let (text, hover) = label(resolver, t, column == 1);
-            let known = resolver.and_then(|r| r.named_end(t, column == 1)).is_some();
-            let color = if known { p.text } else { p.muted };
-            ui.add(egui::Label::new(RichText::new(text).color(color)).truncate())
-                .on_hover_text(hover);
-        }
-        3 => {
+        1 => {
             let (text, color) = match &**t {
                 Traffic::Http(h) => (method_label(h), p.accent),
                 Traffic::Dns(_) => ("DNS", p.warning),
@@ -1858,7 +1891,7 @@ fn cell(
             let text: String = text.chars().take(8).collect();
             super::tag(ui, &text, color, p);
         }
-        4 => {
+        2 => {
             let text = match &**t {
                 Traffic::Http(h) => {
                     let scheme = if h.tls { "https://" } else { "" };
@@ -1874,7 +1907,7 @@ fn cell(
                 *open = Some(t.clone());
             }
         }
-        5 => match &**t {
+        3 => match &**t {
             Traffic::Http(h) => {
                 let (text, color) = status_look(h, p);
                 super::pill(ui, &text, color, p);
@@ -1896,7 +1929,7 @@ fn cell(
                 super::pill(ui, &text, color, p).on_hover_text(&q.result);
             }
         },
-        6 => {
+        4 => {
             let us = match &**t {
                 Traffic::Http(h) => h.latency_us,
                 Traffic::Dns(d) => d.latency_us,
@@ -1910,7 +1943,7 @@ fn cell(
             }
         }
     }
-    let choices = filter_choices(t, column, resolver);
+    let choices = filter_choices(t, column);
     if !choices.is_empty() {
         menu.context_menu(|ui| {
             for (text, term) in &choices {
@@ -1924,33 +1957,20 @@ fn cell(
 }
 
 /// What a right click on a cell offers: the menu text and the term it adds to the query.
-fn filter_choices(t: &Traffic, column: usize, resolver: Option<&Resolver>) -> Vec<(String, String)> {
+fn filter_choices(t: &Traffic, column: usize) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut both = |what: String, field: &str, value: &str| {
         out.push((format!("Only {what}"), traffic_query::term(field, value, false)));
         out.push((format!("Hide {what}"), traffic_query::term(field, value, true)));
     };
     match column {
-        1 | 2 => {
-            let e = end_of(resolver, t, column == 1);
-            let field = if column == 1 { "src" } else { "dst" };
-            let shown: String = e.label.chars().take(40).collect();
-            both(
-                format!("{} {shown}", if column == 1 { "from" } else { "to" }),
-                field,
-                &e.label,
-            );
-            if !e.namespace.is_empty() {
-                both(format!("namespace {}", e.namespace), "ns", &e.namespace);
-            }
-        }
-        3 => match t {
+        1 => match t {
             Traffic::Http(h) if h.is_grpc() => both("gRPC calls".into(), "proto", "grpc"),
             Traffic::Http(h) => both(format!("{} requests", h.method), "method", &h.method),
             Traffic::Dns(_) => both("DNS lookups".into(), "proto", "dns"),
             Traffic::Query(q) => both(format!("{} commands", q.operation), "op", &q.operation),
         },
-        4 => match t {
+        2 => match t {
             Traffic::Http(h) => {
                 let path = h.path.split('?').next().unwrap_or(&h.path);
                 both(format!("path {path}"), "path", path);
@@ -1961,7 +1981,7 @@ fn filter_choices(t: &Traffic, column: usize, resolver: Option<&Resolver>) -> Ve
             Traffic::Dns(d) => both(format!("lookups of {}", d.name), "dns", &d.name),
             Traffic::Query(q) => both(format!("{} commands", q.operation), "op", &q.operation),
         },
-        5 => match t {
+        3 => match t {
             Traffic::Http(h) => match h.grpc_status {
                 Some(code) => both(format!("gRPC {}", grpc_status_name(code)), "grpc", &code.to_string()),
                 None => both(format!("status {}", h.status), "status", &h.status.to_string()),
@@ -2317,17 +2337,18 @@ mod tests {
             rcode: Some("NXDOMAIN".into()),
             answers: vec![],
         });
-        for column in 1..=5 {
-            let choices = filter_choices(&dns, column, None);
+        for column in 1..=3 {
+            let choices = filter_choices(&dns, column);
             assert!(!choices.is_empty(), "column {column} offers nothing");
             for (text, term) in choices {
                 assert!(Query::parse(&term).is_ok(), "{text}: {term:?} can't be read");
             }
         }
-        let status = filter_choices(&dns, 5, None);
+        let status = filter_choices(&dns, 3);
         assert_eq!(status[0].1, "rcode:NXDOMAIN");
         assert_eq!(status[1].1, "-rcode:NXDOMAIN");
-        assert!(filter_choices(&dns, 0, None).is_empty());
+        assert!(filter_choices(&dns, 0).is_empty());
+        assert!(filter_choices(&dns, 4).is_empty());
     }
 
     #[test]

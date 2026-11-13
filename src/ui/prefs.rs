@@ -439,6 +439,13 @@ impl AiSetupState {
         self.chat_input.clear();
         self.chat_messages.clear();
     }
+
+    /// Forget the test conversation, keeping the connection state and models.
+    fn clear_chat(&mut self) {
+        self.chat_task = None;
+        self.chat_input.clear();
+        self.chat_messages.clear();
+    }
 }
 
 fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
@@ -802,32 +809,78 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 .size(12.0)
                 .color(p.muted),
         );
-        if !app.ai_setup.chat_messages.is_empty() {
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = space::S;
-                for (question, answer) in &app.ai_setup.chat_messages {
-                    ui.label(RichText::new("You").size(11.0).semibold().color(p.muted));
-                    ui.label(question);
-                    ui.label(RichText::new("AI").size(11.0).semibold().color(p.accent));
-                    ui.label(answer);
+        ui.add_space(space::S);
+        let input_id = egui::Id::new("ai-test-input");
+        // The transcript sits in a recessed well; the newest message stays in view.
+        egui::Frame::new()
+            .fill(p.field())
+            .stroke(egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)))
+            .corner_radius(radius::L)
+            .inner_margin(margin(space::M))
+            .show(ui, |ui| {
+                if app.ai_setup.chat_messages.is_empty() {
+                    ui.set_min_size(egui::vec2(ui.available_width(), 150.0));
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(space::L);
+                        ui.label(RichText::new("No messages yet").size(13.0).semibold().color(p.muted));
+                        ui.add_space(space::XXS);
+                        ui.label(
+                            RichText::new("Send one of these to check the connection")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        ui.add_space(space::S);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = space::S;
+                            ui.spacing_mut().item_spacing.y = space::XS;
+                            for suggestion in AI_TEST_SUGGESTIONS {
+                                if super::small_button(ui, suggestion, p).clicked() {
+                                    app.ai_setup.chat_input = suggestion.to_string();
+                                    ui.memory_mut(|mem| mem.request_focus(input_id));
+                                }
+                            }
+                        });
+                        ui.add_space(space::S);
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = space::M;
+                            let waiting = app.ai_setup.chat_task.is_some();
+                            let count = app.ai_setup.chat_messages.len();
+                            for (i, (question, answer)) in app.ai_setup.chat_messages.iter().enumerate() {
+                                chat_bubble(ui, p, true, question, false);
+                                chat_bubble(ui, p, false, answer, waiting && i + 1 == count);
+                            }
+                        });
                 }
             });
-        }
         let mut send = false;
+        let mut clear = false;
+        ui.add_space(space::S);
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 100.0).max(120.0);
-            let response = ui.add_sized(
-                [width, super::size::CONTROL],
-                super::text_edit(&mut app.ai_setup.chat_input, "Ask a test question…", width),
-            );
+            let right = if app.ai_setup.chat_messages.is_empty() { 64.0 } else { 128.0 };
+            let width = (ui.available_width() - right).max(160.0);
+            let response =
+                ui.add(super::text_edit(&mut app.ai_setup.chat_input, "Ask a test question…", width).id(input_id));
             let has_key = !key.trim().is_empty() || present;
-            let can_send = has_key && !app.ai_setup.chat_input.trim().is_empty() && app.ai_setup.chat_task.is_none();
-            send = ui.add_enabled(can_send, super::Button::new("Send", p)).clicked()
+            let can_send =
+                has_key && !app.ai_setup.chat_input.trim().is_empty() && app.ai_setup.chat_task.is_none();
+            if !app.ai_setup.chat_messages.is_empty() {
+                clear = super::small_button(ui, "Clear", p).clicked();
+            }
+            send = ui.add_enabled(can_send, super::Button::new("Send", p).primary()).clicked()
                 || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_send);
             if app.ai_setup.chat_task.is_some() {
-                ui.add(egui::Spinner::new());
+                ui.add(egui::Spinner::new().size(16.0).color(p.accent));
             }
         });
+        if clear {
+            app.ai_setup.clear_chat();
+        }
         if send {
             let question = app.ai_setup.chat_input.trim().to_string();
             app.ai_setup.chat_input.clear();
@@ -864,8 +917,58 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
     ui.add_space(space::M);
-    ui.label(RichText::new("Only the question and query instructions are sent. Captured requests stay on this computer and are filtered locally.").size(12.0).color(p.muted));
+    ui.label(RichText::new("Only the question, the query instructions, and the service and namespace names the capture holds are sent. Captured requests stay on this computer and are filtered locally.").size(12.0).color(p.muted));
     changed
+}
+
+/// Suggestions offered when the AI setup tester has no messages yet.
+const AI_TEST_SUGGESTIONS: [&str; 3] = [
+    "Say hello in one short sentence.",
+    "In one sentence, what can you help with?",
+    "Reply with exactly: connected.",
+];
+
+/// One bubble of the AI setup tester: the question (`mine`) hugs the right in an accent-tinted
+/// bubble, the reply hugs the left in a card. A `pending` reply shows a spinner; a failed one is
+/// coloured as an error.
+fn chat_bubble(ui: &mut egui::Ui, p: &Palette, mine: bool, text: &str, pending: bool) {
+    ui.with_layout(Layout::top_down(if mine { Align::Max } else { Align::Min }), |ui| {
+        ui.label(
+            RichText::new(if mine { "You" } else { "AI" })
+                .size(10.5)
+                .semibold()
+                .color(p.muted),
+        );
+        let mut corner = egui::CornerRadius::same(radius::L);
+        if mine {
+            corner.se = radius::S;
+        } else {
+            corner.sw = radius::S;
+        }
+        let frame = egui::Frame::new().corner_radius(corner).inner_margin(margin_xy(space::M, space::S));
+        let frame = if mine {
+            frame.fill(p.tint(p.accent, p.card, 0.16))
+        } else {
+            frame.fill(p.card).stroke(egui::Stroke::new(1.0, p.border))
+        };
+        frame.show(ui, |ui| {
+            ui.set_max_width((ui.available_width() * 0.78).min(520.0));
+            if pending {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    ui.label(RichText::new("Thinking…").size(13.0).color(p.muted));
+                });
+            } else {
+                ui.label(
+                    RichText::new(text).size(13.0).color(if !mine && text.starts_with("Request failed") {
+                        p.error
+                    } else {
+                        p.text
+                    }),
+                );
+            }
+        });
+    });
 }
 
 fn kubeconfig(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {

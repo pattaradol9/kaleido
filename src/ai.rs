@@ -278,15 +278,18 @@ pub fn delete_key(provider: Provider) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ask a provider to translate a request into a query.
+/// Ask a provider to translate a request into a query. `context` says what the current capture
+/// holds — the query being refined and the service and namespace names — so the answer can use
+/// real names.
 pub async fn suggest_query(
     provider: Provider,
     endpoint: String,
     model: String,
     key: String,
     question: String,
+    context: String,
 ) -> anyhow::Result<String> {
-    tokio::task::spawn_blocking(move || suggest_query_sync(provider, endpoint, model, key, question))
+    tokio::task::spawn_blocking(move || suggest_query_sync(provider, endpoint, model, key, question, context))
         .await
         .context("AI request task failed")?
 }
@@ -368,7 +371,55 @@ fn chat_sync(
     Ok(answer.to_string())
 }
 
-const SYSTEM_PROMPT: &str = "Translate the user's request into exactly one Kaleido Network Traffic query. Return only the query, with no markdown or explanation. Use only these fields: proto, method, path, host, url, status, grpc, dns, qtype, rcode, op, sql, result, db, user, src, dst, service, ns, src.ns, dst.ns, ip, src.ip, dst.ip, port, src.port, dst.port, node, latency, size, req.size, age, header, req.header, res.header, body, req.body, res.body, error. Terms are field:value and are combined with spaces (AND); use OR only if needed. Values may use wildcards. Examples: status:5xx age:<5m ; dst:payments latency:>250ms error:true ; proto:grpc grpc:>0. If the request is ambiguous, return the broadest useful query.";
+/// The instruction for turning a plain-language request into a query. Built from the field
+/// catalogue, so it cannot drift from the grammar the parser accepts.
+fn system_prompt() -> String {
+    let fields = crate::k8s::traffic_query::FIELDS
+        .iter()
+        .map(|f| {
+            let names = std::iter::once(f.name).chain(f.aliases.iter().copied()).collect::<Vec<_>>().join("/");
+            format!("- {names}: {}", f.help)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Turn the user's request into exactly one Kaleido traffic query. \
+Reply with the query on a single line and nothing else: no markdown, no quotes, no explanation.
+
+Grammar
+- Terms are field:value joined by spaces, which means AND: status:5xx method:POST.
+- OR between terms, parentheses to group: status:5xx OR status:4xx.
+- A leading minus excludes a term: -path:/health*.
+- Operators: : substring match, case-insensitive; = exact; ~ regular expression; > >= < <= for numbers; \
+400..499 range; commas mean any of: method:GET,HEAD; * wildcard, then the whole value has to fit: path:/api/*.
+- A bare word or \"quoted phrase\" searches all of a call's text and the names at both ends.
+- Numbers take units: latency:>250ms, size:>1KiB, age:<5m. age is how long ago the call happened.
+- A field a call doesn't have never matches it: status:500 skips DNS lookups, and -status:500 keeps them.
+
+Fields
+{fields}
+
+Guidance
+- General failures are error:true; use status, grpc or rcode only when the request names that kind of failure.
+- Slow means latency; use a threshold such as latency:>500ms unless the request gives one.
+- Recent, or last N minutes, is age:<Nm; leave age out when no time is meant.
+- The capture context lists the services and namespaces this capture holds. Use those exact names when \
+they clearly match the request, and never invent names.
+- If the request adjusts the current query, keep its terms and change only what is asked.
+- Prefer two or three sharp terms over a long query; when the request is ambiguous, return the broadest \
+useful query.
+
+Examples (request -> query)
+failed requests -> error:true
+5xx from checkout in the last five minutes -> status:5xx dst:checkout age:<5m
+slow gRPC calls -> proto:grpc latency:>500ms
+failed DNS lookups -> proto:dns rcode:NXDOMAIN
+POSTs except health checks -> method:POST -path:/health*
+errors between the shop and billing namespaces -> error:true src.ns:shop dst.ns:billing
+requests carrying an authorization header -> req.header:authorization
+large responses -> size:>100KiB"
+    )
+}
 
 fn suggest_query_sync(
     provider: Provider,
@@ -376,7 +427,14 @@ fn suggest_query_sync(
     model: String,
     key: String,
     question: String,
+    context: String,
 ) -> anyhow::Result<String> {
+    let system_prompt = system_prompt();
+    let question = if context.trim().is_empty() {
+        question
+    } else {
+        format!("{}\n\nCapture context:\n{}", question.trim(), context.trim())
+    };
     let endpoint = endpoint.trim().trim_end_matches('/');
     let (url, request_body) = match provider.api() {
         Api::OpenAiCompatible => (
@@ -386,7 +444,7 @@ fn suggest_query_sync(
                 "temperature": 0,
                 "max_tokens": 1024,
                 "messages": [
-                    {"role":"system","content":SYSTEM_PROMPT},
+                    {"role":"system","content":system_prompt},
                     {"role":"user","content":question}
                 ]
             }),
@@ -397,7 +455,7 @@ fn suggest_query_sync(
                 "model": model,
                 "max_tokens": 1024,
                 "temperature": 0,
-                "system": SYSTEM_PROMPT,
+                "system": system_prompt,
                 "messages": [{"role":"user","content":question}]
             }),
         ),
@@ -406,7 +464,7 @@ fn suggest_query_sync(
             json!({
                 "model": model,
                 "input": question,
-                "system_instruction": SYSTEM_PROMPT,
+                "system_instruction": system_prompt,
                 "generation_config":{"temperature":0,"max_output_tokens":1024},
                 "store": false
             }),
@@ -450,6 +508,12 @@ fn suggest_query_sync(
         .and_then(|text| text.strip_suffix("```"))
         .unwrap_or(content)
         .trim();
+    // Some models label the answer despite being told not to.
+    let query = query
+        .strip_prefix("Query:")
+        .or_else(|| query.strip_prefix("query:"))
+        .map(str::trim)
+        .unwrap_or(query);
     ensure!(!query.is_empty(), "AI provider returned an empty query");
     ensure!(query.len() <= 512, "AI query is too long");
     crate::k8s::traffic_query::Query::parse(query)
