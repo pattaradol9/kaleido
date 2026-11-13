@@ -383,3 +383,94 @@ pub fn show(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> egui::R
     icon.paint(ui.painter(), rect.center(), size, color);
     response
 }
+
+/// LobeHub AI provider logo, rendered from its bundled static SVG asset.
+pub fn provider(ui: &mut egui::Ui, provider: crate::ai::Provider, size: f32, color: Color32) -> egui::Response {
+    use crate::ai::Provider;
+
+    if provider == Provider::Custom {
+        return show(ui, Icon::Network, size, color);
+    }
+    let (name, svg, multicolor) = match provider {
+        Provider::OpenAi => ("openai", include_str!("../../assets/brands/ai/openai.svg"), false),
+        Provider::Anthropic => ("anthropic", include_str!("../../assets/brands/ai/anthropic.svg"), false),
+        Provider::Gemini => ("gemini", include_str!("../../assets/brands/ai/gemini-color.svg"), true),
+        Provider::Xai => ("xai", include_str!("../../assets/brands/ai/xai.svg"), false),
+        Provider::DeepSeek => (
+            "deepseek",
+            include_str!("../../assets/brands/ai/deepseek-color.svg"),
+            true,
+        ),
+        Provider::Mistral => (
+            "mistral",
+            include_str!("../../assets/brands/ai/mistral-color.svg"),
+            true,
+        ),
+        Provider::Groq => ("groq", include_str!("../../assets/brands/ai/groq.svg"), false),
+        Provider::Cerebras => ("cerebras", include_str!("../../assets/brands/ai/cerebras.svg"), false),
+        Provider::OpenRouter => (
+            "openrouter",
+            include_str!("../../assets/brands/ai/openrouter-color.svg"),
+            true,
+        ),
+        Provider::Together => (
+            "together",
+            include_str!("../../assets/brands/ai/together-color.svg"),
+            true,
+        ),
+        Provider::Fireworks => (
+            "fireworks",
+            include_str!("../../assets/brands/ai/fireworks-color.svg"),
+            true,
+        ),
+        Provider::Perplexity => (
+            "perplexity",
+            include_str!("../../assets/brands/ai/perplexity-color.svg"),
+            true,
+        ),
+        Provider::Cohere => ("cohere", include_str!("../../assets/brands/ai/cohere-color.svg"), true),
+        Provider::Nvidia => ("nvidia", include_str!("../../assets/brands/ai/nvidia-color.svg"), true),
+        Provider::HuggingFace => (
+            "huggingface",
+            include_str!("../../assets/brands/ai/huggingface-color.svg"),
+            true,
+        ),
+        Provider::Cloudflare => (
+            "cloudflare",
+            include_str!("../../assets/brands/ai/cloudflare-color.svg"),
+            true,
+        ),
+        Provider::Novita => ("novita", include_str!("../../assets/brands/ai/novita-color.svg"), true),
+        Provider::GitHub => ("github", include_str!("../../assets/brands/ai/github.svg"), false),
+        Provider::Custom => unreachable!(),
+    };
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(("lobe-provider-icon", name));
+    let texture = match ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        Some(texture) => texture,
+        None => {
+            let owned;
+            let svg = if multicolor {
+                svg
+            } else {
+                owned = svg.replace("currentColor", "#ffffff");
+                &owned
+            };
+            let Ok(image) = egui_extras::image::load_svg_bytes_with_size(
+                svg.as_bytes(),
+                egui::SizeHint::Width(96),
+                &Default::default(),
+            ) else {
+                return ui.allocate_response(egui::Vec2::splat(size), egui::Sense::hover());
+            };
+            let texture = ctx.load_texture(format!("lobe-provider-{name}"), image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+            texture
+        }
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    let uv = egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+    ui.painter()
+        .image(texture.id(), rect, uv, if multicolor { Color32::WHITE } else { color });
+    response
+}

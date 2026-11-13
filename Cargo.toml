@@ -45,8 +45,9 @@ tar = "0.4"
 regex = "1"
 rmcp = { version = "3.9.0", features = ["transport-io", "transport-streamable-http-server"] }
 flate2 = "1.1.10"
-ureq = "3.4.2"
+ureq = { version = "3.4.2", features = ["json"] }
 http = "1.5.0"
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
 toml_edit = "0.25"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 # The font parser egui itself uses (through epaint), to check a system font before handing it over.

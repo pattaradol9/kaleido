@@ -56,6 +56,11 @@ pub struct Settings {
     pub show_cert_manager_menu: bool,
     /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
     pub observe_image: String,
+    /// API base URL for the selected BYOK Traffic query provider.
+    pub ai_provider: crate::ai::Provider,
+    pub ai_endpoint: String,
+    /// Model name understood by the configured compatible endpoint.
+    pub ai_model: String,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
     pub read_only: bool,
@@ -134,6 +139,9 @@ impl Default for Settings {
             show_istio_menu: true,
             show_cert_manager_menu: true,
             observe_image: String::new(),
+            ai_provider: crate::ai::Provider::default(),
+            ai_endpoint: "https://api.openai.com/v1".into(),
+            ai_model: crate::ai::Provider::OpenAi.model().into(),
             read_only: false,
         }
     }

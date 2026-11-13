@@ -1,5 +1,6 @@
 //! Kaleido's library crate: cluster access and the egui views, shared by the app and its smoke test.
 
+pub mod ai;
 pub mod app;
 pub mod app_menu;
 pub mod catalog;

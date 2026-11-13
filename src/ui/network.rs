@@ -100,6 +100,16 @@ pub struct NetworkState {
     /// The text the bar was last read from.
     parsed_text: String,
     query_error: Option<ParseError>,
+    /// Natural language request for the BYOK traffic query helper.
+    ai_question: String,
+    ai_task: Option<Task<String>>,
+    ai_proposal: Option<String>,
+    ai_error: Option<String>,
+    /// Guided filter builder state.
+    filter_builder_open: bool,
+    filter_builder_field: usize,
+    filter_builder_match: usize,
+    filter_builder_value: String,
     /// Where the caret was in the query bar, in characters.
     caret: usize,
     /// The suggestion picked with the arrow keys.
@@ -420,7 +430,7 @@ pub fn show(
                 );
             });
         });
-        query_bar(ui, state, p);
+        query_bar(ui, state, settings, p);
     });
     // With the line gap the ui adds after it, this makes the block's gap below one `space::M`.
     ui.add_space(space::M - ui.spacing().item_spacing.y);
@@ -737,6 +747,7 @@ fn query_field(
     width: f32,
     id: egui::Id,
     completion_open: bool,
+    hint: &str,
     p: &Palette,
 ) -> (egui::text_edit::TextEditOutput, egui::Rect) {
     let frame = egui::Frame::new()
@@ -760,7 +771,7 @@ fn query_field(
                         escape: completion_open,
                     })
                     .font(egui::TextStyle::Monospace)
-                    .hint_text(RichText::new("Query the traffic… e.g. status:5xx service:checkout").color(p.muted))
+                    .hint_text(RichText::new(hint).color(p.muted))
                     .frame(egui::Frame::NONE)
                     .desired_width((ui.available_width() - clear).max(40.0))
                     .show(ui);
@@ -780,7 +791,7 @@ fn query_field(
 
 /// The query bar under the capture controls: a field that takes the page's query language, the
 /// quick filters, and a help that lists what can be asked.
-fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
+fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p: &Palette) {
     use egui::{Key, Modifiers};
     let ctx = ui.ctx().clone();
     let id = egui::Id::new("traffic-query");
@@ -851,6 +862,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
                 ui.available_width().max(200.0),
                 id,
                 !suggestions.items.is_empty(),
+                "Query the traffic… e.g. status:5xx service:checkout",
                 p,
             );
             field_rect = rect;
@@ -861,6 +873,125 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
             }
         });
     });
+
+    ui.horizontal(|ui| {
+        let (label, icon) = if state.filter_builder_open {
+            ("Close builder", super::Icon::Close)
+        } else {
+            ("Build filter", super::Icon::Sliders)
+        };
+        if ui.add(super::Button::new(label, p).small().icon(icon)).clicked() {
+            state.filter_builder_open = !state.filter_builder_open;
+        }
+        ui.label(
+            RichText::new("Choose a field and value; Kaleido writes the query for you")
+                .size(12.0)
+                .color(p.muted),
+        );
+    });
+    if state.filter_builder_open {
+        let field_help = traffic_query::FIELDS
+            .get(state.filter_builder_field)
+            .map(|field| field.help)
+            .unwrap_or("Choose a field to filter by.");
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(super::radius::L)
+            .inner_margin(super::margin(space::L))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    super::glyph::show(ui, super::Icon::Sliders, 16.0, p.accent);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Add a condition").semibold().color(p.text));
+                        ui.label(
+                            RichText::new("New conditions are combined with AND")
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                    });
+                });
+                ui.add_space(space::S);
+                ui.separator();
+                ui.add_space(space::S);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::M;
+                    let fields = traffic_query::FIELDS;
+                    if state.filter_builder_field >= fields.len() {
+                        state.filter_builder_field = 0;
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("FIELD").size(10.0).semibold().color(p.muted));
+                        egui::ComboBox::from_id_salt("traffic-filter-field")
+                            .selected_text(fields[state.filter_builder_field].name)
+                            .width(136.0)
+                            .show_ui(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                    for (index, field) in fields.iter().enumerate() {
+                                        ui.selectable_value(&mut state.filter_builder_field, index, field.name)
+                                            .on_hover_text(field.help);
+                                    }
+                                });
+                            });
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("MATCH").size(10.0).semibold().color(p.muted));
+                        egui::ComboBox::from_id_salt("traffic-filter-match")
+                            .selected_text(
+                                ["contains", "exactly", "greater than", "less than"][state.filter_builder_match.min(3)],
+                            )
+                            .width(136.0)
+                            .show_ui(ui, |ui| {
+                                for (index, label) in
+                                    ["contains", "exactly", "greater than", "less than"].iter().enumerate()
+                                {
+                                    ui.selectable_value(&mut state.filter_builder_match, index, *label);
+                                }
+                            });
+                    });
+                    let input_width = (ui.available_width() - 112.0).clamp(160.0, 380.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("VALUE").size(10.0).semibold().color(p.muted));
+                        ui.add_sized(
+                            [input_width, super::size::CONTROL],
+                            super::text_edit(&mut state.filter_builder_value, "Type a value…", input_width),
+                        );
+                    });
+                    let valid = !state.filter_builder_value.trim().is_empty();
+                    ui.vertical(|ui| {
+                        ui.label(" ");
+                        if ui
+                            .add_enabled(valid, super::Button::new("Add condition", p).primary())
+                            .clicked()
+                        {
+                            let name = fields[state.filter_builder_field].name;
+                            let value = state.filter_builder_value.trim();
+                            let value = if value.chars().any(char::is_whitespace) {
+                                format!("\"{}\"", value.replace('"', "\\\""))
+                            } else {
+                                value.to_string()
+                            };
+                            let operator = match state.filter_builder_match {
+                                1 => "=",
+                                2 => ">",
+                                3 => "<",
+                                _ => "",
+                            };
+                            let term = format!("{name}:{operator}{value}");
+                            if !state.query.trim().is_empty() {
+                                state.query.push(' ');
+                            }
+                            state.query.push_str(&term);
+                            state.caret = state.query.chars().count();
+                            state.filter_builder_value.clear();
+                            state.reparse();
+                        }
+                    });
+                });
+                ui.add_space(space::XS);
+                ui.label(RichText::new(field_help).size(11.0).color(p.muted));
+            });
+    }
 
     // The list of suggestions, under the field.
     state.suggest_area = None;
@@ -961,6 +1092,65 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, p: &Palette) {
             )
             .wrap(),
         );
+    }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S;
+        ui.label(RichText::new("Ask AI").semibold().color(p.accent));
+        let field_width = (ui.available_width() - 124.0).max(120.0);
+        let (response, _) = query_field(
+            ui,
+            &mut state.ai_question,
+            field_width,
+            egui::Id::new("traffic-ai-question"),
+            false,
+            "Ask in plain language… e.g. failed requests to checkout in the last 5 minutes",
+            p,
+        );
+        let can_ask = state.ai_task.is_none() && !state.ai_question.trim().is_empty();
+        let clicked = ui
+            .add_enabled(can_ask, super::Button::new("Suggest query", p))
+            .clicked();
+        let enter = response.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if clicked || (enter && can_ask) {
+            state.ai_error = None;
+            state.ai_proposal = None;
+            let provider = settings.ai_provider;
+            let key = crate::ai::read_key(provider);
+            match key {
+                Ok(Some(key)) => {
+                    let endpoint = settings.ai_endpoint.clone();
+                    let model = settings.ai_model.clone();
+                    let question = state.ai_question.trim().to_string();
+                    state.ai_task = Some(Task::spawn(&ctx, async move {
+                        crate::ai::suggest_query(provider, endpoint, model, key, question).await
+                    }));
+                }
+                Ok(None) => {
+                    state.ai_error = Some(format!("Set a {} API key in Preferences > AI first.", provider.name()))
+                }
+                Err(error) => state.ai_error = Some(format!("Couldn't read API key: {error:#}")),
+            }
+        }
+        if state.ai_task.is_some() {
+            ui.add(egui::Spinner::new());
+        }
+    });
+    if let Some(proposal) = state.ai_proposal.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Suggested:").color(p.muted));
+            ui.label(RichText::new(&proposal).monospace().color(p.accent));
+            if super::small_button(ui, "Use query", p).clicked() {
+                state.set_query(&proposal);
+                state.ai_proposal = None;
+            }
+            if super::mini_close(ui, "Dismiss suggestion", p) {
+                state.ai_proposal = None;
+            }
+        });
+    }
+    if let Some(error) = &state.ai_error {
+        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p.error)).wrap());
     }
 
     ui.horizontal_wrapped(|ui| {
@@ -1072,6 +1262,12 @@ fn refresh_status(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Conn
 
 /// Collects results of background work.
 fn poll(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Connection>, actions: &mut Vec<Action>) {
+    if let Some(result) = task::poll(&mut state.ai_task) {
+        match result {
+            Ok(query) => state.ai_proposal = Some(query),
+            Err(error) => state.ai_error = Some(format!("AI query failed: {error:#}")),
+        }
+    }
     if let Some(result) = task::poll(&mut state.status_task) {
         state.status = Some(result.map_err(|e| format!("{e:#}")));
     }

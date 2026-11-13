@@ -19,6 +19,7 @@ enum Section {
     ClusterMenus,
     Helm,
     Traffic,
+    AI,
     Mcp,
     Kubeconfig,
     Clusters,
@@ -27,13 +28,14 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 11] = [
+    const ALL: [Section; 12] = [
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
         Section::ClusterMenus,
         Section::Helm,
         Section::Traffic,
+        Section::AI,
         Section::Mcp,
         Section::Kubeconfig,
         Section::Clusters,
@@ -49,6 +51,7 @@ impl Section {
             Section::ClusterMenus => "Cluster menus",
             Section::Helm => "Helm",
             Section::Traffic => "Traffic",
+            Section::AI => "AI",
             Section::Mcp => "MCP",
             Section::Kubeconfig => "Kubeconfig sources",
             Section::Clusters => "Cluster names",
@@ -69,6 +72,9 @@ impl Section {
                 "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions. Kaleido finds istioctl by itself, and can install it."
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
+            Section::AI => {
+                "Configure BYOK for natural language Traffic queries. The API key is stored in your OS credential store."
+            }
             Section::Mcp => "Control which clusters AI clients may access through Kaleido.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
             Section::Clusters => "Names shown in place of the context name. Clear a name to go back to the context.",
@@ -140,6 +146,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::ClusterMenus => changed |= cluster_menus(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
                     Section::Traffic => changed |= traffic(ui, app, &p),
+                    Section::AI => changed |= ai_settings(ui, app, &p),
                     Section::Mcp => mcp(ui, app, &p, actions),
                     Section::Kubeconfig => changed |= kubeconfig(ui, app, actions, &p),
                     Section::Clusters => changed |= clusters(ui, app, &p),
@@ -411,6 +418,29 @@ pub struct IstioctlSetup {
     install: super::helm::Loadable<(String, std::path::PathBuf)>,
 }
 
+#[derive(Default)]
+pub struct AiSetupState {
+    test: Option<crate::task::Task<Vec<String>>>,
+    test_provider: Option<crate::ai::Provider>,
+    chat_task: Option<crate::task::Task<String>>,
+    chat_input: String,
+    chat_messages: Vec<(String, String)>,
+    pub models: Vec<String>,
+    pub message: Option<(String, bool)>,
+}
+
+impl AiSetupState {
+    fn reset(&mut self) {
+        self.test = None;
+        self.test_provider = None;
+        self.models.clear();
+        self.message = None;
+        self.chat_task = None;
+        self.chat_input.clear();
+        self.chat_messages.clear();
+    }
+}
+
 fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "", |ui| {
@@ -541,6 +571,300 @@ fn traffic(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             },
         );
     });
+    changed
+}
+
+fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let ctx = ui.ctx().clone();
+    let mut changed = false;
+    if let Some(result) = crate::task::poll(&mut app.ai_setup.test) {
+        let provider = app.ai_setup.test_provider.take().unwrap_or(app.settings.ai_provider);
+        match result {
+            Ok(models) => {
+                let count = models.len();
+                if !models.contains(&app.settings.ai_model) {
+                    app.settings.ai_model = models[0].clone();
+                    changed = true;
+                }
+                app.ai_setup.models = models;
+                app.ai_setup.message = Some((format!("Connection successful · {count} models loaded"), true));
+                let key_id = egui::Id::new("ai-key-entry").with(provider.icon());
+                let present_id = egui::Id::new("ai-key-present").with(provider.icon());
+                ctx.data_mut(|d| {
+                    d.insert_temp(key_id, String::new());
+                    d.insert_temp(present_id, true);
+                });
+            }
+            Err(error) => app.ai_setup.message = Some((format!("Connection failed: {error:#}"), false)),
+        }
+    }
+    if let Some(result) = crate::task::poll(&mut app.ai_setup.chat_task) {
+        match result {
+            Ok(answer) => {
+                if let Some((_, reply)) = app.ai_setup.chat_messages.last_mut() {
+                    *reply = answer;
+                }
+            }
+            Err(error) => {
+                if let Some((_, reply)) = app.ai_setup.chat_messages.last_mut() {
+                    *reply = format!("Request failed: {error:#}");
+                }
+            }
+        }
+    }
+    let previous_provider = app.settings.ai_provider;
+    let mut selected_provider = previous_provider;
+    group(ui, p, "Traffic query assistant", |ui| {
+        setting(ui, p, "Provider", "Choose a hosted AI API provider", |ui| {
+            ui.horizontal(|ui| {
+                super::glyph::provider(ui, selected_provider, 18.0, p.text);
+                egui::ComboBox::from_id_salt("ai-provider")
+                    .selected_text(selected_provider.name())
+                    .width(CONTROL_WIDTH - 32.0)
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for provider in crate::ai::Provider::ALL {
+                                ui.horizontal(|ui| {
+                                    super::glyph::provider(ui, provider, 16.0, p.text);
+                                    ui.selectable_value(&mut selected_provider, provider, provider.name());
+                                });
+                            }
+                        });
+                    });
+            });
+            false
+        });
+    });
+    if selected_provider != previous_provider {
+        app.settings.ai_provider = selected_provider;
+        app.settings.ai_endpoint = selected_provider.endpoint().into();
+        app.settings.ai_model = selected_provider.model().into();
+        app.ai_setup.reset();
+        changed = true;
+    }
+    let provider = app.settings.ai_provider;
+    let present_id = egui::Id::new("ai-key-present").with(provider.icon());
+    let present = ctx
+        .data(|d| d.get_temp::<bool>(present_id))
+        .unwrap_or_else(|| crate::ai::read_key(provider).ok().flatten().is_some());
+    if ctx.data(|d| d.get_temp::<bool>(present_id)).is_none() {
+        ctx.data_mut(|d| d.insert_temp(present_id, present));
+    }
+    let key_id = egui::Id::new("ai-key-entry").with(provider.icon());
+    let mut key = ctx.data(|d| d.get_temp::<String>(key_id)).unwrap_or_default();
+    let show_id = egui::Id::new("ai-key-show").with(provider.icon());
+    let mut show_key = ctx.data(|d| d.get_temp::<bool>(show_id)).unwrap_or(false);
+    let old_endpoint = app.settings.ai_endpoint.clone();
+    let mut endpoint_changed = false;
+    let mut key_changed = false;
+    let mut start_test = false;
+    let key_hint = if present {
+        "Saved securely; enter a new key to replace it"
+    } else {
+        "Not saved yet; paste a provider API key"
+    };
+    group(ui, p, "Provider settings", |ui| {
+        endpoint_changed |= setting(ui, p, "API base URL", provider.endpoint_hint(), |ui| {
+            super::text_field(ui, &mut app.settings.ai_endpoint, provider.endpoint(), CONTROL_WIDTH).changed()
+        });
+        setting(ui, p, "API key", key_hint, |ui| {
+            ui.horizontal(|ui| {
+                let edit = super::text_edit(
+                    &mut key,
+                    if present {
+                        "Enter a new key to replace the saved one"
+                    } else {
+                        "Paste API key"
+                    },
+                    CONTROL_WIDTH - 52.0,
+                )
+                .password(!show_key)
+                .font(egui::TextStyle::Monospace);
+                let response = ui.add(edit);
+                key_changed = response.changed();
+                let button = if show_key { "Hide" } else { "Show" };
+                if super::small_button(ui, button, p).clicked() {
+                    show_key = !show_key;
+                }
+            });
+            key_changed
+        });
+        setting(
+            ui,
+            p,
+            "Key actions",
+            "Save it now, or save it after a successful test",
+            |ui| {
+                let mut action = false;
+                if super::small_button(ui, "Save key", p).clicked() {
+                    match crate::ai::save_key(provider, &key) {
+                        Ok(()) => {
+                            key.clear();
+                            ctx.data_mut(|d| {
+                                d.insert_temp(key_id, String::new());
+                                d.insert_temp(present_id, true);
+                            });
+                            app.ai_setup.reset();
+                            app.ai_setup.message = Some(("API key saved in OS credential store".into(), true));
+                        }
+                        Err(error) => app.ai_setup.message = Some((format!("Couldn't save API key: {error:#}"), false)),
+                    }
+                    action = true;
+                }
+                if super::small_button(ui, "Remove key", p).clicked() {
+                    match crate::ai::delete_key(provider) {
+                        Ok(()) => {
+                            key.clear();
+                            ctx.data_mut(|d| {
+                                d.insert_temp(key_id, String::new());
+                                d.insert_temp(present_id, false);
+                            });
+                            app.ai_setup.reset();
+                            app.ai_setup.message = Some(("API key removed".into(), true));
+                        }
+                        Err(error) => {
+                            app.ai_setup.message = Some((format!("Couldn't remove API key: {error:#}"), false))
+                        }
+                    }
+                    action = true;
+                }
+                action
+            },
+        );
+        changed |= setting(
+            ui,
+            p,
+            "Connection",
+            "Validate credentials and load available models",
+            |ui| {
+                if app.ai_setup.test.is_some() {
+                    ui.add(egui::Spinner::new());
+                    return false;
+                }
+                start_test = super::small_button(ui, "Test connection", p).clicked();
+                start_test
+            },
+        );
+        if !app.ai_setup.models.is_empty() {
+            changed |= setting(ui, p, "Model", "Choose from the provider's available models", |ui| {
+                let mut model_changed = false;
+                egui::ComboBox::from_id_salt(("ai-model-list", provider.icon()))
+                    .selected_text(&app.settings.ai_model)
+                    .width(CONTROL_WIDTH)
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            for model in &app.ai_setup.models {
+                                model_changed |= ui
+                                    .selectable_value(&mut app.settings.ai_model, model.clone(), model)
+                                    .changed();
+                            }
+                        });
+                    });
+                model_changed
+            });
+        }
+    });
+    if endpoint_changed || key_changed || old_endpoint != app.settings.ai_endpoint {
+        app.ai_setup.reset();
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(key_id, key.clone());
+        d.insert_temp(show_id, show_key);
+    });
+    if start_test {
+        app.ai_setup.message = Some(("Testing connection and loading models…".into(), true));
+        let test_key = if key.trim().is_empty() {
+            crate::ai::read_key(provider)
+        } else {
+            Ok(Some(key.trim().to_string()))
+        };
+        match test_key {
+            Ok(Some(test_key)) => {
+                let endpoint = app.settings.ai_endpoint.clone();
+                let persist_key = !key.trim().is_empty();
+                let saved_key = test_key.clone();
+                app.ai_setup.test_provider = Some(provider);
+                app.ai_setup.test = Some(crate::task::Task::spawn(&ctx, async move {
+                    let models = crate::ai::test_connection(provider, endpoint, test_key).await?;
+                    if persist_key {
+                        crate::ai::save_key(provider, &saved_key)?;
+                    }
+                    Ok(models)
+                }));
+            }
+            Ok(None) => app.ai_setup.message = Some(("Enter an API key, then test the connection.".into(), false)),
+            Err(error) => app.ai_setup.message = Some((format!("Couldn't read API key: {error:#}"), false)),
+        }
+    }
+    group(ui, p, "Try your AI setup", |ui| {
+        ui.label(
+            RichText::new("Send a message to the selected provider and model to check the setup.")
+                .size(12.0)
+                .color(p.muted),
+        );
+        if !app.ai_setup.chat_messages.is_empty() {
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = space::S;
+                for (question, answer) in &app.ai_setup.chat_messages {
+                    ui.label(RichText::new("You").size(11.0).semibold().color(p.muted));
+                    ui.label(question);
+                    ui.label(RichText::new("AI").size(11.0).semibold().color(p.accent));
+                    ui.label(answer);
+                }
+            });
+        }
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 100.0).max(120.0);
+            let response = ui.add_sized(
+                [width, super::size::CONTROL],
+                super::text_edit(&mut app.ai_setup.chat_input, "Ask a test question…", width),
+            );
+            let has_key = !key.trim().is_empty() || present;
+            let can_send = has_key && !app.ai_setup.chat_input.trim().is_empty() && app.ai_setup.chat_task.is_none();
+            send = ui.add_enabled(can_send, super::Button::new("Send", p)).clicked()
+                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_send);
+            if app.ai_setup.chat_task.is_some() {
+                ui.add(egui::Spinner::new());
+            }
+        });
+        if send {
+            let question = app.ai_setup.chat_input.trim().to_string();
+            app.ai_setup.chat_input.clear();
+            let prompt = app
+                .ai_setup
+                .chat_messages
+                .iter()
+                .map(|(q, a)| format!("User: {q}\nAssistant: {a}"))
+                .chain(std::iter::once(format!("User: {question}\nAssistant:")))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            app.ai_setup.chat_messages.push((question, "Thinking…".into()));
+            let provider = app.settings.ai_provider;
+            let endpoint = app.settings.ai_endpoint.clone();
+            let model = app.settings.ai_model.clone();
+            let chat_key = if key.trim().is_empty() {
+                crate::ai::read_key(provider).ok().flatten().unwrap_or_default()
+            } else {
+                key.trim().to_string()
+            };
+            app.ai_setup.chat_task = Some(crate::task::Task::spawn(&ctx, async move {
+                crate::ai::chat(provider, endpoint, model, chat_key, prompt).await
+            }));
+        }
+    });
+    if let Some((message, success)) = &app.ai_setup.message {
+        ui.label(
+            RichText::new(message)
+                .size(12.0)
+                .color(if *success { p.ok } else { p.error }),
+        );
+    }
+    if app.ai_setup.test.is_some() || app.ai_setup.chat_task.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    ui.add_space(space::M);
+    ui.label(RichText::new("Only the question and query instructions are sent. Captured requests stay on this computer and are filtered locally.").size(12.0).color(p.muted));
     changed
 }
 
