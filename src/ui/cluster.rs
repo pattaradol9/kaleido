@@ -276,7 +276,9 @@ fn sidebar(
             cluster_header(ui, view, conn, settings, textures, p);
             ui.add_space(space::L);
             // The assistant's page, where the ask field used to sit.
-            let assistant = NavRow::new("AI Assistant").icon(super::Icon::Sparkle).selected(view.page == Page::Chat);
+            let assistant = NavRow::new("AI Assistant")
+                .icon(super::Icon::Sparkle)
+                .selected(view.page == Page::Chat);
             if assistant.show(ui, p).clicked() {
                 actions.push(Action::Navigate(Page::Chat));
             }

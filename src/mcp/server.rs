@@ -604,13 +604,7 @@ impl Server {
             object.metadata.managed_fields = None;
             let mut value = serde_json::to_value(object)?;
             if req.kind == "Secret" && !policy.reveal_secrets {
-                for key in ["data", "stringData"] {
-                    if let Some(map) = value.get_mut(key).and_then(Value::as_object_mut) {
-                        for value in map.values_mut() {
-                            *value = "[REDACTED]".into();
-                        }
-                    }
-                }
+                crate::ai::tools::redact_secret(&mut value, "[REDACTED]");
             }
             values.push(value);
         }

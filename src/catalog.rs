@@ -127,7 +127,10 @@ pub fn save_edited(path: &Path, text: &str) -> Result<()> {
     let _: Kubeconfig = serde_yaml_ng::from_str(text).context("not a valid kubeconfig")?;
     if path.exists() {
         let previous = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let dir = crate::settings::Settings::dir().join("backups");
         std::fs::create_dir_all(&dir)?;
         let stamp = jiff::Timestamp::now().as_nanosecond();

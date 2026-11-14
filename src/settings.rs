@@ -65,6 +65,14 @@ pub struct Settings {
     pub ai_chat_model: Option<String>,
     /// Whether Secret resource data is sent to the AI provider unredacted.
     pub ai_reveal_secrets: bool,
+    /// Model list cached from the provider's catalog for the AI settings page, with the time
+    /// (unix seconds) it was fetched and the provider endpoint it belongs to. Refreshed once a day.
+    #[serde(default)]
+    pub ai_models: Vec<String>,
+    #[serde(default)]
+    pub ai_models_at: Option<u64>,
+    #[serde(default)]
+    pub ai_models_for: Option<(crate::ai::Provider, String)>,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
     pub read_only: bool,
@@ -148,6 +156,9 @@ impl Default for Settings {
             ai_model: crate::ai::Provider::OpenAi.model().into(),
             ai_chat_model: None,
             ai_reveal_secrets: false,
+            ai_models: Vec::new(),
+            ai_models_at: None,
+            ai_models_for: None,
             read_only: false,
         }
     }

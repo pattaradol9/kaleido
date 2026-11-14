@@ -185,11 +185,24 @@ impl Provider {
     }
 }
 
-/// Tests the configured credential and loads model IDs from the provider's model catalog.
-pub async fn test_connection(provider: Provider, endpoint: String, key: String) -> anyhow::Result<Vec<String>> {
+/// Loads model IDs from the provider's model catalog, for the AI settings page's cached list.
+pub async fn fetch_models(provider: Provider, endpoint: String, key: String) -> anyhow::Result<Vec<String>> {
     tokio::task::spawn_blocking(move || test_connection_sync(provider, endpoint, key))
         .await
-        .context("connection test task failed")?
+        .context("model list task failed")?
+}
+
+/// Proves a model actually answers: sends it a tiny chat request and checks the reply.
+pub async fn check_model(provider: Provider, endpoint: String, model: String, key: String) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || check_model_sync(provider, endpoint, model, key))
+        .await
+        .context("model check task failed")?
+}
+
+fn check_model_sync(provider: Provider, endpoint: String, model: String, key: String) -> anyhow::Result<()> {
+    let answer = chat_sync(provider, endpoint, model, key, "Reply with exactly: OK".into())?;
+    ensure!(!answer.trim().is_empty(), "the model returned an empty response");
+    Ok(())
 }
 
 fn test_connection_sync(provider: Provider, endpoint: String, key: String) -> anyhow::Result<Vec<String>> {
@@ -382,7 +395,10 @@ fn system_prompt() -> String {
     let fields = crate::k8s::traffic_query::FIELDS
         .iter()
         .map(|f| {
-            let names = std::iter::once(f.name).chain(f.aliases.iter().copied()).collect::<Vec<_>>().join("/");
+            let names = std::iter::once(f.name)
+                .chain(f.aliases.iter().copied())
+                .collect::<Vec<_>>()
+                .join("/");
             format!("- {names}: {}", f.help)
         })
         .collect::<Vec<_>>()
@@ -538,7 +554,7 @@ const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(600)
 
 /// Tool result bodies sent back to a provider are capped, so one huge object cannot eat the
 /// whole context window.
-const TOOL_BODY_CAP: usize = 40_000;
+pub(crate) const TOOL_BODY_CAP: usize = 40_000;
 
 /// One tool the agent may call. `write` tools require UI approval and an RBAC precheck before
 /// they run; the executor and the precheck live in [`crate::ai::tools`].
@@ -580,7 +596,10 @@ pub enum ChatTurn {
 pub enum TurnOutput {
     Text(String),
     /// The prose the model wrote alongside its calls, kept so it can stay in the transcript.
-    ToolCalls { text: String, calls: Vec<ToolCall> },
+    ToolCalls {
+        text: String,
+        calls: Vec<ToolCall>,
+    },
 }
 
 /// One turn of the agent loop: sends the conversation so far plus the tool catalogue and
@@ -628,20 +647,58 @@ fn bounded_body(body: &str) -> String {
     format!("{}\n…[truncated at {TOOL_BODY_CAP} characters]", &body[..end])
 }
 
-/// Whether a provider failure is worth retrying: rate limits, server errors and dropped
-/// connections are transient; a rejected request, a timeout or an unreachable host are not — the
-/// user should see those instead of waiting through the backoff.
+/// Whether a failure to get any answer is worth retrying: a dropped connection is transient; a
+/// timeout or an unreachable host is not — the user should see those instead of waiting through
+/// the backoff.
 fn transient(error: &ureq::Error) -> bool {
-    match error {
-        ureq::Error::StatusCode(status) => *status == 429 || *status >= 500,
-        ureq::Error::Io(_) => true,
-        _ => false,
-    }
+    matches!(error, ureq::Error::Io(_))
 }
 
-/// Sends one request and reads its JSON reply, retrying the transient failures [`transient`]
-/// names with a growing backoff. `build` rebuilds the request per attempt, since a `ureq` request
-/// is consumed by its send; the timeout applies to every attempt.
+/// Whether an HTTP status is worth retrying: rate limits and server errors pass; a rejected
+/// request stays rejected.
+fn transient_status(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
+/// How much of a rejected request's body is read for its reason.
+const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+/// How many characters of a provider's reason reach the user.
+const ERROR_TEXT_CAP: usize = 400;
+
+/// The reason a provider gave in an error body, if it gave one: `error.message` (OpenAI,
+/// Anthropic, Gemini), a plain `error` or `message` string, or `detail`.
+fn error_message(body: &Value) -> Option<String> {
+    let error = &body["error"];
+    error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .or_else(|| body["message"].as_str())
+        .or_else(|| body["detail"].as_str())
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+}
+
+/// What a rejected request says to the user: the status and the provider's own reason, so a 400
+/// names the parameter or the limit that caused it instead of ending at a bare status code.
+fn provider_error(status: u16, body: &str) -> String {
+    let reason = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| error_message(&value))
+        .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" "));
+    if reason.is_empty() {
+        return format!("HTTP {status}");
+    }
+    let mut text: String = reason.chars().take(ERROR_TEXT_CAP).collect();
+    if reason.chars().count() > ERROR_TEXT_CAP {
+        text.push('…');
+    }
+    format!("HTTP {status}: {text}")
+}
+
+/// Sends one request and reads its JSON reply, retrying transient failures (see [`transient`] and
+/// [`transient_status`]) with a growing backoff. `build` rebuilds the request per attempt, since
+/// a `ureq` request is consumed by its send; the timeout applies to every attempt.
 fn send_with_retry(
     build: impl Fn() -> ureq::RequestBuilder<ureq::typestate::WithBody>,
     body: &Value,
@@ -650,23 +707,41 @@ fn send_with_retry(
 ) -> anyhow::Result<Value> {
     let mut attempt = 0;
     loop {
-        match build()
+        let sent = build()
             .config()
             .timeout_per_call(Some(timeout))
+            // A rejected request carries the provider's reason in its body; it is read below
+            // instead of letting the client reduce it to a bare status code.
+            .http_status_as_error(false)
             .build()
-            .send_json(body)
-        {
-            Ok(response) => {
-                return response.into_body().read_json().context("read AI provider response");
+            .send_json(body);
+        let (error, retry) = match sent {
+            Ok(mut response) if response.status().is_success() => {
+                return response.body_mut().read_json().context("read AI provider response");
+            }
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                let reason = response
+                    .body_mut()
+                    .with_config()
+                    .limit(ERROR_BODY_LIMIT)
+                    .read_to_string()
+                    .unwrap_or_default();
+                (
+                    anyhow::anyhow!(provider_error(status, &reason)).context(context),
+                    transient_status(status),
+                )
             }
             Err(error) => {
-                attempt += 1;
-                if attempt >= RETRY_ATTEMPTS || !transient(&error) {
-                    return Err(anyhow::Error::new(error).context(context));
-                }
-                std::thread::sleep(RETRY_BACKOFF * attempt);
+                let retry = transient(&error);
+                (anyhow::Error::new(error).context(context), retry)
             }
+        };
+        attempt += 1;
+        if attempt >= RETRY_ATTEMPTS || !retry {
+            return Err(error);
         }
+        std::thread::sleep(RETRY_BACKOFF * attempt);
     }
 }
 
@@ -720,12 +795,26 @@ fn openai_messages(system: &str, turns: &[ChatTurn]) -> Vec<Value> {
                         })
                     })
                     .collect();
+                // A plain answer carries no `tool_calls` key at all: OpenAI rejects an empty
+                // array there, which would fail every question after the first answer.
+                if calls.is_empty() {
+                    messages.push(json!({"role":"assistant","content":text}));
+                    continue;
+                }
                 // A content of null is what the API expects for calls without prose around them.
-                let content = if text.trim().is_empty() { Value::Null } else { json!(text) };
+                let content = if text.trim().is_empty() {
+                    Value::Null
+                } else {
+                    json!(text)
+                };
                 messages.push(json!({"role":"assistant","content":content,"tool_calls":calls}));
             }
             ChatTurn::ToolResult { call, ok, body } => {
-                let content = if *ok { bounded_body(body) } else { format!("ERROR: {}", bounded_body(body)) };
+                let content = if *ok {
+                    bounded_body(body)
+                } else {
+                    format!("ERROR: {}", bounded_body(body))
+                };
                 messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
             }
         }
@@ -835,10 +924,7 @@ fn agent_turn_sync(
 /// travels with the calls so it can stay in the transcript.
 fn openai_output(body: &Value) -> anyhow::Result<TurnOutput> {
     let message = &body["choices"][0]["message"];
-    let text = openai_text(message)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let text = openai_text(message).unwrap_or_default().trim().to_string();
     if let Some(calls) = message["tool_calls"].as_array().filter(|calls| !calls.is_empty()) {
         return Ok(TurnOutput::ToolCalls {
             text,
@@ -858,7 +944,19 @@ fn openai_output(body: &Value) -> anyhow::Result<TurnOutput> {
                 .collect(),
         });
     }
-    ensure!(!text.is_empty(), "AI provider returned no response");
+    if text.is_empty() {
+        // Some gateways answer 200 with an error object instead of choices.
+        if let Some(message) = error_message(body) {
+            anyhow::bail!("AI provider returned an error: {message}");
+        }
+        // A model that thinks first can spend the whole output budget before it writes a word.
+        if body["choices"][0]["finish_reason"] == "length" {
+            anyhow::bail!(
+                "AI provider returned no answer: the model reached its output limit first (finish reason: length)"
+            );
+        }
+        anyhow::bail!("AI provider returned no response");
+    }
     Ok(TurnOutput::Text(text))
 }
 
@@ -927,9 +1025,7 @@ fn anthropic_tools(tools: &[ToolDef]) -> Vec<Value> {
 }
 
 fn anthropic_output(body: &Value) -> anyhow::Result<TurnOutput> {
-    let blocks = body["content"]
-        .as_array()
-        .context("AI provider returned no response")?;
+    let blocks = body["content"].as_array().context("AI provider returned no response")?;
     let calls: Vec<_> = blocks
         .iter()
         .filter(|block| block["type"] == "tool_use")
@@ -994,12 +1090,18 @@ fn gemini_input(turns: &[ChatTurn]) -> Vec<Value> {
                     content.push(json!({"type":"text","text":text}));
                 }
                 for call in tool_calls {
-                    content.push(json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.id}));
+                    content.push(
+                        json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.id}),
+                    );
                 }
                 input.push(json!({"role":"model","content":content}));
             }
             ChatTurn::ToolResult { call, ok, body } => {
-                let text = if *ok { bounded_body(body) } else { format!("ERROR: {}", bounded_body(body)) };
+                let text = if *ok {
+                    bounded_body(body)
+                } else {
+                    format!("ERROR: {}", bounded_body(body))
+                };
                 input.push(json!({
                     "type":"function_result",
                     "name":call.name,
@@ -1035,7 +1137,11 @@ fn gemini_call(value: &Value, index: usize) -> Option<ToolCall> {
     if name.is_empty() {
         return None;
     }
-    let raw = if call["arguments"].is_null() { &call["args"] } else { &call["arguments"] };
+    let raw = if call["arguments"].is_null() {
+        &call["args"]
+    } else {
+        &call["arguments"]
+    };
     let id = call["id"]
         .as_str()
         .or_else(|| call["call_id"].as_str())
@@ -1187,7 +1293,10 @@ mod tests {
     #[test]
     fn openai_wire_carries_the_whole_conversation() {
         let turns = vec![
-            ChatTurn::User { text: "why is checkout slow".into(), images: Vec::new() },
+            ChatTurn::User {
+                text: "why is checkout slow".into(),
+                images: Vec::new(),
+            },
             ChatTurn::Assistant {
                 text: "let me look".into(),
                 tool_calls: vec![ToolCall {
@@ -1197,7 +1306,11 @@ mod tests {
                 }],
             },
             ChatTurn::ToolResult {
-                call: ToolCall { id: "t1".into(), name: "get_pod_logs".into(), arguments: json!({}) },
+                call: ToolCall {
+                    id: "t1".into(),
+                    name: "get_pod_logs".into(),
+                    arguments: json!({}),
+                },
                 ok: false,
                 body: "forbidden".into(),
             },
@@ -1217,7 +1330,12 @@ mod tests {
             messages[3],
             json!({"role":"tool","tool_call_id":"t1","content":"ERROR: forbidden"}),
         );
-        let def = ToolDef { name: "t", description: "d", parameters: json!({"type":"object"}), write: false };
+        let def = ToolDef {
+            name: "t",
+            description: "d",
+            parameters: json!({"type":"object"}),
+            write: false,
+        };
         assert_eq!(
             openai_tools(&[def])[0],
             json!({"type":"function","function":{"name":"t","description":"d","parameters":{"type":"object"}}}),
@@ -1229,10 +1347,18 @@ mod tests {
         let turns = vec![
             ChatTurn::Assistant {
                 text: String::new(),
-                tool_calls: vec![ToolCall { id: "u1".into(), name: "scale".into(), arguments: json!({"replicas":2}) }],
+                tool_calls: vec![ToolCall {
+                    id: "u1".into(),
+                    name: "scale".into(),
+                    arguments: json!({"replicas":2}),
+                }],
             },
             ChatTurn::ToolResult {
-                call: ToolCall { id: "u1".into(), name: "scale".into(), arguments: json!({}) },
+                call: ToolCall {
+                    id: "u1".into(),
+                    name: "scale".into(),
+                    arguments: json!({}),
+                },
                 ok: true,
                 body: "done".into(),
             },
@@ -1289,17 +1415,33 @@ mod tests {
             ChatTurn::Assistant {
                 text: String::new(),
                 tool_calls: vec![
-                    ToolCall { id: "a".into(), name: "x".into(), arguments: json!({}) },
-                    ToolCall { id: "b".into(), name: "y".into(), arguments: json!({}) },
+                    ToolCall {
+                        id: "a".into(),
+                        name: "x".into(),
+                        arguments: json!({}),
+                    },
+                    ToolCall {
+                        id: "b".into(),
+                        name: "y".into(),
+                        arguments: json!({}),
+                    },
                 ],
             },
             ChatTurn::ToolResult {
-                call: ToolCall { id: "a".into(), name: "x".into(), arguments: json!({}) },
+                call: ToolCall {
+                    id: "a".into(),
+                    name: "x".into(),
+                    arguments: json!({}),
+                },
                 ok: true,
                 body: "one".into(),
             },
             ChatTurn::ToolResult {
-                call: ToolCall { id: "b".into(), name: "y".into(), arguments: json!({}) },
+                call: ToolCall {
+                    id: "b".into(),
+                    name: "y".into(),
+                    arguments: json!({}),
+                },
                 ok: false,
                 body: "two".into(),
             },
@@ -1336,8 +1478,14 @@ mod tests {
 
     #[test]
     fn user_images_become_provider_parts() {
-        let image = AttachedImage { media_type: "image/png".into(), data: "aGk=".into() };
-        let turns = vec![ChatTurn::User { text: "what is this".into(), images: vec![image] }];
+        let image = AttachedImage {
+            media_type: "image/png".into(),
+            data: "aGk=".into(),
+        };
+        let turns = vec![ChatTurn::User {
+            text: "what is this".into(),
+            images: vec![image],
+        }];
 
         let openai = openai_messages("be brief", &turns);
         let content = openai[1]["content"].as_array().unwrap();
@@ -1364,7 +1512,10 @@ mod tests {
 
     #[test]
     fn a_user_turn_without_images_keeps_the_plain_string_content() {
-        let turns = vec![ChatTurn::User { text: "hello".into(), images: Vec::new() }];
+        let turns = vec![ChatTurn::User {
+            text: "hello".into(),
+            images: Vec::new(),
+        }];
         assert_eq!(openai_messages("s", &turns)[1]["content"], json!("hello"));
         assert_eq!(anthropic_messages(&turns)[0]["content"], json!("hello"));
         assert_eq!(
@@ -1375,16 +1526,153 @@ mod tests {
 
     #[test]
     fn tool_calls_round_trip_through_json() {
-        let call = ToolCall { id: "t".into(), name: "scale".into(), arguments: json!({"replicas":2}) };
+        let call = ToolCall {
+            id: "t".into(),
+            name: "scale".into(),
+            arguments: json!({"replicas":2}),
+        };
         let back: ToolCall = serde_json::from_str(&serde_json::to_string(&call).unwrap()).unwrap();
         assert_eq!(back, call);
+    }
+
+    #[test]
+    fn a_plain_openai_answer_carries_no_tool_calls_key() {
+        let turns = vec![
+            ChatTurn::User {
+                text: "hi".into(),
+                images: Vec::new(),
+            },
+            ChatTurn::Assistant {
+                text: "hello".into(),
+                tool_calls: Vec::new(),
+            },
+            ChatTurn::User {
+                text: "and now?".into(),
+                images: Vec::new(),
+            },
+        ];
+        let messages = openai_messages("s", &turns);
+        assert_eq!(messages[2], json!({"role":"assistant","content":"hello"}));
+        assert!(
+            messages[2].get("tool_calls").is_none(),
+            "an empty tool_calls array is rejected"
+        );
+    }
+
+    #[test]
+    fn a_rejected_request_reports_the_providers_reason() {
+        assert_eq!(
+            provider_error(
+                400,
+                r#"{"error":{"message":"max_tokens is too large","type":"invalid_request_error"}}"#
+            ),
+            "HTTP 400: max_tokens is too large"
+        );
+        assert_eq!(provider_error(401, r#"{"error":"bad key"}"#), "HTTP 401: bad key");
+        assert_eq!(
+            provider_error(502, "<html>\n  Bad   Gateway\n</html>"),
+            "HTTP 502: <html> Bad Gateway </html>"
+        );
+        assert_eq!(provider_error(500, ""), "HTTP 500");
+        let long = provider_error(400, &"x".repeat(ERROR_TEXT_CAP + 50));
+        assert!(long.ends_with('…'));
+        assert!(transient_status(429) && transient_status(503));
+        assert!(!transient_status(400) && !transient_status(404));
+    }
+
+    /// A one-thread HTTP server that answers each connection with the next canned
+    /// `(status, body)`, then stops. Returns its base URL.
+    fn canned_server(replies: Vec<(u16, &'static str)>) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, reply) in replies {
+                let Ok((mut socket, _)) = listener.accept() else { return };
+                // Read the whole request — headers, then the JSON body — before answering.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = socket.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status} Canned\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_rejected_send_surfaces_the_reason_and_a_rate_limit_is_retried() {
+        let timeout = std::time::Duration::from_secs(10);
+        // A 400 is not retried, and its body's reason reaches the error.
+        let url = canned_server(vec![(400, r#"{"error":{"message":"unknown model nope"}}"#)]);
+        let error = send_with_retry(
+            || ureq::post(&url),
+            &json!({"model":"nope"}),
+            timeout,
+            "send agent turn",
+        )
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), "send agent turn: HTTP 400: unknown model nope");
+        // A 429 backs off and tries again; the answer that follows is returned.
+        let url = canned_server(vec![
+            (429, r#"{"error":{"message":"slow down"}}"#),
+            (200, r#"{"ok":true}"#),
+        ]);
+        let body = send_with_retry(|| ureq::post(&url), &json!({}), timeout, "send agent turn").unwrap();
+        assert_eq!(body, json!({"ok":true}));
+    }
+
+    #[test]
+    fn an_empty_openai_answer_says_why() {
+        let cut = json!({"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"hmm"}}]});
+        assert!(openai_output(&cut).unwrap_err().to_string().contains("output limit"));
+        let failed = json!({"error":{"message":"model overloaded"}});
+        assert!(
+            openai_output(&failed)
+                .unwrap_err()
+                .to_string()
+                .contains("model overloaded")
+        );
+        let blank = json!({"choices":[{"finish_reason":"stop","message":{"content":""}}]});
+        assert_eq!(
+            openai_output(&blank).unwrap_err().to_string(),
+            "AI provider returned no response"
+        );
     }
 
     #[test]
     fn openai_calls_without_prose_use_null_content() {
         let turns = vec![ChatTurn::Assistant {
             text: String::new(),
-            tool_calls: vec![ToolCall { id: "t".into(), name: "x".into(), arguments: json!({}) }],
+            tool_calls: vec![ToolCall {
+                id: "t".into(),
+                name: "x".into(),
+                arguments: json!({}),
+            }],
         }];
         assert_eq!(openai_messages("s", &turns)[1]["content"], Value::Null);
     }

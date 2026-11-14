@@ -25,17 +25,16 @@ pub async fn access_review(
         !conn.is_offline(),
         "authorization checks are unavailable in the offline demo"
     );
-    let review: k8s_openapi::api::authorization::v1::SelfSubjectAccessReview =
-        serde_json::from_value(json!({
-            "spec": {"resourceAttributes": {
-                "verb": verb,
-                "group": group,
-                "resource": resource,
-                "namespace": namespace,
-                "name": name,
-                "subresource": subresource,
-            }}
-        }))?;
+    let review: k8s_openapi::api::authorization::v1::SelfSubjectAccessReview = serde_json::from_value(json!({
+        "spec": {"resourceAttributes": {
+            "verb": verb,
+            "group": group,
+            "resource": resource,
+            "namespace": namespace,
+            "name": name,
+            "subresource": subresource,
+        }}
+    }))?;
     let api: Api<k8s_openapi::api::authorization::v1::SelfSubjectAccessReview> = Api::all(conn.client.clone());
     api.create(&PostParams::default(), &review)
         .await?

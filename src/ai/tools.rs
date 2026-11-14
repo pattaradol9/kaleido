@@ -386,9 +386,22 @@ pub fn approval_summary(name: &str, args: &Value) -> String {
         "query_traffic" => format!("Search traffic: {}", text_arg(args, "query")),
         "service_map" => "Build the service map".into(),
         "list_helm_releases" => "List Helm releases".into(),
-        "get_helm_release" => format!("Read Helm release {} in {}", text_arg(args, "name"), text_arg(args, "namespace")),
-        "can_i" => format!("Check permission {} on {}", text_arg(args, "verb"), text_arg(args, "resource")),
-        "scale" => format!("Scale {} {} to {} replicas", text_arg(args, "kind"), target("name"), args["replicas"]),
+        "get_helm_release" => format!(
+            "Read Helm release {} in {}",
+            text_arg(args, "name"),
+            text_arg(args, "namespace")
+        ),
+        "can_i" => format!(
+            "Check permission {} on {}",
+            text_arg(args, "verb"),
+            text_arg(args, "resource")
+        ),
+        "scale" => format!(
+            "Scale {} {} to {} replicas",
+            text_arg(args, "kind"),
+            target("name"),
+            args["replicas"]
+        ),
         "restart" => format!("Restart rollout of {} {}", text_arg(args, "kind"), target("name")),
         "delete" => format!("Delete {} {}", text_arg(args, "kind"), target("name")),
         "patch" => format!("Patch {} {}", text_arg(args, "kind"), target("name")),
@@ -578,7 +591,11 @@ fn resolve_key(conn: &Connection, kind: &str) -> Result<String> {
 /// it serves the kind, else from a small table of the kinds write actions target.
 fn resource_ref(conn: &Connection, kind: &str) -> Result<(String, String, bool)> {
     if let Some(info) = conn.resource(kind) {
-        return Ok((info.resource.group.clone(), info.resource.plural.clone(), info.namespaced));
+        return Ok((
+            info.resource.group.clone(),
+            info.resource.plural.clone(),
+            info.namespaced,
+        ));
     }
     let same_kind: Vec<_> = conn
         .resources
@@ -640,7 +657,9 @@ async fn list_objects(
     limit: usize,
 ) -> Result<(Vec<DynamicObject>, bool)> {
     if conn.is_offline() {
-        let store = conn.store(key).with_context(|| format!("the cluster does not serve {key}"))?;
+        let store = conn
+            .store(key)
+            .with_context(|| format!("the cluster does not serve {key}"))?;
         let mut items = store
             .list()
             .into_iter()
@@ -655,8 +674,12 @@ async fn list_objects(
         .api(key, namespace)
         .with_context(|| format!("the cluster does not serve {key}"))?;
     let list = api.list(&ListParams::default().limit(limit as u32 + 1)).await?;
-    let truncated =
-        list.metadata.continue_.as_deref().is_some_and(|cursor| !cursor.is_empty()) || list.items.len() > limit;
+    let truncated = list
+        .metadata
+        .continue_
+        .as_deref()
+        .is_some_and(|cursor| !cursor.is_empty())
+        || list.items.len() > limit;
     let mut items = list.items;
     items.truncate(limit);
     Ok((items, truncated))
@@ -682,7 +705,11 @@ async fn get_object(conn: &Connection, key: &str, namespace: &str, name: &str) -
 fn helm_for(conn: &Connection) -> helm::Helm {
     let settings = crate::settings::Settings::load();
     helm::Helm {
-        binary: if settings.helm_path.is_empty() { "helm".into() } else { settings.helm_path },
+        binary: if settings.helm_path.is_empty() {
+            "helm".into()
+        } else {
+            settings.helm_path
+        },
         entry: Some(conn.entry.clone()),
     }
 }
@@ -697,6 +724,38 @@ async fn bridge_call(message: crate::mcp::bridge::Message) -> Result<Value> {
         bail!("{error}");
     }
     Ok(response["result"].clone())
+}
+
+/// The annotation `kubectl apply` leaves on an object: the whole applied manifest, which for a
+/// Secret is its values all over again.
+const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
+
+/// Replaces every value of a serialized Secret with `mark`: the `data` and `stringData` entries,
+/// and the copy of them `kubectl apply` keeps in the last-applied annotation.
+pub fn redact_secret(value: &mut Value, mark: &str) {
+    for field in ["data", "stringData"] {
+        if let Some(map) = value.get_mut(field).and_then(Value::as_object_mut) {
+            for entry in map.values_mut() {
+                *entry = json!(mark);
+            }
+        }
+    }
+    if let Some(applied) = value
+        .pointer_mut("/metadata/annotations")
+        .and_then(Value::as_object_mut)
+        .and_then(|annotations| annotations.get_mut(LAST_APPLIED))
+    {
+        *applied = json!(mark);
+    }
+}
+
+/// When an event last happened, for sorting: `lastTimestamp`, else the `eventTime` that newer
+/// components (the scheduler among them) set instead, else when the object was created.
+fn event_time(event: &Value) -> &str {
+    ["/lastTimestamp", "/eventTime", "/metadata/creationTimestamp"]
+        .iter()
+        .find_map(|path| event.pointer(path).and_then(Value::as_str))
+        .unwrap_or_default()
 }
 
 /// A serialized result that would flood the model's context is replaced by a bounded preview.
@@ -790,13 +849,7 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
             object.metadata.managed_fields = None;
             let mut value = serde_json::to_value(&object)?;
             if key == "Secret" && !opts.reveal_secrets {
-                for field in ["data", "stringData"] {
-                    if let Some(map) = value.get_mut(field).and_then(Value::as_object_mut) {
-                        for entry in map.values_mut() {
-                            *entry = json!("<redacted>");
-                        }
-                    }
-                }
+                redact_secret(&mut value, "<redacted>");
             }
             Ok(value)
         }
@@ -828,16 +881,11 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
         "get_events" => {
             let namespace = arg_opt(args, "namespace");
             let (objects, _) = list_objects(conn, "Event", namespace.as_deref(), 500).await?;
-            let mut events: Vec<Value> = objects.iter().filter_map(|object| serde_json::to_value(object).ok()).collect();
-            events.sort_by_key(|event| {
-                std::cmp::Reverse(
-                    event["lastTimestamp"]
-                        .as_str()
-                        .or_else(|| event["creationTimestamp"].as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                )
-            });
+            let mut events: Vec<Value> = objects
+                .iter()
+                .filter_map(|object| serde_json::to_value(object).ok())
+                .collect();
+            events.sort_by_key(|event| std::cmp::Reverse(event_time(event).to_string()));
             const EVENT_CAP: usize = 50;
             let truncated = events.len() > EVENT_CAP;
             events.truncate(EVENT_CAP);
@@ -854,7 +902,7 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
                             "namespace": event["involvedObject"]["namespace"],
                         },
                         "count": event["count"],
-                        "lastTimestamp": event["lastTimestamp"],
+                        "lastTimestamp": event_time(event),
                     })
                 })
                 .collect();
@@ -866,7 +914,10 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
             // here before the overview ever polled.
             for _ in 0..30 {
                 let ready = {
-                    let metrics = conn.metrics.read().map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
+                    let metrics = conn
+                        .metrics
+                        .read()
+                        .map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
                     metrics.revision > 0 || metrics.available.is_some()
                 };
                 if ready {
@@ -874,10 +925,18 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let metrics = conn.metrics.read().map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
+            let metrics = conn
+                .metrics
+                .read()
+                .map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
             ensure!(
                 metrics.available != Some(false),
                 "metrics are unavailable; metrics-server did not answer"
+            );
+            // Still no answer after the wait: empty lists would read as "nothing uses anything".
+            ensure!(
+                metrics.revision > 0 || conn.is_offline(),
+                "metrics have not arrived yet; try again in a few seconds"
             );
             let namespace = arg_opt(args, "namespace");
             let pod = arg_opt(args, "pod");
@@ -968,10 +1027,7 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
             let namespace = arg_str(args, "namespace")?;
             let name = arg_str(args, "name")?;
             let helm = helm_for(conn);
-            let mut history = helm
-                .clone()
-                .history(namespace.to_string(), name.to_string())
-                .await?;
+            let mut history = helm.clone().history(namespace.to_string(), name.to_string()).await?;
             const HISTORY_CAP: usize = 50;
             let truncated = history.len() > HISTORY_CAP;
             history.truncate(HISTORY_CAP);
@@ -1084,7 +1140,14 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
             let namespace = arg_str(args, "namespace")?;
             let pod = arg_str(args, "pod")?;
             let command = command_of(args)?;
-            ops::mcp_exec(conn.clone(), namespace.to_string(), pod.to_string(), arg_opt(args, "container"), command).await
+            ops::mcp_exec(
+                conn.clone(),
+                namespace.to_string(),
+                pod.to_string(),
+                arg_opt(args, "container"),
+                command,
+            )
+            .await
         }
         "helm_rollback" => {
             ensure!(!conn.is_offline(), "Helm is unavailable in the offline demo");
@@ -1244,8 +1307,10 @@ fn write_checks(conn: &Connection, name: &str, args: &Value) -> Result<Vec<Acces
         "cordon" | "uncordon" => vec![kind_spec("Node", "patch", None, Some(text("node")), None)?],
         "drain" => vec![
             kind_spec("Node", "patch", None, Some(text("node")), None)?,
-            // Eviction needs delete on pods across namespaces.
-            kind_spec("Pod", "delete", None, None, None)?,
+            // The node's pods are found by a list across namespaces, then leave through the
+            // Eviction API: `create` on `pods/eviction`, not `delete` on pods.
+            kind_spec("Pod", "list", None, None, None)?,
+            kind_spec("Pod", "create", None, None, Some("eviction"))?,
         ],
         "suspend_cronjob" => vec![kind_spec(
             "CronJob.batch",
@@ -1264,7 +1329,11 @@ fn write_checks(conn: &Connection, name: &str, args: &Value) -> Result<Vec<Acces
         )?],
         "open_port_forward" => {
             // The target may be a pod or a service; the SSAR attributes follow that kind.
-            let kind = if text("kind").eq_ignore_ascii_case("service") { "Service" } else { "Pod" };
+            let kind = if text("kind").eq_ignore_ascii_case("service") {
+                "Service"
+            } else {
+                "Pod"
+            };
             vec![kind_spec(
                 kind,
                 "create",
@@ -1315,20 +1384,38 @@ mod tests {
     #[test]
     fn summaries_name_the_target() {
         let args = json!({"kind":"Deployment.apps","namespace":"shop","name":"checkout","replicas":3});
-        assert_eq!(approval_summary("scale", &args), "Scale Deployment.apps shop/checkout to 3 replicas");
-        assert_eq!(approval_summary("delete", &args), "Delete Deployment.apps shop/checkout");
-        let node = json!({"node":"worker-1"});
-        assert_eq!(approval_summary("drain", &node), "Drain node worker-1 (cordon and evict its pods)");
-        let suspend = json!({"namespace":"shop","name":"nightly","suspend":true});
-        assert_eq!(approval_summary("suspend_cronjob", &suspend), "Suspend CronJob shop/nightly");
         assert_eq!(
-            approval_summary("suspend_cronjob", &json!({"namespace":"shop","name":"nightly","suspend":false})),
+            approval_summary("scale", &args),
+            "Scale Deployment.apps shop/checkout to 3 replicas"
+        );
+        assert_eq!(
+            approval_summary("delete", &args),
+            "Delete Deployment.apps shop/checkout"
+        );
+        let node = json!({"node":"worker-1"});
+        assert_eq!(
+            approval_summary("drain", &node),
+            "Drain node worker-1 (cordon and evict its pods)"
+        );
+        let suspend = json!({"namespace":"shop","name":"nightly","suspend":true});
+        assert_eq!(
+            approval_summary("suspend_cronjob", &suspend),
+            "Suspend CronJob shop/nightly"
+        );
+        assert_eq!(
+            approval_summary(
+                "suspend_cronjob",
+                &json!({"namespace":"shop","name":"nightly","suspend":false})
+            ),
             "Resume CronJob shop/nightly"
         );
         let yaml = json!({"yaml":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: one\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: two\n"});
         assert_eq!(approval_summary("apply_yaml", &yaml), "Apply YAML (2 objects)");
         let command = json!({"namespace":"shop","pod":"web-1","command":["sh","-c","whoami"]});
-        assert_eq!(approval_summary("exec_pod", &command), "Run `sh -c whoami` in pod shop/web-1");
+        assert_eq!(
+            approval_summary("exec_pod", &command),
+            "Run `sh -c whoami` in pod shop/web-1"
+        );
         let forward = json!({"namespace":"shop","name":"web","port":8080});
         assert_eq!(
             approval_summary("open_port_forward", &forward),
@@ -1342,7 +1429,10 @@ mod tests {
         assert_eq!(shell_split("echo 'a  b'"), ["echo", "a  b"]);
         assert_eq!(shell_split("a\\ b c"), ["a b", "c"]);
         assert_eq!(shell_split("  "), Vec::<String>::new());
-        assert_eq!(shell_split("tail -n 10 /var/log/app.log"), ["tail", "-n", "10", "/var/log/app.log"]);
+        assert_eq!(
+            shell_split("tail -n 10 /var/log/app.log"),
+            ["tail", "-n", "10", "/var/log/app.log"]
+        );
     }
 
     #[test]
@@ -1351,7 +1441,10 @@ mod tests {
             command_of(&json!({"command":["sh","-c","env"]})).unwrap(),
             ["sh", "-c", "env"]
         );
-        assert_eq!(command_of(&json!({"command":"env | wc -l"})).unwrap(), ["env", "|", "wc", "-l"]);
+        assert_eq!(
+            command_of(&json!({"command":"env | wc -l"})).unwrap(),
+            ["env", "|", "wc", "-l"]
+        );
         assert!(command_of(&json!({})).is_err());
         assert!(command_of(&json!({"command":"   "})).is_err());
     }
@@ -1365,6 +1458,44 @@ mod tests {
         assert_eq!(static_ref("Nope"), None);
         assert_eq!(kind_from_api_version("apps/v1", "Deployment"), "Deployment.apps");
         assert_eq!(kind_from_api_version("v1", "Pod"), "Pod");
+    }
+
+    #[test]
+    fn a_redacted_secret_hides_its_last_applied_copy_too() {
+        let mut secret = json!({
+            "kind": "Secret",
+            "metadata": {"name": "db", "annotations": {
+                LAST_APPLIED: "{\"data\":{\"password\":\"aHVudGVyMg==\"}}",
+                "team": "shop",
+            }},
+            "data": {"password": "aHVudGVyMg=="},
+            "stringData": {"token": "plain"},
+        });
+        redact_secret(&mut secret, "<redacted>");
+        assert!(!secret.to_string().contains("aHVudGVyMg=="));
+        assert!(!secret.to_string().contains("plain"));
+        assert_eq!(secret["data"]["password"], "<redacted>");
+        assert_eq!(secret["metadata"]["annotations"]["team"], "shop");
+        // An object without annotations, data or stringData passes through.
+        let mut bare = json!({"kind": "Secret", "metadata": {"name": "empty"}});
+        redact_secret(&mut bare, "<redacted>");
+        assert_eq!(bare, json!({"kind": "Secret", "metadata": {"name": "empty"}}));
+    }
+
+    #[test]
+    fn events_sort_by_the_newest_time_they_carry() {
+        let old =
+            json!({"lastTimestamp": "2026-11-14T08:00:00Z", "metadata": {"creationTimestamp": "2026-11-14T07:00:00Z"}});
+        // What the scheduler writes: no lastTimestamp, only eventTime.
+        let scheduled = json!({"lastTimestamp": null, "eventTime": "2026-11-14T09:30:00.000000Z", "metadata": {"creationTimestamp": "2026-11-14T09:30:00Z"}});
+        let bare = json!({"metadata": {"creationTimestamp": "2026-11-14T09:00:00Z"}});
+        assert_eq!(event_time(&old), "2026-11-14T08:00:00Z");
+        assert_eq!(event_time(&scheduled), "2026-11-14T09:30:00.000000Z");
+        assert_eq!(event_time(&bare), "2026-11-14T09:00:00Z");
+        let mut events = [old, bare, scheduled];
+        events.sort_by_key(|event| std::cmp::Reverse(event_time(event).to_string()));
+        assert_eq!(events[0]["eventTime"], "2026-11-14T09:30:00.000000Z");
+        assert_eq!(events[2]["lastTimestamp"], "2026-11-14T08:00:00Z");
     }
 
     #[test]

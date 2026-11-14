@@ -824,6 +824,8 @@ impl App {
 
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
+        // Chats save on a short delay; whatever is still waiting goes to disk before the exit.
+        ui::chat::flush(self);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         // Closing needs the UI to run. If it stalls, end the process instead of leaving it running.
         std::thread::spawn(|| {
@@ -3095,6 +3097,12 @@ impl App {
                 });
         }
 
+        // The cluster screens read the model list from the AI setup state; fill it from the
+        // cached catalog until the AI settings page refreshes it.
+        if self.ai_setup.models.is_empty() && !self.settings.ai_models.is_empty() {
+            self.ai_setup.models = self.settings.ai_models.clone();
+        }
+
         match &self.screen {
             Screen::Catalog => ui::catalog::show(root, self, &mut actions),
             Screen::Preferences => ui::prefs::show(root, self, &mut actions),
@@ -3104,19 +3112,17 @@ impl App {
                 let (textures, update) = (&self.icon_textures, &self.update);
                 let models = &self.ai_setup.models;
                 match self.clusters.get_mut(&id) {
-                    Some(view) => {
-                        ui::cluster::show(
-                            root,
-                            view,
-                            settings,
-                            textures,
-                            &palette,
-                            forwards,
-                            update,
-                            models,
-                            &mut actions,
-                        )
-                    }
+                    Some(view) => ui::cluster::show(
+                        root,
+                        view,
+                        settings,
+                        textures,
+                        &palette,
+                        forwards,
+                        update,
+                        models,
+                        &mut actions,
+                    ),
                     None => self.screen = Screen::Catalog,
                 }
             }

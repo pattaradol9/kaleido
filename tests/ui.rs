@@ -395,11 +395,7 @@ fn columns_give_way_in_narrow_windows() {
 #[test]
 fn sidebar_keeps_its_width() {
     let mut h = harness(1440.0, 900.0);
-    let width = |h: &Harness<'_, App>| {
-        h.get_by_role_and_label(Role::Button, "AI Assistant")
-            .rect()
-            .width()
-    };
+    let width = |h: &Harness<'_, App>| h.get_by_role_and_label(Role::Button, "AI Assistant").rect().width();
     let before = width(&h);
     for _ in 0..30 {
         h.step();
@@ -2160,7 +2156,7 @@ fn traffic_header_actions_align_at_every_window_size() {
             "unaligned actions at {width}"
         );
         assert!(syntax.right() <= width && uninstall.right() <= width);
-        assert!(h.get_by_label("Stop capture").rect().left() > h.get_by_label("Capture session").rect().right());
+        assert!(h.get_by_label("Pause capture").rect().left() > h.get_by_label("Capture session").rect().right());
         assert!(h.query_by_label("Filter traffic").is_some());
         h.get_by_label("Uninstall").click();
         settle(&mut h);
@@ -2566,4 +2562,3 @@ fn mcp_permissions_save_cluster_and_access_mode() {
             .contains("kaleido_get_logs")
     );
 }
-

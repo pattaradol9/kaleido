@@ -70,10 +70,7 @@ pub fn avatar_in(
         egui::Image::new(texture).corner_radius(corner).paint_at(ui, rect);
         return response;
     }
-    let chosen = icons
-        .get(id)
-        .and_then(|icon| icon.color.as_deref())
-        .and_then(parse_hex);
+    let chosen = icons.get(id).and_then(|icon| icon.color.as_deref()).and_then(parse_hex);
     let color = chosen.unwrap_or_else(|| theme::avatar_color(name));
     // Light colours need dark initials to stay readable.
     let bright = (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) > 150.0;
@@ -312,8 +309,7 @@ fn hotbar_drag(
             {
                 let (slot, y) = snap(slots, pos.y, app.settings.hotbar.len());
                 if slot != from && slot != from + 1 {
-                    ui.painter()
-                        .hline(first.x_range(), y, Stroke::new(2.0, p.accent));
+                    ui.painter().hline(first.x_range(), y, Stroke::new(2.0, p.accent));
                 }
             }
         }
@@ -499,10 +495,8 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
                     if name.clicked() {
                         actions.push(Action::Connect(c.id.clone()));
                     }
-                    ui.add(
-                        egui::Label::new(RichText::new(&c.server).size(12.0).color(p.muted)).truncate(),
-                    )
-                    .on_hover_text(&c.server);
+                    ui.add(egui::Label::new(RichText::new(&c.server).size(12.0).color(p.muted)).truncate())
+                        .on_hover_text(&c.server);
                 });
             });
             let (icon, tip) = if pinned {
@@ -544,17 +538,13 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
             egui::StrokeKind::Inside,
         );
     }
-    inner.response.context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
+    inner
+        .response
+        .context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
 }
 
 /// Right-click menu on a catalog card.
-fn card_menu(
-    ui: &mut egui::Ui,
-    c: &ClusterEntry,
-    connected: bool,
-    pinned: bool,
-    actions: &mut Vec<Action>,
-) {
+fn card_menu(ui: &mut egui::Ui, c: &ClusterEntry, connected: bool, pinned: bool, actions: &mut Vec<Action>) {
     if ui.button("Change icon…").clicked() {
         actions.push(Action::EditIcon(c.id.clone()));
         ui.close();
@@ -655,11 +645,19 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                     match (&current.color, custom) {
                         (Some(hex), Some(_)) => {
                             ui.label(RichText::new(format!("Custom {hex}")).size(13.0).semibold());
-                            ui.label(RichText::new("Click the swatch to change it.").size(12.0).color(p.muted));
+                            ui.label(
+                                RichText::new("Click the swatch to change it.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
                         }
                         _ => {
                             ui.label(RichText::new("Custom colour").size(13.0).semibold());
-                            ui.label(RichText::new("Click the swatch to pick any colour.").size(12.0).color(p.muted));
+                            ui.label(
+                                RichText::new("Click the swatch to pick any colour.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
                         }
                     }
                 });
@@ -728,7 +726,11 @@ fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, p: &Palette) -> egu
         let ink = if bright { Color32::from_gray(20) } else { Color32::WHITE };
         let c = rect.center();
         painter.line(
-            vec![c + egui::vec2(-6.0, 0.5), c + egui::vec2(-2.0, 4.5), c + egui::vec2(6.0, -4.0)],
+            vec![
+                c + egui::vec2(-6.0, 0.5),
+                c + egui::vec2(-2.0, 4.5),
+                c + egui::vec2(6.0, -4.0),
+            ],
             Stroke::new(2.0, ink),
         );
     } else if response.hovered() {

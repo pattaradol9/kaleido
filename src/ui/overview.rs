@@ -915,87 +915,86 @@ pub fn forwards(
                 .map(|(row, _)| row.clone())
         })
         .collect();
-    if let Some(groups) = settings.forward_groups.get(cluster_id) {
-        if !groups.is_empty() {
-            const GROUP_PAGE_SIZE: usize = 5;
-            let page_id = egui::Id::new(("forward_groups_page", cluster_id));
-            let page_count = groups.len().div_ceil(GROUP_PAGE_SIZE);
-            let mut page = ui
-                .ctx()
-                .data_mut(|d| d.get_temp::<usize>(page_id).unwrap_or_default())
-                .min(page_count - 1);
-            let start = page * GROUP_PAGE_SIZE;
-            let visible_groups = &groups[start..(start + GROUP_PAGE_SIZE).min(groups.len())];
-            ui.label(RichText::new("Saved groups").strong());
-            ui.add_space(super::space::S);
-            super::card(ui, p, |ui| {
-                let headers = [("Name", None), ("Connections", Some(130.0)), ("", Some(280.0))];
-                super::data_table(
-                    ui,
-                    "forward_groups",
-                    &headers,
-                    visible_groups.len(),
-                    p,
-                    |ui, row, column| {
-                        let group = &visible_groups[row];
-                        match column {
-                            0 => {
-                                ui.add(egui::Label::new(&group.name).truncate())
-                                    .on_hover_text(&group.name);
+    if let Some(groups) = settings.forward_groups.get(cluster_id)
+        && !groups.is_empty()
+    {
+        const GROUP_PAGE_SIZE: usize = 5;
+        let page_id = egui::Id::new(("forward_groups_page", cluster_id));
+        let page_count = groups.len().div_ceil(GROUP_PAGE_SIZE);
+        let mut page = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<usize>(page_id).unwrap_or_default())
+            .min(page_count - 1);
+        let start = page * GROUP_PAGE_SIZE;
+        let visible_groups = &groups[start..(start + GROUP_PAGE_SIZE).min(groups.len())];
+        ui.label(RichText::new("Saved groups").strong());
+        ui.add_space(super::space::S);
+        super::card(ui, p, |ui| {
+            let headers = [("Name", None), ("Connections", Some(130.0)), ("", Some(280.0))];
+            super::data_table(
+                ui,
+                "forward_groups",
+                &headers,
+                visible_groups.len(),
+                p,
+                |ui, row, column| {
+                    let group = &visible_groups[row];
+                    match column {
+                        0 => {
+                            ui.add(egui::Label::new(&group.name).truncate())
+                                .on_hover_text(&group.name);
+                        }
+                        1 => {
+                            ui.label(RichText::new(group.forwards.len().to_string()).color(p.muted));
+                        }
+                        _ => {
+                            if super::tool_button(ui, "Show", p).clicked() {
+                                actions.push(Action::ShowForwardGroup(cluster_id.to_string(), group.clone()));
                             }
-                            1 => {
-                                ui.label(RichText::new(group.forwards.len().to_string()).color(p.muted));
+                            if super::tool_button(ui, "Resume", p).clicked() {
+                                actions.push(Action::ResumeForwardGroup(cluster_id.to_string(), group.clone()));
                             }
-                            _ => {
-                                if super::tool_button(ui, "Show", p).clicked() {
-                                    actions.push(Action::ShowForwardGroup(cluster_id.to_string(), group.clone()));
-                                }
-                                if super::tool_button(ui, "Resume", p).clicked() {
-                                    actions.push(Action::ResumeForwardGroup(cluster_id.to_string(), group.clone()));
-                                }
-                                if super::tool_button(ui, "Delete", p).clicked() {
-                                    actions
-                                        .push(Action::DeleteForwardGroup(cluster_id.to_string(), group.name.clone()));
-                                }
+                            if super::tool_button(ui, "Delete", p).clicked() {
+                                actions.push(Action::DeleteForwardGroup(cluster_id.to_string(), group.name.clone()));
                             }
                         }
-                    },
-                );
-                if page_count > 1 {
-                    ui.add_space(super::space::S);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}–{} of {} groups",
-                                start + 1,
-                                start + visible_groups.len(),
-                                groups.len()
-                            ))
-                            .color(p.muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled_ui(page + 1 < page_count, |ui| super::tool_button(ui, "Next", p))
-                                .inner
-                                .clicked()
-                            {
-                                page += 1;
-                            }
-                            ui.label(RichText::new(format!("{} / {}", page + 1, page_count)).color(p.muted));
-                            if ui
-                                .add_enabled_ui(page > 0, |ui| super::tool_button(ui, "Previous", p))
-                                .inner
-                                .clicked()
-                            {
-                                page -= 1;
-                            }
-                        });
+                    }
+                },
+            );
+            if page_count > 1 {
+                ui.add_space(super::space::S);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}–{} of {} groups",
+                            start + 1,
+                            start + visible_groups.len(),
+                            groups.len()
+                        ))
+                        .color(p.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled_ui(page + 1 < page_count, |ui| super::tool_button(ui, "Next", p))
+                            .inner
+                            .clicked()
+                        {
+                            page += 1;
+                        }
+                        ui.label(RichText::new(format!("{} / {}", page + 1, page_count)).color(p.muted));
+                        if ui
+                            .add_enabled_ui(page > 0, |ui| super::tool_button(ui, "Previous", p))
+                            .inner
+                            .clicked()
+                        {
+                            page -= 1;
+                        }
                     });
-                }
-            });
-            ui.ctx().data_mut(|d| d.insert_temp(page_id, page));
-            ui.add_space(super::space::M);
-        }
+                });
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(page_id, page));
+        ui.add_space(super::space::M);
     }
     if !rows.is_empty() {
         ui.horizontal(|ui| {

@@ -73,7 +73,7 @@ impl Section {
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::AI => {
-                "Configure BYOK for natural language Traffic queries. The same setup powers the AI assistant chat, which can run cluster tools. The API key is stored in your OS credential store."
+                "Connect an AI provider: pick one, add its API key, then Test connection. The same setup powers natural language Traffic queries and the AI assistant chat. The key is stored in your OS credential store."
             }
             Section::Mcp => "Control which clusters AI clients may access through Kaleido.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
@@ -420,32 +420,42 @@ pub struct IstioctlSetup {
 
 #[derive(Default)]
 pub struct AiSetupState {
-    test: Option<crate::task::Task<Vec<String>>>,
-    test_provider: Option<crate::ai::Provider>,
-    chat_task: Option<crate::task::Task<String>>,
-    chat_input: String,
-    chat_messages: Vec<(String, String)>,
+    test: Option<crate::task::Task<()>>,
+    /// Model the running connection test checks, carried to its result.
+    test_model: String,
+    /// Whether the running test should save the typed key once it succeeds.
+    test_persist: bool,
+    /// Outcome of the last test: the model checked and, when it failed, its error.
+    test_outcome: Option<(String, Option<String>)>,
+    /// Model catalog fetch in progress, and the provider endpoint it was started for.
+    models_task: Option<crate::task::Task<Vec<String>>>,
+    models_source: Option<(crate::ai::Provider, String)>,
+    /// Whether the running fetch was requested with the reload button, which reports its outcome.
+    models_forced: bool,
+    /// Provider endpoint whose cached model list is known to be unfetchable, so the automatic
+    /// refresh doesn't retry it every frame until something changes.
+    models_failed_for: Option<(crate::ai::Provider, String)>,
     pub models: Vec<String>,
-    pub message: Option<(String, bool)>,
 }
 
 impl AiSetupState {
     fn reset(&mut self) {
         self.test = None;
-        self.test_provider = None;
-        self.models.clear();
-        self.message = None;
-        self.chat_task = None;
-        self.chat_input.clear();
-        self.chat_messages.clear();
+        self.test_model.clear();
+        self.test_persist = false;
+        self.test_outcome = None;
     }
+}
 
-    /// Forget the test conversation, keeping the connection state and models.
-    fn clear_chat(&mut self) {
-        self.chat_task = None;
-        self.chat_input.clear();
-        self.chat_messages.clear();
-    }
+/// How long the cached provider model list stays valid: a day.
+const MODEL_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Current time as unix seconds, for the model list cache timestamps.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
@@ -581,48 +591,117 @@ fn traffic(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     changed
 }
 
+/// Draft of the editable AI settings. Changes stay here until Save changes applies them.
+#[derive(Clone, PartialEq)]
+struct AiDraft {
+    provider: crate::ai::Provider,
+    endpoint: String,
+    model: String,
+    chat_model: Option<String>,
+    reveal_secrets: bool,
+}
+
+impl AiDraft {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            provider: settings.ai_provider,
+            endpoint: settings.ai_endpoint.clone(),
+            model: settings.ai_model.clone(),
+            chat_model: settings.ai_chat_model.clone(),
+            reveal_secrets: settings.ai_reveal_secrets,
+        }
+    }
+
+    fn apply(&self, app: &mut App) {
+        app.settings.ai_provider = self.provider;
+        app.settings.ai_endpoint = self.endpoint.clone();
+        app.settings.ai_model = self.model.clone();
+        app.settings.ai_chat_model = self.chat_model.clone();
+        app.settings.ai_reveal_secrets = self.reveal_secrets;
+        app.ai_setup.reset();
+    }
+}
+
 fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let ctx = ui.ctx().clone();
     let mut changed = false;
-    if let Some(result) = crate::task::poll(&mut app.ai_setup.test) {
-        let provider = app.ai_setup.test_provider.take().unwrap_or(app.settings.ai_provider);
+    let draft_id = egui::Id::new("ai-settings-draft");
+    let mut draft = ctx
+        .data(|d| d.get_temp::<AiDraft>(draft_id))
+        .unwrap_or_else(|| AiDraft::from_settings(&app.settings));
+    let dirty = draft != AiDraft::from_settings(&app.settings);
+    if let Some(result) = crate::task::poll(&mut app.ai_setup.models_task) {
+        let forced = app.ai_setup.models_forced;
+        let source = app.ai_setup.models_source.take();
         match result {
             Ok(models) => {
                 let count = models.len();
-                if !models.contains(&app.settings.ai_model) {
-                    app.settings.ai_model = models[0].clone();
-                    changed = true;
-                }
-                app.ai_setup.models = models;
-                app.ai_setup.message = Some((format!("Connection successful · {count} models loaded"), true));
-                let key_id = egui::Id::new("ai-key-entry").with(provider.icon());
-                let present_id = egui::Id::new("ai-key-present").with(provider.icon());
-                ctx.data_mut(|d| {
-                    d.insert_temp(key_id, String::new());
-                    d.insert_temp(present_id, true);
-                });
-            }
-            Err(error) => app.ai_setup.message = Some((format!("Connection failed: {error:#}"), false)),
-        }
-    }
-    if let Some(result) = crate::task::poll(&mut app.ai_setup.chat_task) {
-        match result {
-            Ok(answer) => {
-                if let Some((_, reply)) = app.ai_setup.chat_messages.last_mut() {
-                    *reply = answer;
+                let had_models = !app.settings.ai_models.is_empty();
+                app.settings.ai_models = models;
+                app.settings.ai_models_at = Some(now_secs());
+                app.settings.ai_models_for = source;
+                app.ai_setup.models = app.settings.ai_models.clone();
+                app.ai_setup.models_failed_for = None;
+                changed = true;
+                if forced || !had_models {
+                    app.toast(format!("Loaded {count} models"), false);
                 }
             }
             Err(error) => {
-                if let Some((_, reply)) = app.ai_setup.chat_messages.last_mut() {
-                    *reply = format!("Request failed: {error:#}");
+                app.ai_setup.models_failed_for = source;
+                if forced || app.settings.ai_models.is_empty() {
+                    app.toast(format!("Couldn't load models: {error:#}"), true);
                 }
             }
         }
     }
-    let previous_provider = app.settings.ai_provider;
-    let mut selected_provider = previous_provider;
-    group(ui, p, "Traffic query assistant", |ui| {
-        setting(ui, p, "Provider", "Choose a hosted AI API provider", |ui| {
+    if let Some(result) = crate::task::poll(&mut app.ai_setup.test) {
+        let model = std::mem::take(&mut app.ai_setup.test_model);
+        match result {
+            Ok(()) => {
+                if app.ai_setup.test_persist {
+                    app.ai_setup.test_persist = false;
+                    let key_id = egui::Id::new("ai-key-entry").with(draft.provider.icon());
+                    let present_id = egui::Id::new("ai-key-present").with(draft.provider.icon());
+                    ctx.data_mut(|d| {
+                        d.insert_temp(key_id, String::new());
+                        d.insert_temp(present_id, true);
+                    });
+                }
+                app.ai_setup.test_outcome = Some((model, None));
+            }
+            Err(error) => app.ai_setup.test_outcome = Some((model, Some(format!("{error:#}")))),
+        }
+    }
+    // Edits stay in the draft until Save changes applies them; the bar shows only when edited.
+    if dirty {
+        egui::Frame::new()
+            .fill(p.tint(p.accent, p.bg, 0.08))
+            .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.4)))
+            .corner_radius(radius::L)
+            .inner_margin(margin_xy(space::M, space::S))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("You have unsaved changes").semibold());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if super::small_button(ui, "Discard", p).clicked() {
+                            draft = AiDraft::from_settings(&app.settings);
+                            app.ai_setup.reset();
+                        }
+                        if ui.add(super::Button::new("Save changes", p).primary()).clicked() {
+                            draft.apply(app);
+                            app.toast("AI settings saved", false);
+                            changed = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(space::S);
+    }
+    // The provider. Choosing one pre-fills its endpoint and default model in the draft.
+    let mut selected_provider = draft.provider;
+    group(ui, p, "Provider", |ui| {
+        setting(ui, p, "Provider", "Who hosts your AI API", |ui| {
             ui.horizontal(|ui| {
                 super::glyph::provider(ui, selected_provider, 18.0, p.text);
                 egui::ComboBox::from_id_salt("ai-provider")
@@ -641,15 +720,17 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             });
             false
         });
+        setting(ui, p, "API base URL", selected_provider.endpoint_hint(), |ui| {
+            super::text_field(ui, &mut draft.endpoint, selected_provider.endpoint(), CONTROL_WIDTH).changed()
+        });
     });
-    if selected_provider != previous_provider {
-        app.settings.ai_provider = selected_provider;
-        app.settings.ai_endpoint = selected_provider.endpoint().into();
-        app.settings.ai_model = selected_provider.model().into();
+    if selected_provider != draft.provider {
+        draft.provider = selected_provider;
+        draft.endpoint = selected_provider.endpoint().into();
+        draft.model = selected_provider.model().into();
         app.ai_setup.reset();
-        changed = true;
     }
-    let provider = app.settings.ai_provider;
+    let provider = draft.provider;
     let present_id = egui::Id::new("ai-key-present").with(provider.icon());
     let present = ctx
         .data(|d| d.get_temp::<bool>(present_id))
@@ -661,21 +742,61 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut key = ctx.data(|d| d.get_temp::<String>(key_id)).unwrap_or_default();
     let show_id = egui::Id::new("ai-key-show").with(provider.icon());
     let mut show_key = ctx.data(|d| d.get_temp::<bool>(show_id)).unwrap_or(false);
-    let old_endpoint = app.settings.ai_endpoint.clone();
-    let mut endpoint_changed = false;
-    let mut key_changed = false;
     let mut start_test = false;
-    let key_hint = if present {
-        "Saved securely; enter a new key to replace it"
-    } else {
-        "Not saved yet; paste a provider API key"
-    };
-    group(ui, p, "Provider settings", |ui| {
-        endpoint_changed |= setting(ui, p, "API base URL", provider.endpoint_hint(), |ui| {
-            super::text_field(ui, &mut app.settings.ai_endpoint, provider.endpoint(), CONTROL_WIDTH).changed()
-        });
-        setting(ui, p, "API key", key_hint, |ui| {
-            ui.horizontal(|ui| {
+    let mut start_fetch = false;
+
+    // The model catalog refreshes itself when the page opens with the cache stale or missing, and
+    // the reload button beside the list forces it. Only the saved setup refreshes itself, so a
+    // half-typed edit doesn't fire requests; fetching needs the provider's key.
+    if app.ai_setup.models_task.is_none() && !dirty {
+        let now = now_secs();
+        let source = (provider, draft.endpoint.clone());
+        let cache_fresh = !app.settings.ai_models.is_empty()
+            && app.settings.ai_models_at.is_some_and(|at| now.saturating_sub(at) < MODEL_TTL_SECS)
+            && app.settings.ai_models_for.as_ref() == Some(&source);
+        let failed = app.ai_setup.models_failed_for.as_ref() == Some(&source);
+        if !cache_fresh && !failed {
+            let fetch_key = if key.trim().is_empty() {
+                crate::ai::read_key(provider)
+            } else {
+                Ok(Some(key.trim().to_string()))
+            };
+            if let Ok(Some(fetch_key)) = fetch_key {
+                app.ai_setup.models_forced = false;
+                app.ai_setup.models_source = Some(source);
+                let endpoint = draft.endpoint.clone();
+                app.ai_setup.models_task = Some(crate::task::Task::spawn(&ctx, async move {
+                    crate::ai::fetch_models(provider, endpoint, fetch_key).await
+                }));
+            }
+        }
+    }
+
+    // The key. The pill states plainly whether one is already saved for this provider.
+    group(ui, p, "API key", |ui| {
+        row(
+            ui,
+            p,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("API key").semibold());
+                    if present {
+                        super::pill(ui, "Configured", p.ok, p);
+                    } else {
+                        super::pill(ui, "Not configured", p.warning, p);
+                    }
+                });
+                ui.label(
+                    RichText::new(if present {
+                        "Saved in the OS credential store for this provider. Only paste a key here to replace it."
+                    } else {
+                        "Paste the provider's API key, then press Save key — Test connection saves it too."
+                    })
+                    .size(12.0)
+                    .color(p.muted),
+                );
+            },
+            |ui| {
                 let edit = super::text_edit(
                     &mut key,
                     if present {
@@ -687,23 +808,25 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 )
                 .password(!show_key)
                 .font(egui::TextStyle::Monospace);
-                let response = ui.add(edit);
-                key_changed = response.changed();
-                let button = if show_key { "Hide" } else { "Show" };
-                if super::small_button(ui, button, p).clicked() {
+                ui.add(edit);
+                if super::small_button(ui, if show_key { "Hide" } else { "Show" }, p).clicked() {
                     show_key = !show_key;
                 }
-            });
-            key_changed
-        });
+                false
+            },
+        );
         setting(
             ui,
             p,
             "Key actions",
-            "Save it now, or save it after a successful test",
+            if present {
+                "Save the key typed above, or remove the saved one"
+            } else {
+                "Save the key typed above"
+            },
             |ui| {
                 let mut action = false;
-                if super::small_button(ui, "Save key", p).clicked() {
+                if !key.trim().is_empty() && super::small_button(ui, "Save key", p).clicked() {
                     match crate::ai::save_key(provider, &key) {
                         Ok(()) => {
                             key.clear();
@@ -712,13 +835,13 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                                 d.insert_temp(present_id, true);
                             });
                             app.ai_setup.reset();
-                            app.ai_setup.message = Some(("API key saved in OS credential store".into(), true));
+                            app.toast("API key saved in OS credential store", false);
                         }
-                        Err(error) => app.ai_setup.message = Some((format!("Couldn't save API key: {error:#}"), false)),
+                        Err(error) => app.toast(format!("Couldn't save API key: {error:#}"), true),
                     }
                     action = true;
                 }
-                if super::small_button(ui, "Remove key", p).clicked() {
+                if present && super::small_button(ui, "Remove key", p).clicked() {
                     match crate::ai::delete_key(provider) {
                         Ok(()) => {
                             key.clear();
@@ -727,269 +850,187 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                                 d.insert_temp(present_id, false);
                             });
                             app.ai_setup.reset();
-                            app.ai_setup.message = Some(("API key removed".into(), true));
+                            app.toast("API key removed", false);
                         }
-                        Err(error) => {
-                            app.ai_setup.message = Some((format!("Couldn't remove API key: {error:#}"), false))
-                        }
+                        Err(error) => app.toast(format!("Couldn't remove API key: {error:#}"), true),
                     }
                     action = true;
                 }
                 action
             },
         );
-        changed |= setting(
+    });
+
+    // The last test's result only shows while the selected model is the one that was tested, and
+    // while the setup on screen is the setup that was tested.
+    let test_outcome = if app.ai_setup.test.is_none() && !dirty {
+        app.ai_setup
+            .test_outcome
+            .iter()
+            .filter(|(model, _)| model.as_str() == draft.model.trim())
+            .map(|(_, error)| error.clone())
+            .next()
+    } else {
+        None
+    };
+
+    // Models and the connection test that proves the key works.
+    group(ui, p, "Model & connection", |ui| {
+        setting(
             ui,
             p,
-            "Connection",
-            "Validate credentials and load available models",
+            "Model",
+            if app.ai_setup.models_task.is_some() {
+                "Loading the provider's model list…"
+            } else if app.settings.ai_models.is_empty() {
+                "Type a model id, or reload the provider's list"
+            } else {
+                "Choose from the provider's available models"
+            },
             |ui| {
-                if app.ai_setup.test.is_some() {
-                    ui.add(egui::Spinner::new());
-                    return false;
-                }
-                start_test = super::small_button(ui, "Test connection", p).clicked();
-                start_test
+                let mut picked = false;
+                ui.horizontal(|ui| {
+                    if app.settings.ai_models.is_empty() && app.ai_setup.models_task.is_none() {
+                        picked =
+                            super::text_field(ui, &mut draft.model, provider.model(), CONTROL_WIDTH - 26.0).changed();
+                    } else {
+                        egui::ComboBox::from_id_salt(("ai-model-list", provider.icon()))
+                            .selected_text(&draft.model)
+                            .width(CONTROL_WIDTH - 26.0)
+                            .show_ui(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                    for model in &app.settings.ai_models {
+                                        picked |= ui
+                                            .selectable_value(&mut draft.model, model.clone(), model)
+                                            .changed();
+                                    }
+                                });
+                            });
+                    }
+                    // Reload the catalog without waiting for its cache to age out.
+                    if app.ai_setup.models_task.is_some() {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    } else {
+                        start_fetch |=
+                            super::icon_button(ui, super::glyph::Icon::Reload, "Reload the model list", p).clicked();
+                    }
+                });
+                picked
             },
         );
-        if !app.ai_setup.models.is_empty() {
-            changed |= setting(ui, p, "Model", "Choose from the provider's available models", |ui| {
-                let mut model_changed = false;
-                egui::ComboBox::from_id_salt(("ai-model-list", provider.icon()))
-                    .selected_text(&app.settings.ai_model)
-                    .width(CONTROL_WIDTH)
-                    .show_ui(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for model in &app.ai_setup.models {
-                                model_changed |= ui
-                                    .selectable_value(&mut app.settings.ai_model, model.clone(), model)
-                                    .changed();
-                            }
-                        });
-                    });
-                model_changed
-            });
-        }
-        changed |= setting(
+        setting(
             ui,
             p,
             "Chat model",
-            "Optional: a different model for the AI chat agent, which can run cluster tools",
+            "Optional: a different model for the AI chat assistant, which can run cluster tools",
             |ui| {
-                let mut chat_model = app.settings.ai_chat_model.clone().unwrap_or_default();
-                let response = super::text_field(ui, &mut chat_model, "Leave empty to use the model above", CONTROL_WIDTH);
+                let mut chat_model = draft.chat_model.clone().unwrap_or_default();
+                let response =
+                    super::text_field(ui, &mut chat_model, "Leave empty to use the model above", CONTROL_WIDTH);
                 if response.changed() {
-                    app.settings.ai_chat_model = if chat_model.trim().is_empty() { None } else { Some(chat_model) };
+                    draft.chat_model = if chat_model.trim().is_empty() {
+                        None
+                    } else {
+                        Some(chat_model)
+                    };
                 }
                 response.changed()
             },
         );
-        changed |= setting(
+        setting(
             ui,
             p,
             "Let the AI assistant read Secret values",
             "Off: Secret data is redacted before it reaches the AI provider",
-            |ui| super::checkbox(ui, &mut app.settings.ai_reveal_secrets, "", p).changed(),
+            |ui| super::checkbox(ui, &mut draft.reveal_secrets, "", p).changed(),
+        );
+        setting(
+            ui,
+            p,
+            "Test connection",
+            "Sends a tiny request to the selected model to check it works",
+            |ui| {
+                ui.horizontal(|ui| {
+                    if app.ai_setup.test.is_some() {
+                        ui.add(egui::Spinner::new());
+                    } else {
+                        start_test = super::small_button(ui, "Test connection", p).clicked();
+                    }
+                    // The check sticks beside the button while the tested setup is the one on screen.
+                    if matches!(&test_outcome, Some(None)) {
+                        super::glyph::show(ui, super::glyph::Icon::Check, super::glyph::SIZE, p.ok)
+                            .on_hover_text("The selected model answered a test request");
+                    }
+                });
+                // A failed test shows its error just under the button.
+                if let Some(Some(error)) = &test_outcome {
+                    ui.add(egui::Label::new(RichText::new(error.clone()).size(11.0).color(p.error)).truncate());
+                }
+                false
+            },
         );
     });
-    if endpoint_changed || key_changed || old_endpoint != app.settings.ai_endpoint {
-        app.ai_setup.reset();
-    }
     ctx.data_mut(|d| {
         d.insert_temp(key_id, key.clone());
         d.insert_temp(show_id, show_key);
     });
-    if start_test {
-        app.ai_setup.message = Some(("Testing connection and loading models…".into(), true));
-        let test_key = if key.trim().is_empty() {
+    if start_fetch {
+        let fetch_key = if key.trim().is_empty() {
             crate::ai::read_key(provider)
         } else {
             Ok(Some(key.trim().to_string()))
         };
-        match test_key {
-            Ok(Some(test_key)) => {
-                let endpoint = app.settings.ai_endpoint.clone();
-                let persist_key = !key.trim().is_empty();
-                let saved_key = test_key.clone();
-                app.ai_setup.test_provider = Some(provider);
-                app.ai_setup.test = Some(crate::task::Task::spawn(&ctx, async move {
-                    let models = crate::ai::test_connection(provider, endpoint, test_key).await?;
-                    if persist_key {
-                        crate::ai::save_key(provider, &saved_key)?;
-                    }
-                    Ok(models)
+        match fetch_key {
+            Ok(Some(fetch_key)) => {
+                app.ai_setup.models_forced = true;
+                app.ai_setup.models_source = Some((provider, draft.endpoint.clone()));
+                app.toast("Loading the model list…", false);
+                let endpoint = draft.endpoint.clone();
+                app.ai_setup.models_task = Some(crate::task::Task::spawn(&ctx, async move {
+                    crate::ai::fetch_models(provider, endpoint, fetch_key).await
                 }));
             }
-            Ok(None) => app.ai_setup.message = Some(("Enter an API key, then test the connection.".into(), false)),
-            Err(error) => app.ai_setup.message = Some((format!("Couldn't read API key: {error:#}"), false)),
+            Ok(None) => app.toast("Add an API key first, then reload the model list.", true),
+            Err(error) => app.toast(format!("Couldn't read API key: {error:#}"), true),
         }
     }
-    group(ui, p, "Try your AI setup", |ui| {
-        ui.label(
-            RichText::new("Send a message to the selected provider and model to check the setup.")
-                .size(12.0)
-                .color(p.muted),
-        );
-        ui.add_space(space::S);
-        let input_id = egui::Id::new("ai-test-input");
-        // The transcript sits in a recessed well; the newest message stays in view.
-        egui::Frame::new()
-            .fill(p.field())
-            .stroke(egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)))
-            .corner_radius(radius::L)
-            .inner_margin(margin(space::M))
-            .show(ui, |ui| {
-                if app.ai_setup.chat_messages.is_empty() {
-                    ui.set_min_size(egui::vec2(ui.available_width(), 150.0));
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(space::L);
-                        ui.label(RichText::new("No messages yet").size(13.0).semibold().color(p.muted));
-                        ui.add_space(space::XXS);
-                        ui.label(
-                            RichText::new("Send one of these to check the connection")
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                        ui.add_space(space::S);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = space::S;
-                            ui.spacing_mut().item_spacing.y = space::XS;
-                            for suggestion in AI_TEST_SUGGESTIONS {
-                                if super::small_button(ui, suggestion, p).clicked() {
-                                    app.ai_setup.chat_input = suggestion.to_string();
-                                    ui.memory_mut(|mem| mem.request_focus(input_id));
-                                }
-                            }
-                        });
-                        ui.add_space(space::S);
-                    });
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .auto_shrink([false, true])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = space::M;
-                            let waiting = app.ai_setup.chat_task.is_some();
-                            let count = app.ai_setup.chat_messages.len();
-                            for (i, (question, answer)) in app.ai_setup.chat_messages.iter().enumerate() {
-                                chat_bubble(ui, p, true, question, false);
-                                chat_bubble(ui, p, false, answer, waiting && i + 1 == count);
-                            }
-                        });
-                }
-            });
-        let mut send = false;
-        let mut clear = false;
-        ui.add_space(space::S);
-        ui.horizontal(|ui| {
-            let right = if app.ai_setup.chat_messages.is_empty() { 64.0 } else { 128.0 };
-            let width = (ui.available_width() - right).max(160.0);
-            let response =
-                ui.add(super::text_edit(&mut app.ai_setup.chat_input, "Ask a test question…", width).id(input_id));
-            let has_key = !key.trim().is_empty() || present;
-            let can_send =
-                has_key && !app.ai_setup.chat_input.trim().is_empty() && app.ai_setup.chat_task.is_none();
-            if !app.ai_setup.chat_messages.is_empty() {
-                clear = super::small_button(ui, "Clear", p).clicked();
-            }
-            send = ui.add_enabled(can_send, super::Button::new("Send", p).primary()).clicked()
-                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_send);
-            if app.ai_setup.chat_task.is_some() {
-                ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-            }
-        });
-        if clear {
-            app.ai_setup.clear_chat();
-        }
-        if send {
-            let question = app.ai_setup.chat_input.trim().to_string();
-            app.ai_setup.chat_input.clear();
-            let prompt = app
-                .ai_setup
-                .chat_messages
-                .iter()
-                .map(|(q, a)| format!("User: {q}\nAssistant: {a}"))
-                .chain(std::iter::once(format!("User: {question}\nAssistant:")))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            app.ai_setup.chat_messages.push((question, "Thinking…".into()));
-            let provider = app.settings.ai_provider;
-            let endpoint = app.settings.ai_endpoint.clone();
-            let model = app.settings.ai_model.clone();
-            let chat_key = if key.trim().is_empty() {
-                crate::ai::read_key(provider).ok().flatten().unwrap_or_default()
+    if start_test {
+        let model = draft.model.trim().to_string();
+        if model.is_empty() {
+            app.toast("Choose a model, then test the connection.", true);
+        } else {
+            let test_key = if key.trim().is_empty() {
+                crate::ai::read_key(provider)
             } else {
-                key.trim().to_string()
+                Ok(Some(key.trim().to_string()))
             };
-            app.ai_setup.chat_task = Some(crate::task::Task::spawn(&ctx, async move {
-                crate::ai::chat(provider, endpoint, model, chat_key, prompt).await
-            }));
+            match test_key {
+                Ok(Some(test_key)) => {
+                    let endpoint = draft.endpoint.clone();
+                    let persist_key = !key.trim().is_empty();
+                    let saved_key = test_key.clone();
+                    app.ai_setup.test_model = model.clone();
+                    app.ai_setup.test_persist = persist_key;
+                    app.ai_setup.test = Some(crate::task::Task::spawn(&ctx, async move {
+                        crate::ai::check_model(provider, endpoint, model, test_key).await?;
+                        if persist_key {
+                            crate::ai::save_key(provider, &saved_key)?;
+                        }
+                        Ok(())
+                    }));
+                }
+                Ok(None) => app.toast("Enter an API key, then test the connection.", true),
+                Err(error) => app.toast(format!("Couldn't read API key: {error:#}"), true),
+            }
         }
-    });
-    if let Some((message, success)) = &app.ai_setup.message {
-        ui.label(
-            RichText::new(message)
-                .size(12.0)
-                .color(if *success { p.ok } else { p.error }),
-        );
     }
-    if app.ai_setup.test.is_some() || app.ai_setup.chat_task.is_some() {
+    if app.ai_setup.test.is_some() || app.ai_setup.models_task.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
     ui.add_space(space::M);
     ui.label(RichText::new("Only the question, the query instructions, and the service and namespace names the capture holds are sent. Captured requests stay on this computer and are filtered locally.").size(12.0).color(p.muted));
+    ctx.data_mut(|d| d.insert_temp(draft_id, draft));
     changed
-}
-
-/// Suggestions offered when the AI setup tester has no messages yet.
-const AI_TEST_SUGGESTIONS: [&str; 3] = [
-    "Say hello in one short sentence.",
-    "In one sentence, what can you help with?",
-    "Reply with exactly: connected.",
-];
-
-/// One bubble of the AI setup tester: the question (`mine`) hugs the right in an accent-tinted
-/// bubble, the reply hugs the left in a card. A `pending` reply shows a spinner; a failed one is
-/// coloured as an error.
-fn chat_bubble(ui: &mut egui::Ui, p: &Palette, mine: bool, text: &str, pending: bool) {
-    ui.with_layout(Layout::top_down(if mine { Align::Max } else { Align::Min }), |ui| {
-        ui.label(
-            RichText::new(if mine { "You" } else { "AI" })
-                .size(10.5)
-                .semibold()
-                .color(p.muted),
-        );
-        let mut corner = egui::CornerRadius::same(radius::L);
-        if mine {
-            corner.se = radius::S;
-        } else {
-            corner.sw = radius::S;
-        }
-        let frame = egui::Frame::new().corner_radius(corner).inner_margin(margin_xy(space::M, space::S));
-        let frame = if mine {
-            frame.fill(p.tint(p.accent, p.card, 0.16))
-        } else {
-            frame.fill(p.card).stroke(egui::Stroke::new(1.0, p.border))
-        };
-        frame.show(ui, |ui| {
-            ui.set_max_width((ui.available_width() * 0.78).min(520.0));
-            if pending {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
-                    ui.label(RichText::new("Thinking…").size(13.0).color(p.muted));
-                });
-            } else {
-                ui.label(
-                    RichText::new(text).size(13.0).color(if !mine && text.starts_with("Request failed") {
-                        p.error
-                    } else {
-                        p.text
-                    }),
-                );
-            }
-        });
-    });
 }
 
 fn kubeconfig(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {

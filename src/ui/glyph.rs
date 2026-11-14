@@ -37,6 +37,8 @@ pub enum Icon {
     Terminal,
     Lines,
     Edit,
+    /// A check mark, for a passing connection test.
+    Check,
     // Object actions.
     Trash,
     Scale,
@@ -213,6 +215,9 @@ impl Icon {
             Icon::Edit => {
                 closed(&[(-6.0, 6.0), (-5.2, 2.2), (2.5, -5.5), (5.5, -2.5), (-2.2, 5.2)]);
                 line(&[(0.5, -3.0), (3.0, -0.5)]);
+            }
+            Icon::Check => {
+                line(&[(-5.5, 0.5), (-1.5, 4.5), (5.5, -4.0)]);
             }
             Icon::Trash => {
                 line(&[(-6.0, -3.5), (6.0, -3.5)]);

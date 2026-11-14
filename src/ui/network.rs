@@ -427,9 +427,7 @@ pub fn show(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Filter traffic").semibold().color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Ctrl+Space for suggestions").size(11.5).color(p.muted),
-                );
+                ui.label(RichText::new("Ctrl+Space for suggestions").size(11.5).color(p.muted));
             });
         });
         query_bar(ui, state, settings, p);
@@ -1176,14 +1174,14 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
 
 /// What the AI query helper is told about the capture: the query being refined, and the service
 /// and namespace names it actually holds, so a suggestion can use real names.
-fn ai_context(
-    feed: Option<&Arc<std::sync::Mutex<observe::Feed>>>,
-    resolver: Option<&Resolver>,
-    query: &str,
-) -> String {
+fn ai_context(feed: Option<&Arc<std::sync::Mutex<observe::Feed>>>, resolver: Option<&Resolver>, query: &str) -> String {
     let mut context = format!(
         "Current query: {}\n",
-        if query.trim().is_empty() { "(none)" } else { query.trim() }
+        if query.trim().is_empty() {
+            "(none)"
+        } else {
+            query.trim()
+        }
     );
     let names = |field: Field| -> String {
         dynamic_values(feed, resolver, field)

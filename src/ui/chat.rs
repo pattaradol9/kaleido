@@ -354,20 +354,31 @@ impl ChatState {
 /// Prepares a restored transcript for the agent loop. A pending card of a write tool keeps its
 /// Approve and Reject buttons — its RBAC precheck is gone, so it is treated as passed, which
 /// `dispatch_choices` already handles by running an approved call whose id is not in the (empty)
-/// prechecks. A read tool that never ran cannot be picked up after a restart, so it resolves.
+/// prechecks. Every other call without an outcome was in flight when its conversation was put
+/// away — the app closed, or the user switched sessions mid-turn — and nothing will ever report
+/// on it, so it resolves here instead of spinning as "Running…" forever.
 fn restore_pending(messages: &mut [ChatMessage]) {
     for message in messages {
-        if message.pending
-            && !message
-                .call
-                .as_ref()
-                .is_some_and(|call| crate::ai::tools::tool(&call.name).is_some_and(|def| def.write))
-        {
-            message.pending = false;
-            if message.ok.is_none() {
-                message.ok = Some(false);
-                message.text = "interrupted when the app closed".into();
-            }
+        if message.role != Role::Tool {
+            continue;
+        }
+        let write = message
+            .call
+            .as_ref()
+            .is_some_and(|call| crate::ai::tools::tool(&call.name).is_some_and(|def| def.write));
+        if message.pending && write {
+            continue;
+        }
+        // An approved write had already been sent: its outcome is unknown, not "did not run".
+        let started_write = write && !message.pending;
+        message.pending = false;
+        if message.ok.is_none() {
+            message.ok = Some(false);
+            message.text = if started_write {
+                "interrupted before its result came back; it may still have been applied".into()
+            } else {
+                "interrupted before it finished".into()
+            };
         }
     }
 }
@@ -379,6 +390,18 @@ fn restore_pending(messages: &mut [ChatMessage]) {
 /// rejects — and the transcript is resent on every turn, so it would error until Clear.
 fn trimmed(messages: &[ChatMessage]) -> &[ChatMessage] {
     let mut start = messages.len().saturating_sub(MAX_HISTORY);
+    // The count cut can land inside a group — one question easily starts twenty tool calls. The
+    // rest of that group goes too, so what stays begins at a user message. A transcript whose
+    // last group alone is over the cap keeps that group whole.
+    if start > 0 {
+        start = match messages[start..].iter().position(|message| message.role == Role::User) {
+            Some(next) => start + next,
+            None => messages[..start]
+                .iter()
+                .rposition(|message| message.role == Role::User)
+                .unwrap_or(start),
+        };
+    }
     while start < messages.len() && images_weight(&messages[start..]) > IMAGE_BUDGET {
         start += first_group_len(&messages[start..]);
     }
@@ -469,7 +492,9 @@ fn load_session_messages(base: &Path, cluster_id: &str, id: &str) -> Option<(u64
 /// legacy files read as nothing: migration must never wedge the app.
 fn load_legacy(base: &Path, cluster_id: &str) -> Option<Vec<ChatMessage>> {
     let bytes = std::fs::read(legacy_path(base, cluster_id)).ok()?;
-    serde_json::from_slice::<LegacyChat>(&bytes).ok().map(|saved| saved.messages)
+    serde_json::from_slice::<LegacyChat>(&bytes)
+        .ok()
+        .map(|saved| saved.messages)
 }
 
 /// Writes one cluster's active session file and refreshes the session index, replacing each file
@@ -556,9 +581,15 @@ fn save_session(base: &Path, cluster_id: &str, chat: &mut ChatState) -> bool {
 /// Deletes one chat session from the cluster's history: its file goes, and the index drops the
 /// entry. The index is written back private, like every save.
 fn delete_session(base: &Path, cluster_id: &str, id: &str) -> bool {
-    if let Err(err) = std::fs::remove_file(session_path(base, cluster_id, id)) {
-        tracing::warn!("deleting the chat session: {err}");
-        return false;
+    match std::fs::remove_file(session_path(base, cluster_id, id)) {
+        Ok(()) => {}
+        // A listed session whose file is already gone still has to leave the index, or its row
+        // could never be removed from the history.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!("deleting the chat session: {err}");
+            return false;
+        }
     }
     let mut index = read_index(base, cluster_id);
     index.retain(|entry| entry.id != id);
@@ -589,11 +620,10 @@ fn load_session_from(base: &Path, cluster_id: &str, chat: &mut ChatState, id: &s
     if chat.dirty {
         save_session(base, cluster_id, chat);
     }
-    let (started, messages) =
-        load_session_messages(base, cluster_id, id).unwrap_or_else(|| {
-            tracing::warn!("a chat session was unreadable; loading it empty");
-            (now_millis(), Vec::new())
-        });
+    let (started, messages) = load_session_messages(base, cluster_id, id).unwrap_or_else(|| {
+        tracing::warn!("a chat session was unreadable; loading it empty");
+        (now_millis(), Vec::new())
+    });
     chat.caches.clear();
     chat.textures.clear();
     chat.texture_order.clear();
@@ -730,6 +760,21 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Writes every conversation with unsaved changes right now, without waiting out
+/// [`SAVE_INTERVAL`]: called when the app quits, so the last exchange is not lost with it.
+pub fn flush(app: &mut App) {
+    if app.settings.read_only {
+        return;
+    }
+    for (id, view) in &mut app.clusters {
+        if view.chat.dirty {
+            save_chat(&mut view.chat, id);
+            view.chat.dirty = false;
+            view.chat.force_save = false;
+        }
+    }
+}
+
 /// The view a conversation runs against, snapshotted before its chat state is held.
 #[derive(Clone)]
 struct Scene {
@@ -829,9 +874,11 @@ fn poll_view(view: &mut ClusterView, ctx: &egui::Context, inputs: &Inputs, setti
                                 let conn = conn.clone();
                                 let name = call.name.clone();
                                 let arguments = call.arguments.clone();
-                                let precheck = Task::spawn(ctx, async move {
-                                    crate::ai::tools::check(&conn, &name, &arguments).await
-                                });
+                                let precheck =
+                                    Task::spawn(
+                                        ctx,
+                                        async move { crate::ai::tools::check(&conn, &name, &arguments).await },
+                                    );
                                 chat.prechecks.push((call, precheck));
                             }
                             None => {
@@ -965,17 +1012,24 @@ fn busy(chat: &ChatState) -> bool {
 /// started resolves as not run, the in-flight slots empty and a short note lands in the
 /// transcript, so the user can ask again at once.
 fn stop(chat: &mut ChatState) {
+    // Tasks already spawned into `step`, `running` and `prechecks` are dropped, not cancelled:
+    // they finish into slots nobody reads, and their results never reach the transcript. A call
+    // that is executing therefore still completes in the cluster, so its card must not claim it
+    // never ran — an approved write may well have been applied.
+    let executing: Vec<String> = chat.running.iter().map(|(call, _)| call.id.clone()).collect();
     for message in &mut chat.messages {
         if message.role == Role::Tool && (message.pending || message.ok.is_none()) {
+            let started = message.call.as_ref().is_some_and(|call| executing.contains(&call.id));
             message.pending = false;
             message.ok = Some(false);
             message.denied = false;
-            message.text = "The user stopped before this action ran.".into();
+            message.text = if started {
+                "The user stopped waiting for this action; it had already started and may still complete.".into()
+            } else {
+                "The user stopped before this action ran.".into()
+            };
         }
     }
-    // Tasks already spawned into `step`, `running` and `prechecks` are dropped, not cancelled:
-    // they finish into slots nobody reads. Abandoning them is the intent — their results never
-    // reach the transcript.
     chat.step = None;
     chat.running.clear();
     chat.prechecks.clear();
@@ -1069,7 +1123,10 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
     let key = match crate::ai::read_key(inputs.provider) {
         Ok(Some(key)) => key,
         Ok(None) => {
-            chat.error = Some(format!("Set a {} API key in Preferences > AI first.", inputs.provider.name()));
+            chat.error = Some(format!(
+                "Set a {} API key in Preferences > AI first.",
+                inputs.provider.name()
+            ));
             return false;
         }
         Err(error) => {
@@ -1199,17 +1256,48 @@ fn build_turns(messages: &[ChatMessage]) -> Vec<crate::ai::ChatTurn> {
 /// Caps the bodies of tool results older than the newest [`RECENT_TOOL_RESULTS`] at
 /// [`COMPACT_RESULT_CAP`] characters, so a long conversation's early reads stop weighing down
 /// every turn. The calls themselves are untouched, so results still pair with their turns.
+///
+/// Results the assistant has not answered yet — everything after its last turn — are never
+/// "older": it asked for them and has not read them. The prompt tells it to batch reads, so one
+/// round can hold far more than [`RECENT_TOOL_RESULTS`] calls, and compacting those would hand
+/// the model 2,000 characters of the data it just requested. A batch that large shares the
+/// budget the newest results always had ([`RECENT_TOOL_RESULTS`] full bodies) instead, and a
+/// result cut to its share says so.
 fn compact_old_tool_results(turns: &mut [crate::ai::ChatTurn]) {
-    let count = turns
+    use crate::ai::ChatTurn;
+
+    let is_result = |turn: &ChatTurn| matches!(turn, ChatTurn::ToolResult { .. });
+    let count = turns.iter().filter(|turn| is_result(turn)).count();
+    let unread_from = turns
         .iter()
-        .filter(|turn| matches!(turn, crate::ai::ChatTurn::ToolResult { .. }))
-        .count();
+        .rposition(|turn| matches!(turn, ChatTurn::Assistant { .. }))
+        .map_or(0, |last| last + 1);
+    let unread = turns[unread_from..].iter().filter(|turn| is_result(turn)).count();
+    let recent = RECENT_TOOL_RESULTS.max(unread);
+    let unread_cap = if unread > RECENT_TOOL_RESULTS {
+        (RECENT_TOOL_RESULTS * crate::ai::TOOL_BODY_CAP / unread).max(COMPACT_RESULT_CAP)
+    } else {
+        usize::MAX
+    };
     let mut index = 0;
-    for turn in turns.iter_mut() {
-        if let crate::ai::ChatTurn::ToolResult { body, .. } = turn {
-            if index < count.saturating_sub(RECENT_TOOL_RESULTS) && body.chars().count() > COMPACT_RESULT_CAP {
-                let mut out: String = body.chars().take(COMPACT_RESULT_CAP).collect();
-                out.push_str("\n…[older result trimmed to keep the context small]");
+    for (position, turn) in turns.iter_mut().enumerate() {
+        if let ChatTurn::ToolResult { body, .. } = turn {
+            let (cap, note) = if index < count.saturating_sub(recent) {
+                (
+                    COMPACT_RESULT_CAP,
+                    "\n…[older result trimmed to keep the context small]",
+                )
+            } else if position >= unread_from {
+                (
+                    unread_cap,
+                    "\n…[result cut short: too many large results in one round; ask again for fewer objects]",
+                )
+            } else {
+                (usize::MAX, "")
+            };
+            if cap != usize::MAX && body.chars().count() > cap {
+                let mut out: String = body.chars().take(cap).collect();
+                out.push_str(note);
                 *body = out;
             }
             index += 1;
@@ -1311,18 +1399,17 @@ pub fn page(
             ui.add_sized(
                 [ui.available_width(), size::CONTROL_S],
                 egui::Label::new(
-                    RichText::new(
-                        "Investigate with read-only tools; write actions need your approval.",
-                    )
-                    .size(12.0)
-                    .color(p.muted),
+                    RichText::new("Investigate with read-only tools; write actions need your approval.")
+                        .size(12.0)
+                        .color(p.muted),
                 )
                 .truncate(),
             );
         });
     });
     let line = ui.available_rect_before_wrap();
-    ui.painter().hline(line.x_range(), line.top() + 2.0, Stroke::new(1.0, p.border));
+    ui.painter()
+        .hline(line.x_range(), line.top() + 2.0, Stroke::new(1.0, p.border));
     ui.add_space(space::M);
 
     // The transcript: whatever room the composer card leaves below it. The reservation is what
@@ -1400,6 +1487,10 @@ pub fn page(
     // What the cards' buttons did this frame. A rejection ends the call; an approval either hands
     // open_port_forward to the app's dialog or joins the choices [`poll`] dispatches.
     for (approved, call) in clicked {
+        // A decision on a card always ends with the assistant reading the outcome. In a running
+        // turn this is already set; a card restored from a saved conversation has no turn behind
+        // it, and without this its approved action would run and the chat would just stop.
+        view.chat.awaiting = true;
         if !approved {
             if resolve_call(&mut view.chat.messages, &call.id, |msg| {
                 msg.pending = false;
@@ -1411,7 +1502,11 @@ pub fn page(
         } else if call.name == "open_port_forward" {
             // A port forward is opened by the app itself: show the forward dialog, not a tool run.
             let kind = call.arguments["kind"].as_str().unwrap_or("Pod").trim();
-            let target = if kind.eq_ignore_ascii_case("Service") { Target::Service } else { Target::Pod };
+            let target = if kind.eq_ignore_ascii_case("Service") {
+                Target::Service
+            } else {
+                Target::Pod
+            };
             let namespace = call.arguments["namespace"].as_str().unwrap_or_default().to_owned();
             let name = call.arguments["name"].as_str().unwrap_or_default().to_owned();
             let port = u16::try_from(call.arguments["port"].as_u64().unwrap_or_default()).unwrap_or_default();
@@ -1450,11 +1545,13 @@ pub fn page(
     // both paths fire and stage the image twice. Text pastes keep going through egui's own path;
     // this reads the clipboard once per paste attempt, never per frame.
     let paste_attempt = ui.input(|i| {
-        i.events.iter().any(|event| matches!(
-            event,
-            egui::Event::Key { key: Key::V, pressed: false, repeat: false, modifiers, .. }
-                if modifiers.ctrl || modifiers.command
-        ))
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key: Key::V, pressed: false, repeat: false, modifiers, .. }
+                    if modifiers.ctrl || modifiers.command
+            )
+        })
     });
     // The card is measured after it is drawn, so the transcript can reserve its real height —
     // whatever the staged images, the text and the buttons made of it — next frame.
@@ -1471,7 +1568,12 @@ pub fn page(
             if !view.chat.attachments.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
-                    let ChatState { attachments, textures, texture_order, .. } = &mut view.chat;
+                    let ChatState {
+                        attachments,
+                        textures,
+                        texture_order,
+                        ..
+                    } = &mut view.chat;
                     let mut cache = Textures {
                         map: textures,
                         order: texture_order,
@@ -1529,16 +1631,11 @@ pub fn page(
             ui.horizontal(|ui| {
                 // Attach images from disk.
                 let attach = ui
-                    .add(
-                        super::Button::new("", p)
-                            .icon(super::Icon::Plus)
-                            .name("Attach images"),
-                    )
+                    .add(super::Button::new("", p).icon(super::Icon::Plus).name("Attach images"))
                     .on_hover_text("Attach images");
                 if attach.clicked() && view.chat.pick.is_none() {
                     if view.chat.attachments.len() >= MAX_ATTACHMENTS {
-                        view.chat.error =
-                            Some(format!("At most {MAX_ATTACHMENTS} images can be attached at once."));
+                        view.chat.error = Some(format!("At most {MAX_ATTACHMENTS} images can be attached at once."));
                     } else {
                         view.chat.pick = Some(Task::spawn(ui.ctx(), async {
                             let picked = rfd::AsyncFileDialog::new()
@@ -1579,9 +1676,8 @@ pub fn page(
                                 .name("Send"),
                         );
                         let send = can_send
-                            && (send_button.on_hover_text("Send").clicked()
-                                || (enter_send && edit.has_focus()));
-                            if send {
+                            && (send_button.on_hover_text("Send").clicked() || (enter_send && edit.has_focus()));
+                        if send {
                             let text = view.chat.input.trim().to_string();
                             let images = std::mem::take(&mut view.chat.attachments);
                             view.chat.input.clear();
@@ -1660,20 +1756,16 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
 
         // Starting over is the popup's primary action: an accent-tinted band with the plus glyph
         // and the label centered in it.
-        let (band, band_response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 30.0),
-            egui::Sense::click(),
-        );
+        let (band, band_response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
         ui.painter().rect_filled(
             band,
             egui::CornerRadius::same(radius::M),
             p.tint(p.accent, p.card, 0.16),
         );
-        let text_galley = ui.painter().layout_no_wrap(
-            "Start new chat".to_owned(),
-            egui::FontId::proportional(12.5),
-            p.accent,
-        );
+        let text_galley =
+            ui.painter()
+                .layout_no_wrap("Start new chat".to_owned(), egui::FontId::proportional(12.5), p.accent);
         let icon_size = 13.0;
         let total_w = icon_size + space::S + text_galley.size().x;
         let left = band.center().x - total_w / 2.0;
@@ -1691,10 +1783,7 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             text_galley,
             p.accent,
         );
-        if band_response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+        if band_response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             ChatState::new_session(&cluster_id, &mut view.chat);
             ui.close();
             return;
@@ -1712,9 +1801,12 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             // The title on its own line — the thing one scans to find an old conversation — with
             // the session's age muted and smaller on the line below, both left-aligned and
             // vertically centered as one block.
-            let title = if entry.title.is_empty() { "Untitled chat" } else { &entry.title };
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+            let title = if entry.title.is_empty() {
+                "Untitled chat"
+            } else {
+                &entry.title
+            };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
             let fill = if active {
                 p.tint(p.accent, p.card, 0.15)
             } else if response.hovered() {
@@ -1728,31 +1820,18 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             }
             let painter = ui.painter();
             let badge_galley = if active {
-                Some(painter.layout_no_wrap(
-                    "Current".to_owned(),
-                    egui::FontId::proportional(9.5),
-                    p.on_accent,
-                ))
+                Some(painter.layout_no_wrap("Current".to_owned(), egui::FontId::proportional(9.5), p.on_accent))
             } else {
                 None
             };
             let badge_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 2.0 * space::S);
             // Every row keeps room at its right edge for the delete button.
-            let title_max =
-                rect.width() - 2.0 * space::M - badge_w - space::S - DELETE_HIT - space::XS;
+            let title_max = rect.width() - 2.0 * space::M - badge_w - space::S - DELETE_HIT - space::XS;
             let title_color = if active { p.accent } else { p.text };
-            let title_galley = galley_truncated(
-                painter,
-                title,
-                egui::FontId::proportional(13.0),
-                title_color,
-                title_max,
-            );
-            let time_galley = painter.layout_no_wrap(
-                relative_time(entry.started),
-                egui::FontId::proportional(11.0),
-                p.muted,
-            );
+            let title_galley =
+                galley_truncated(painter, title, egui::FontId::proportional(13.0), title_color, title_max);
+            let time_galley =
+                painter.layout_no_wrap(relative_time(entry.started), egui::FontId::proportional(11.0), p.muted);
             let title_h = title_galley.size().y;
             let time_h = time_galley.size().y;
             let block_top = rect.center().y - (title_h + space::XXS + time_h) / 2.0;
@@ -1782,8 +1861,7 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             // The delete control, a quiet ✕ that reddens under the pointer. It sits above the
             // row's own click area, so a hit here never opens the session.
             let delete_center = egui::pos2(rect.right() - space::M - DELETE_HIT / 2.0, rect.center().y);
-            let delete_rect =
-                egui::Rect::from_center_size(delete_center, egui::vec2(DELETE_HIT, DELETE_HIT));
+            let delete_rect = egui::Rect::from_center_size(delete_center, egui::vec2(DELETE_HIT, DELETE_HIT));
             let delete_response = ui.interact(
                 delete_rect,
                 egui::Id::new(("history-delete", &cluster_id, entry.id.as_str())),
@@ -1800,7 +1878,9 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             if delete_response.clicked() {
                 if delete_session(&chats_dir(), &cluster_id, &entry.id) && active {
                     // The chat in flight was its file: start fresh rather than keep editing a
-                    // transcript with nothing behind it.
+                    // transcript with nothing behind it. Unsaved changes go with it — flushing
+                    // them would write the deleted session straight back.
+                    view.chat.dirty = false;
                     ChatState::new_session(&cluster_id, &mut view.chat);
                 }
                 ui.close();
@@ -1931,7 +2011,9 @@ fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     limits.max_image_height = Some(MAX_PIXELS);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().map_err(|err| format!("Couldn't read that image: {err}"))
+    reader
+        .decode()
+        .map_err(|err| format!("Couldn't read that image: {err}"))
 }
 
 /// Downscales an image past [`MAX_EDGE`] and encodes it as PNG.
@@ -1959,7 +2041,11 @@ struct Textures<'a> {
 }
 
 /// The texture for one attachment's image, decoded once and kept in the chat's cache.
-fn image_texture(textures: &mut Textures<'_>, ctx: &egui::Context, image: &AttachedImage) -> Option<egui::TextureHandle> {
+fn image_texture(
+    textures: &mut Textures<'_>,
+    ctx: &egui::Context,
+    image: &AttachedImage,
+) -> Option<egui::TextureHandle> {
     let key = image_key(image);
     if let Some(texture) = textures.map.get(&key) {
         return Some(texture.clone());
@@ -1999,12 +2085,7 @@ fn text_key(text: &str) -> u64 {
 }
 
 /// A square rounded thumbnail of one attachment, with hover text describing it.
-fn thumbnail(
-    ui: &mut egui::Ui,
-    textures: &mut Textures<'_>,
-    image: &AttachedImage,
-    px: f32,
-) -> egui::Response {
+fn thumbnail(ui: &mut egui::Ui, textures: &mut Textures<'_>, image: &AttachedImage, px: f32) -> egui::Response {
     let Some(texture) = image_texture(textures, ui.ctx(), image) else {
         let (_, response) = ui.allocate_exact_size(egui::vec2(px, px), egui::Sense::hover());
         return response;
@@ -2014,7 +2095,11 @@ fn thumbnail(
             .fit_to_exact_size(egui::vec2(px, px))
             .corner_radius(radius::M),
     )
-    .on_hover_text(format!("attached image ({}, {})", image.media_type, weight_text(&image.data)))
+    .on_hover_text(format!(
+        "attached image ({}, {})",
+        image.media_type,
+        weight_text(&image.data)
+    ))
 }
 
 /// An image's decoded size, for hover text.
@@ -2031,7 +2116,12 @@ fn weight_text(data: &str) -> String {
 fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.16);
-        ui.label(RichText::new("Ask about this cluster").size(15.0).semibold().color(p.text));
+        ui.label(
+            RichText::new("Ask about this cluster")
+                .size(15.0)
+                .semibold()
+                .color(p.text),
+        );
         ui.add(
             egui::Label::new(
                 RichText::new(
@@ -2048,9 +2138,7 @@ fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             for suggestion in SUGGESTIONS {
                 if super::small_button(ui, suggestion, p).clicked() {
                     view.chat.input = suggestion.to_string();
-                    ui.memory_mut(|mem| {
-                        mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str())))
-                    });
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
                 }
             }
         });
@@ -2079,10 +2167,9 @@ struct Render<'a> {
 fn markdown_theme(ui: &mut egui::Ui, p: &Palette) {
     let style = ui.style_mut();
     // Headings and strong text: bold is applied by the viewer; the theme picks the color and size.
-    style.text_styles.insert(
-        egui::TextStyle::Heading,
-        egui::FontId::proportional(15.5),
-    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(15.5));
     style
         .text_styles
         .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
@@ -2138,9 +2225,9 @@ fn split_blocks(text: &str) -> Vec<Block> {
         let run = trimmed.chars().take_while(|&x| x == c).count();
         if (c == '`' || c == '~') && run >= 3 {
             let rest = &trimmed[run..];
-            let closes = fence.as_ref().is_some_and(|(open_c, open_count)| {
-                *open_c == c && run >= *open_count && rest.trim().is_empty()
-            });
+            let closes = fence
+                .as_ref()
+                .is_some_and(|(open_c, open_count)| *open_c == c && run >= *open_count && rest.trim().is_empty());
             let opens = fence.is_none() && (rest.trim().is_empty() || !rest.contains(c));
             if closes || opens {
                 fence = if closes { None } else { Some((c, run)) };
@@ -2151,17 +2238,16 @@ fn split_blocks(text: &str) -> Vec<Block> {
         }
         if fence.is_none() {
             // A table starts at a line containing a pipe whose next line is a delimiter row.
-            if line.contains('|')
-                && lines.peek().is_some_and(|next| parse_aligns(next).is_some())
-            {
+            if line.contains('|') && lines.peek().is_some_and(|next| parse_aligns(next).is_some()) {
                 let header = split_row(line);
-                let aligns = parse_aligns(&lines.next().expect("peeked")).expect("checked above");
+                let aligns = parse_aligns(lines.next().expect("peeked")).expect("checked above");
                 let mut rows = Vec::new();
                 while let Some(row) = lines.peek() {
-                    if !row.contains('|') || row.trim_start().starts_with("```") || row.trim_start().starts_with("~~~") {
+                    if !row.contains('|') || row.trim_start().starts_with("```") || row.trim_start().starts_with("~~~")
+                    {
                         break;
                     }
-                    let mut cells = split_row(&lines.next().expect("peeked"));
+                    let mut cells = split_row(lines.next().expect("peeked"));
                     cells.resize(header.len().max(cells.len()), String::new());
                     rows.push(cells);
                 }
@@ -2270,11 +2356,8 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, id: egui::Id, p: 
     // The ideal one-line width of each column, padding included.
     let measured: Vec<f32> = (0..table.header.len())
         .map(|index| {
-            let mut width = chat_table_cell_width(
-                ui,
-                &chat_table_text(&table.header[index]),
-                TableFont::Header,
-            ) + 0.4 * chat_table_text(&table.header[index]).chars().count() as f32;
+            let mut width = chat_table_cell_width(ui, &chat_table_text(&table.header[index]), TableFont::Header)
+                + 0.4 * chat_table_text(&table.header[index]).chars().count() as f32;
             for row in &table.rows {
                 let cell = row.get(index).map(String::as_str).unwrap_or("");
                 width = width.max(chat_table_cell_width(ui, cell, TableFont::from_cell(cell)));
@@ -2373,11 +2456,7 @@ enum TableFont {
 impl TableFont {
     /// The font a cell's text renders with, from the cell's own markdown.
     fn from_cell(cell: &str) -> Self {
-        if is_code_cell(cell) {
-            Self::Code
-        } else {
-            Self::Body
-        }
+        if is_code_cell(cell) { Self::Code } else { Self::Body }
     }
 
     fn font(&self) -> egui::FontId {
@@ -2391,10 +2470,7 @@ impl TableFont {
 
 /// Whether a whole cell is a `` `code` `` span, which renders as a monospace chip.
 fn is_code_cell(text: &str) -> bool {
-    text.len() >= 2
-        && text.starts_with('`')
-        && text.ends_with('`')
-        && !text[1..text.len() - 1].contains('`')
+    text.len() >= 2 && text.starts_with('`') && text.ends_with('`') && !text[1..text.len() - 1].contains('`')
 }
 
 /// The text a cell shows: a code span without its backticks, plain text with the leftover
@@ -2417,7 +2493,8 @@ fn chat_table_cell_width(ui: &egui::Ui, text: &str, font: TableFont) -> f32 {
     };
     ui.painter()
         .layout_no_wrap(text, font.font(), egui::Color32::WHITE)
-        .rect.width()
+        .rect
+        .width()
         + extra
 }
 
@@ -2447,7 +2524,9 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
                 .corner_radius(radius::S)
                 .inner_margin(margin_xy(4.0, 2.0))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.text)));
+                    ui.add(egui::Label::new(
+                        RichText::new(text).monospace().size(12.0).color(p.text),
+                    ));
                 });
         } else {
             ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)));
@@ -2573,10 +2652,8 @@ fn render_message(ui: &mut egui::Ui, message: &ChatMessage, render: &mut Render<
                 ui.label(RichText::new(&call.name).monospace().size(11.0).color(p.muted));
                 // The summary and its status continue the tool name on the same line, so the
                 // whole row reads as one assistant-side activity, never as user text.
-                ui.add(
-                    egui::Label::new(RichText::new(&message.summary).size(11.0).color(p.muted)).truncate(),
-                )
-                .on_hover_text(&message.summary);
+                ui.add(egui::Label::new(RichText::new(&message.summary).size(11.0).color(p.muted)).truncate())
+                    .on_hover_text(&message.summary);
                 if message.pending && checking.contains(&call.id) {
                     ui.label(RichText::new("Checking permissions…").size(11.0).color(p.muted));
                 } else if message.pending {
@@ -2587,14 +2664,16 @@ fn render_message(ui: &mut egui::Ui, message: &ChatMessage, render: &mut Render<
                 } else {
                     match message.ok {
                         None => ui.label(RichText::new("Running…").size(11.0).color(p.muted)),
-                        Some(true) => ui.label(RichText::new("Done").size(11.0).color(p.ok.gamma_multiply(0.7)))
+                        Some(true) => ui
+                            .label(RichText::new("Done").size(11.0).color(p.ok.gamma_multiply(0.7)))
                             .on_hover_text(tooltip_body(&message.text)),
-                        Some(false) => ui.label(
-                            RichText::new(format!("Failed: {}", brief(&message.text)))
-                                .size(11.0)
-                                .color(p.error.gamma_multiply(0.8)),
-                        )
-                        .on_hover_text(tooltip_body(&message.text)),
+                        Some(false) => ui
+                            .label(
+                                RichText::new(format!("Failed: {}", brief(&message.text)))
+                                    .size(11.0)
+                                    .color(p.error.gamma_multiply(0.8)),
+                            )
+                            .on_hover_text(tooltip_body(&message.text)),
                     };
                 }
             });
@@ -2602,7 +2681,11 @@ fn render_message(ui: &mut egui::Ui, message: &ChatMessage, render: &mut Render<
                 ui.horizontal(|ui| {
                     ui.add_space(space::M);
                     ui.spacing_mut().item_spacing.x = space::S;
-                    ui.label(RichText::new("This write needs your approval.").size(11.5).color(p.warning));
+                    ui.label(
+                        RichText::new("This write needs your approval.")
+                            .size(11.5)
+                            .color(p.warning),
+                    );
                     if ui.add(super::Button::new("Approve", p).small().primary()).clicked() {
                         clicked.push((true, call.clone()));
                     }
@@ -2736,7 +2819,8 @@ mod tests {
 
     #[test]
     fn a_chat_file_without_the_images_field_still_loads() {
-        let json = r#"[{"role":"User","text":"hello","summary":"","call":null,"ok":null,"pending":false,"denied":false}]"#;
+        let json =
+            r#"[{"role":"User","text":"hello","summary":"","call":null,"ok":null,"pending":false,"denied":false}]"#;
         let back: Vec<ChatMessage> = serde_json::from_str(json).unwrap();
         assert_eq!(back.len(), 1);
         assert!(back[0].images.is_empty());
@@ -2758,7 +2842,11 @@ mod tests {
     #[test]
     fn history_is_truncated_and_heavy_images_drop_whole_exchange_groups() {
         let big = "a".repeat(IMAGE_BUDGET / 2 + 1024);
-        let calls = ToolCall { id: "t1".into(), name: "scale".into(), arguments: serde_json::json!({}) };
+        let calls = ToolCall {
+            id: "t1".into(),
+            name: "scale".into(),
+            arguments: serde_json::json!({}),
+        };
         let messages = vec![
             user_message("old", vec![attachment(&big)]),
             tool_message(calls.clone(), false),
@@ -2794,7 +2882,11 @@ mod tests {
         // it: the tool result is there, its calling turn is not.
         let messages = vec![
             tool_message(
-                ToolCall { id: "r1".into(), name: "scale".into(), arguments: serde_json::json!({}) },
+                ToolCall {
+                    id: "r1".into(),
+                    name: "scale".into(),
+                    arguments: serde_json::json!({}),
+                },
                 false,
             ),
             user_message("and then?", Vec::new()),
@@ -2812,7 +2904,11 @@ mod tests {
     #[test]
     fn older_tool_results_are_compacted_but_the_newest_stay_full() {
         use crate::ai::ChatTurn;
-        let call = |id: &str| ToolCall { id: id.into(), name: "get_resource".into(), arguments: serde_json::json!({}) };
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "get_resource".into(),
+            arguments: serde_json::json!({}),
+        };
         let big = "x".repeat(COMPACT_RESULT_CAP + 500);
         let mut turns: Vec<ChatTurn> = (0..12)
             .map(|i| ChatTurn::ToolResult {
@@ -2821,12 +2917,22 @@ mod tests {
                 body: big.clone(),
             })
             .collect();
+        // The assistant answered after these results, so it has read them all.
+        turns.push(ChatTurn::Assistant {
+            text: "here is what I found".into(),
+            tool_calls: Vec::new(),
+        });
         compact_old_tool_results(&mut turns);
         // The oldest 12-8 results are capped; the newest eight keep their full detail.
-        for (index, turn) in turns.iter().enumerate() {
-            let ChatTurn::ToolResult { body, .. } = turn else { panic!("tool result expected") };
+        for (index, turn) in turns.iter().enumerate().take(12) {
+            let ChatTurn::ToolResult { body, .. } = turn else {
+                panic!("tool result expected")
+            };
             if index < 4 {
-                assert!(body.chars().count() < big.chars().count(), "result {index} should be capped");
+                assert!(
+                    body.chars().count() < big.chars().count(),
+                    "result {index} should be capped"
+                );
                 assert!(body.ends_with("\n…[older result trimmed to keep the context small]"));
             } else {
                 assert_eq!(body, &big, "result {index} should stay full");
@@ -2834,10 +2940,177 @@ mod tests {
         }
         // A short conversation is left untouched: a small result keeps its exact body.
         let mut turns: Vec<ChatTurn> = (0..RECENT_TOOL_RESULTS)
-            .map(|i| ChatTurn::ToolResult { call: call(&format!("s{i}")), ok: true, body: "done".into() })
+            .map(|i| ChatTurn::ToolResult {
+                call: call(&format!("s{i}")),
+                ok: true,
+                body: "done".into(),
+            })
             .collect();
         compact_old_tool_results(&mut turns);
-        assert!(turns.iter().all(|turn| matches!(&turn, ChatTurn::ToolResult { body, .. } if body == "done")));
+        assert!(
+            turns
+                .iter()
+                .all(|turn| matches!(&turn, ChatTurn::ToolResult { body, .. } if body == "done"))
+        );
+    }
+
+    #[test]
+    fn results_the_assistant_has_not_read_yet_are_never_compacted_as_old() {
+        use crate::ai::ChatTurn;
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "get_metrics".into(),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str, body: &str| ChatTurn::ToolResult {
+            call: call(id),
+            ok: true,
+            body: body.into(),
+        };
+        // One round of twenty reads, as the prompt's "batch independent read calls" produces: an
+        // earlier answered round, then the batch whose results the assistant is about to read.
+        let big = "x".repeat(13_000);
+        let mut turns = vec![
+            ChatTurn::User {
+                text: "first".into(),
+                images: Vec::new(),
+            },
+            ChatTurn::Assistant {
+                text: String::new(),
+                tool_calls: vec![call("old")],
+            },
+            result("old", &big),
+            ChatTurn::Assistant {
+                text: "answered".into(),
+                tool_calls: Vec::new(),
+            },
+            ChatTurn::User {
+                text: "which workload uses the most?".into(),
+                images: Vec::new(),
+            },
+            ChatTurn::Assistant {
+                text: String::new(),
+                tool_calls: (0..20).map(|i| call(&format!("b{i}"))).collect(),
+            },
+        ];
+        turns.extend((0..20).map(|i| result(&format!("b{i}"), &big)));
+        compact_old_tool_results(&mut turns);
+        // Every result of the unread batch arrives whole, the first ones included.
+        for turn in &turns[6..] {
+            let ChatTurn::ToolResult { body, .. } = turn else {
+                panic!("tool result expected")
+            };
+            assert_eq!(body.len(), big.len(), "an unread result must reach the model whole");
+        }
+        // The round answered before it is old news and is capped as before.
+        let ChatTurn::ToolResult { body, .. } = &turns[2] else {
+            panic!("tool result expected")
+        };
+        assert!(body.ends_with("\n…[older result trimmed to keep the context small]"));
+
+        // A batch too heavy to send whole shares the newest results' budget, and says it was cut.
+        let huge = "y".repeat(crate::ai::TOOL_BODY_CAP);
+        let mut turns = vec![ChatTurn::Assistant {
+            text: String::new(),
+            tool_calls: (0..20).map(|i| call(&format!("h{i}"))).collect(),
+        }];
+        turns.extend((0..20).map(|i| result(&format!("h{i}"), &huge)));
+        compact_old_tool_results(&mut turns);
+        let total: usize = turns
+            .iter()
+            .map(|turn| match turn {
+                ChatTurn::ToolResult { body, .. } => {
+                    assert!(body.contains("result cut short"));
+                    body.len()
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(total <= RECENT_TOOL_RESULTS * crate::ai::TOOL_BODY_CAP + 20 * 200);
+    }
+
+    #[test]
+    fn the_history_cap_never_cuts_inside_an_exchange() {
+        let call = |i: usize| ToolCall {
+            id: format!("c{i}"),
+            name: "get_metrics".into(),
+            arguments: serde_json::json!({}),
+        };
+        // Three questions, each starting 120 tool calls: the count cut lands mid-group.
+        let mut messages = Vec::new();
+        for question in 0..3 {
+            messages.push(user_message(&format!("question {question}"), Vec::new()));
+            messages.extend((0..120).map(|i| tool_message(call(question * 1000 + i), false)));
+        }
+        let kept = trimmed(&messages);
+        assert_eq!(kept[0].role, Role::User, "what stays begins at a user message");
+        assert_eq!(kept[0].text, "question 2");
+        assert_eq!(kept.len(), 121);
+        // One group alone over the cap stays whole instead of losing its question.
+        let mut single = vec![user_message("only question", Vec::new())];
+        single.extend((0..(MAX_HISTORY + 20)).map(|i| tool_message(call(i), false)));
+        let kept = trimmed(&single);
+        assert_eq!(kept.len(), single.len());
+        assert_eq!(kept[0].text, "only question");
+    }
+
+    #[test]
+    fn calls_caught_in_flight_resolve_when_their_conversation_is_restored() {
+        let in_flight = |name: &str| ChatMessage {
+            role: Role::Tool,
+            text: String::new(),
+            summary: String::new(),
+            call: Some(ToolCall {
+                id: name.into(),
+                name: name.into(),
+                arguments: serde_json::json!({}),
+            }),
+            ok: None,
+            pending: false,
+            denied: false,
+            images: Vec::new(),
+        };
+        let mut messages = vec![
+            user_message("go", Vec::new()),
+            in_flight("get_pod_logs"),
+            in_flight("scale"),
+        ];
+        restore_pending(&mut messages);
+        // Neither card may keep spinning: nothing will ever report on those calls again.
+        assert_eq!(messages[1].ok, Some(false));
+        assert_eq!(messages[1].text, "interrupted before it finished");
+        assert_eq!(messages[2].ok, Some(false));
+        assert!(
+            messages[2].text.contains("may still have been applied"),
+            "an approved write's outcome is unknown"
+        );
+        // A finished call keeps its result.
+        let mut done = vec![tool_message(
+            ToolCall {
+                id: "d".into(),
+                name: "get_pod_logs".into(),
+                arguments: serde_json::json!({}),
+            },
+            false,
+        )];
+        done[0].text = "log line".into();
+        restore_pending(&mut done);
+        assert_eq!(done[0].ok, Some(true));
+        assert_eq!(done[0].text, "log line");
+    }
+
+    #[test]
+    fn deleting_a_session_whose_file_is_gone_still_unlists_it() {
+        let base = tempfile::tempdir().unwrap();
+        let cluster = "phantom-cluster";
+        let mut chat = ChatState {
+            messages: vec![user_message("soon gone", Vec::new())],
+            ..Default::default()
+        };
+        assert!(save_session(base.path(), cluster, &mut chat));
+        std::fs::remove_file(session_path(base.path(), cluster, &chat.session)).unwrap();
+        assert!(delete_session(base.path(), cluster, &chat.session));
+        assert!(read_index(base.path(), cluster).is_empty());
     }
 
     #[test]
@@ -2871,7 +3144,10 @@ mod tests {
 
     #[test]
     fn a_delimiter_row_declares_alignments_and_plain_lines_fail() {
-        assert_eq!(parse_aligns("| --- | :---: | ---: |"), Some(vec![Align::LEFT, Align::Center, Align::RIGHT]));
+        assert_eq!(
+            parse_aligns("| --- | :---: | ---: |"),
+            Some(vec![Align::LEFT, Align::Center, Align::RIGHT])
+        );
         assert_eq!(parse_aligns("--- | ---"), Some(vec![Align::LEFT, Align::LEFT]));
         assert_eq!(parse_aligns("| a | b |"), None, "words are not a delimiter row");
         assert_eq!(parse_aligns("| --- ||"), None, "an empty interior cell is not a column");
@@ -2880,11 +3156,19 @@ mod tests {
     #[test]
     fn restored_pending_cards_keep_their_buttons_for_write_tools_only() {
         let write = tool_message(
-            ToolCall { id: "w".into(), name: "scale".into(), arguments: serde_json::json!({}) },
+            ToolCall {
+                id: "w".into(),
+                name: "scale".into(),
+                arguments: serde_json::json!({}),
+            },
             true,
         );
         let read = tool_message(
-            ToolCall { id: "r".into(), name: "get_pod_logs".into(), arguments: serde_json::json!({}) },
+            ToolCall {
+                id: "r".into(),
+                name: "get_pod_logs".into(),
+                arguments: serde_json::json!({}),
+            },
             true,
         );
         let mut messages = vec![user_message("go", Vec::new()), write, read];
@@ -2898,7 +3182,11 @@ mod tests {
     #[test]
     fn stop_resolves_every_open_tool_card_and_ends_the_turn() {
         let pending_write = tool_message(
-            ToolCall { id: "w".into(), name: "scale".into(), arguments: serde_json::json!({}) },
+            ToolCall {
+                id: "w".into(),
+                name: "scale".into(),
+                arguments: serde_json::json!({}),
+            },
             true,
         );
         // A read tool still running: neither pending nor done yet.
@@ -2906,7 +3194,11 @@ mod tests {
             role: Role::Tool,
             text: String::new(),
             summary: String::new(),
-            call: Some(ToolCall { id: "r".into(), name: "get_pod_logs".into(), arguments: serde_json::json!({}) }),
+            call: Some(ToolCall {
+                id: "r".into(),
+                name: "get_pod_logs".into(),
+                arguments: serde_json::json!({}),
+            }),
             ok: None,
             pending: false,
             denied: false,
@@ -2950,7 +3242,9 @@ mod tests {
         assert!(chat.dirty);
         assert_eq!(chat.messages.last().unwrap().text, "Stopped.");
         let turns = build_turns(&chat.messages);
-        assert!(matches!(turns.last(), Some(crate::ai::ChatTurn::Assistant { tool_calls, .. }) if tool_calls.is_empty()));
+        assert!(
+            matches!(turns.last(), Some(crate::ai::ChatTurn::Assistant { tool_calls, .. }) if tool_calls.is_empty())
+        );
     }
 
     // --- Sessions ---
@@ -3124,7 +3418,10 @@ mod tests {
         assert_eq!(relative_time(now - 2 * 3_600_000), "2h ago");
         assert_eq!(relative_time(now - 3 * 86_400_000), "3d ago");
         // Anything older than a week is a short date, and the calendar converter is sane.
-        assert_eq!(relative_time(now - 8 * 86_400_000), short_date((now - 8 * 86_400_000) / 86_400_000));
+        assert_eq!(
+            relative_time(now - 8 * 86_400_000),
+            short_date((now - 8 * 86_400_000) / 86_400_000)
+        );
         assert_eq!(short_date(0), "1970-01-01");
         assert_eq!(short_date(19_723), "2024-01-01");
     }
