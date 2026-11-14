@@ -73,7 +73,7 @@ impl Section {
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::AI => {
-                "Configure BYOK for natural language Traffic queries. The API key is stored in your OS credential store."
+                "Configure BYOK for natural language Traffic queries. The same setup powers the AI assistant chat, which can run cluster tools. The API key is stored in your OS credential store."
             }
             Section::Mcp => "Control which clusters AI clients may access through Kaleido.",
             Section::Kubeconfig => "Clusters are read from $KUBECONFIG, ~/.kube/config and the sources below.",
@@ -770,6 +770,27 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 model_changed
             });
         }
+        changed |= setting(
+            ui,
+            p,
+            "Chat model",
+            "Optional: a different model for the AI chat agent, which can run cluster tools",
+            |ui| {
+                let mut chat_model = app.settings.ai_chat_model.clone().unwrap_or_default();
+                let response = super::text_field(ui, &mut chat_model, "Leave empty to use the model above", CONTROL_WIDTH);
+                if response.changed() {
+                    app.settings.ai_chat_model = if chat_model.trim().is_empty() { None } else { Some(chat_model) };
+                }
+                response.changed()
+            },
+        );
+        changed |= setting(
+            ui,
+            p,
+            "Let the AI assistant read Secret values",
+            "Off: Secret data is redacted before it reaches the AI provider",
+            |ui| super::checkbox(ui, &mut app.settings.ai_reveal_secrets, "", p).changed(),
+        );
     });
     if endpoint_changed || key_changed || old_endpoint != app.settings.ai_endpoint {
         app.ai_setup.reset();

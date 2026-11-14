@@ -202,6 +202,8 @@ pub enum Action {
     Disconnect(String),
     ShowCatalog,
     ShowPreferences,
+    /// Opens the AI assistant page: the active cluster's, or the first ready cluster's.
+    OpenChat,
     /// Opens the About dialog.
     ShowAbout,
     /// Starts the Kaleido binary at this path and closes this copy.
@@ -231,6 +233,8 @@ pub enum Action {
     ClearClusterImage(String),
     /// Quits for real, from the tray or the titlebar's File menu.
     Quit,
+    /// The AI chat's model override; `None` follows `ai_model`.
+    SetChatModel(Option<String>),
 }
 
 pub enum ConnState {
@@ -272,8 +276,6 @@ pub struct ClusterView {
     pub expanded: BTreeSet<String>,
     /// Sidebar groups the user closed, which stay closed even while they hold the current page.
     pub collapsed: BTreeSet<String>,
-    /// Text in the sidebar's "Find a resource" field.
-    pub nav_filter: String,
     pub helm: ui::helm::HelmState,
     pub istio: ui::istio::IstioState,
     pub network: ui::network::NetworkState,
@@ -281,10 +283,14 @@ pub struct ClusterView {
     pub overview: Option<ui::overview::Summary>,
     /// The Create menu's smart form, kept while closed so reopening it resumes the draft.
     pub smart_form: Option<ui::create::SmartForm>,
+    /// The AI assistant conversation, which belongs to this cluster.
+    pub chat: ui::chat::ChatState,
 }
 
 impl ClusterView {
     pub fn new(entry: ClusterEntry, state: ConnState, namespaces: BTreeSet<String>) -> Self {
+        // The conversation saved for this cluster comes back with the view.
+        let chat = ui::chat::ChatState::load(&entry.id);
         Self {
             entry,
             state,
@@ -302,12 +308,12 @@ impl ClusterView {
             dock: Dock::default(),
             expanded: BTreeSet::new(),
             collapsed: BTreeSet::new(),
-            nav_filter: String::new(),
             helm: Default::default(),
             istio: Default::default(),
             network: Default::default(),
             overview: None,
             smart_form: None,
+            chat,
         }
     }
 
@@ -1023,6 +1029,45 @@ impl App {
         });
     }
 
+    /// Opens the AI assistant page: the active cluster's, or the first ready cluster's when
+    /// starting from the catalog or preferences. Returns the cluster whose page opened.
+    fn open_chat_page(&mut self) -> Option<String> {
+        let target = match &self.screen {
+            Screen::Cluster(id) => Some(id.clone()),
+            _ => {
+                let mut ready: Vec<(String, String)> = self
+                    .clusters
+                    .iter()
+                    .filter(|(_, view)| matches!(view.state, ConnState::Ready(_)))
+                    .map(|(id, view)| {
+                        let label = self
+                            .settings
+                            .cluster_names
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| view.entry.context.clone());
+                        (id.clone(), label)
+                    })
+                    .collect();
+                ready.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+                ready.first().map(|(id, _)| id.clone())
+            }
+        };
+        let Some(id) = target else {
+            self.toast("Connect to a cluster to chat with the assistant", true);
+            return None;
+        };
+        self.screen = Screen::Cluster(id.clone());
+        if let Some(view) = self.clusters.get_mut(&id)
+            && view.page != Page::Chat
+        {
+            let previous = view.set_page(Page::Chat);
+            view.back.push(previous);
+            view.forward.clear();
+        }
+        Some(id)
+    }
+
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Navigate(page) => {
@@ -1301,6 +1346,9 @@ impl App {
             }
             Action::ShowCatalog => self.screen = Screen::Catalog,
             Action::ShowPreferences => self.screen = Screen::Preferences,
+            Action::OpenChat => {
+                self.open_chat_page();
+            }
             Action::ShowAbout => self.dialog = Some(Dialog::About),
             Action::Restart(path) => match std::process::Command::new(&path).spawn() {
                 Ok(_) => self.quit(ctx),
@@ -1400,6 +1448,12 @@ impl App {
                 }
                 self.icon_textures.remove(&id);
                 if self.edit_icon(&id, |icon| icon.image = None) {
+                    self.settings.save();
+                }
+            }
+            Action::SetChatModel(model) => {
+                if self.settings.ai_chat_model != model {
+                    self.settings.ai_chat_model = model;
                     self.settings.save();
                 }
             }
@@ -1551,6 +1605,9 @@ impl App {
                 self.toast(message, error);
             }
         }
+
+        // The AI assistant's agent loop: takes finished tasks and keeps the conversation going.
+        ui::chat::poll(self, ctx);
 
         // The check made at launch, and any made since: without this the top bar would only learn
         // of an update once About or Preferences had been opened.
@@ -2478,7 +2535,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let (palette, escape, back, fwd, zoom) = ctx.input_mut(|i| {
+        let (palette, escape, back, fwd, zoom, chat) = ctx.input_mut(|i| {
             let cmd = egui::Modifiers::COMMAND;
             let bigger = i.consume_key(cmd, egui::Key::Equals) | i.consume_key(cmd, egui::Key::Plus);
             let smaller = i.consume_key(cmd, egui::Key::Minus);
@@ -2498,6 +2555,7 @@ impl App {
                 } else {
                     None
                 },
+                i.consume_key(cmd, egui::Key::J),
             )
         });
         if let Some(step) = zoom {
@@ -2507,6 +2565,9 @@ impl App {
         }
         if palette {
             actions.push(Action::CommandPalette);
+        }
+        if chat {
+            actions.push(Action::OpenChat);
         }
         if back {
             actions.push(Action::Back);
@@ -3041,9 +3102,20 @@ impl App {
                 let id = id.clone();
                 let (settings, palette, forwards) = (&mut self.settings, self.palette, &self.forwards);
                 let (textures, update) = (&self.icon_textures, &self.update);
+                let models = &self.ai_setup.models;
                 match self.clusters.get_mut(&id) {
                     Some(view) => {
-                        ui::cluster::show(root, view, settings, textures, &palette, forwards, update, &mut actions)
+                        ui::cluster::show(
+                            root,
+                            view,
+                            settings,
+                            textures,
+                            &palette,
+                            forwards,
+                            update,
+                            models,
+                            &mut actions,
+                        )
                     }
                     None => self.screen = Screen::Catalog,
                 }

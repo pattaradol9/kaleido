@@ -1,0 +1,7 @@
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+[2m2026-11-14T05:29:48.196132Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font nerd: /home/ixdev/.local/share/fonts/MesloLGS NF Regular.ttf
+[2m2026-11-14T05:29:48.196208Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font dejavu-mono: /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
+[2m2026-11-14T05:29:48.196218Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font thai: /usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf
+[2m2026-11-14T05:29:48.202514Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font cjk: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+
+(kaleido:677859): libayatana-appindicator-WARNING **: 12:29:48.238: libayatana-appindicator is deprecated. Please use libayatana-appindicator-glib in newly written code.

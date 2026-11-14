@@ -10,6 +10,39 @@ use serde_json::{Value, json};
 
 use super::conn::{Connection, kind_key};
 
+/// One SelfSubjectAccessReview, asked exactly like the MCP `kaleido_can_i` tool asks it: the
+/// answer is what the API server would decide for this connection's kubeconfig identity.
+pub async fn access_review(
+    conn: &Connection,
+    verb: &str,
+    group: &str,
+    resource: &str,
+    namespace: Option<&str>,
+    name: Option<&str>,
+    subresource: Option<&str>,
+) -> Result<k8s_openapi::api::authorization::v1::SubjectAccessReviewStatus> {
+    anyhow::ensure!(
+        !conn.is_offline(),
+        "authorization checks are unavailable in the offline demo"
+    );
+    let review: k8s_openapi::api::authorization::v1::SelfSubjectAccessReview =
+        serde_json::from_value(json!({
+            "spec": {"resourceAttributes": {
+                "verb": verb,
+                "group": group,
+                "resource": resource,
+                "namespace": namespace,
+                "name": name,
+                "subresource": subresource,
+            }}
+        }))?;
+    let api: Api<k8s_openapi::api::authorization::v1::SelfSubjectAccessReview> = Api::all(conn.client.clone());
+    api.create(&PostParams::default(), &review)
+        .await?
+        .status
+        .context("the API server returned no authorization decision")
+}
+
 fn api(conn: &Connection, key: &str, namespace: &str) -> Result<Api<DynamicObject>> {
     conn.api(key, Some(namespace))
         .with_context(|| format!("the cluster does not serve {key}"))

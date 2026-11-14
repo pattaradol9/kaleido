@@ -78,6 +78,11 @@ pub fn items(app: &App) -> Vec<Item> {
         label: "Preferences".into(),
         action: Action::ShowPreferences,
     });
+    let chat_keys = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+J" };
+    items.push(Item {
+        label: format!("AI assistant ({chat_keys})"),
+        action: Action::OpenChat,
+    });
     items.push(Item {
         label: "Add clusters from kubeconfig".into(),
         action: Action::AddKubeconfig,

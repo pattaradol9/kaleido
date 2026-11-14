@@ -18,6 +18,9 @@ pub enum Icon {
     Close,
     Plus,
     Minus,
+    ArrowUp,
+    /// A small filled square, for stopping the assistant's turn.
+    Stop,
     Maximize,
     Restore,
     ChevronUp,
@@ -52,6 +55,10 @@ pub enum Icon {
     Pulse,
     Shield,
     Diamond,
+    /// A four-point star, for the AI assistant.
+    Sparkle,
+    /// A clock with a hand, for the AI assistant's chat history.
+    History,
     // Brand logos from Simple Icons (assets/brands), drawn as filled shapes rather than lines.
     Kubernetes,
     Helm,
@@ -104,6 +111,17 @@ impl Icon {
                 line(&[(0.0, -5.0), (0.0, 5.0)]);
             }
             Icon::Minus => line(&[(-5.0, 0.0), (5.0, 0.0)]),
+            Icon::ArrowUp => {
+                line(&[(0.0, 6.0), (0.0, -5.0)]);
+                line(&[(-3.5, -1.5), (0.0, -5.0), (3.5, -1.5)]);
+            }
+            Icon::Stop => {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(p(0.0, 0.0), vec2(8.0, 8.0) * k),
+                    1.2 * k,
+                    color,
+                );
+            }
             Icon::Maximize => square(0.0, 0.0, 5.0, 1.5),
             Icon::Restore => {
                 line(&[(-2.0, -5.0), (5.0, -5.0), (5.0, 2.0)]);
@@ -313,6 +331,22 @@ impl Icon {
                 (-6.0, -4.5),
             ]),
             Icon::Diamond => closed(&[(0.0, -6.5), (6.5, 0.0), (0.0, 6.5), (-6.5, 0.0)]),
+            Icon::Sparkle => closed(&[
+                (0.0, -6.5),
+                (1.7, -1.7),
+                (6.5, 0.0),
+                (1.7, 1.7),
+                (0.0, 6.5),
+                (-1.7, 1.7),
+                (-6.5, 0.0),
+                (-1.7, -1.7),
+            ]),
+            Icon::History => {
+                // A clock stopped just past twelve: the hand runs from the centre up, then out.
+                circle(0.0, 0.0, 5.5);
+                dot(0.0, 0.0);
+                line(&[(3.0, 1.8), (0.0, 0.0), (0.0, -3.6)]);
+            }
         }
     }
 }

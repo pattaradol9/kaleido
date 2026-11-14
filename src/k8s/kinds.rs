@@ -15,6 +15,8 @@ pub enum Page {
     HelmReleases,
     /// Guided in-place and canary upgrades of Istio.
     IstioUpgrade,
+    /// The AI assistant's conversation about this cluster.
+    Chat,
 }
 
 pub enum Entry {

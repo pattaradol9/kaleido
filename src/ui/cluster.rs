@@ -15,6 +15,7 @@ use crate::settings::Settings;
 use crate::theme::Weight as _;
 use crate::theme::{self, Palette};
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     root: &mut egui::Ui,
     view: &mut ClusterView,
@@ -23,6 +24,7 @@ pub fn show(
     p: &Palette,
     forwards: &[Forward],
     update: &crate::update::State,
+    ai_models: &[String],
     actions: &mut Vec<Action>,
 ) {
     status_bar(root, view, p, forwards);
@@ -102,6 +104,7 @@ pub fn show(
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
             Page::IstioUpgrade => super::istio::show(ui, view, &conn, settings, p, actions),
+            Page::Chat => super::chat::page(ui, view, &conn, settings, ai_models, p, actions),
         });
     if view.details.is_some() {
         super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
@@ -272,20 +275,17 @@ fn sidebar(
             );
             cluster_header(ui, view, conn, settings, textures, p);
             ui.add_space(space::L);
-            let width = ui.available_width();
-            let find = super::search_field(ui, &mut view.nav_filter, "Find a resource", width, p);
-            let submitted = find.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // The assistant's page, where the ask field used to sit.
+            let assistant = NavRow::new("AI Assistant").icon(super::Icon::Sparkle).selected(view.page == Page::Chat);
+            if assistant.show(ui, p).clicked() {
+                actions.push(Action::Navigate(Page::Chat));
+            }
             ui.add_space(space::M);
 
             let sections = nav_sections(conn, settings);
             // The bar sits this far inside the sidebar's edge line, rather than on it.
             super::scroll_to_edge(ui, space::M, |ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
-                let needle = view.nav_filter.trim().to_lowercase();
-                if !needle.is_empty() {
-                    nav_matches(ui, view, conn, &sections, &needle, submitted, p, actions);
-                    return;
-                }
                 for section in &sections {
                     if let [(label, page)] = section.entries.as_slice()
                         && label == section.title
@@ -333,47 +333,6 @@ fn cluster_header(
             );
         });
     });
-}
-
-/// Pages whose label or section matches `needle`, as a flat list. Enter opens the first.
-#[allow(clippy::too_many_arguments)]
-fn nav_matches(
-    ui: &mut egui::Ui,
-    view: &ClusterView,
-    conn: &Connection,
-    sections: &[NavSection],
-    needle: &str,
-    submitted: bool,
-    p: &Palette,
-    actions: &mut Vec<Action>,
-) {
-    let mut matches: Vec<(String, &'static str, Page)> = sections
-        .iter()
-        .flat_map(|s| {
-            s.entries
-                .iter()
-                .map(move |(label, page)| (label.clone(), s.title, page.clone()))
-        })
-        .collect();
-    for kinds in custom_groups(conn).into_values() {
-        matches.extend(kinds.into_iter().map(|(plural, page)| (plural, CUSTOM, page)));
-    }
-    matches
-        .retain(|(label, section, _)| label.to_lowercase().contains(needle) || section.to_lowercase().contains(needle));
-    if matches.is_empty() {
-        ui.add_space(space::S);
-        ui.label(RichText::new("No matching resource").color(p.muted));
-        return;
-    }
-    if submitted {
-        actions.push(Action::Navigate(matches[0].2.clone()));
-    }
-    for (label, section, page) in matches {
-        let row = NavRow::new(&label).selected(page == view.page).note(section);
-        if row.show(ui, p).clicked() {
-            actions.push(Action::Navigate(page));
-        }
-    }
 }
 
 /// Whether a sidebar group is open. A group holding the current page opens by itself, unless the
@@ -513,11 +472,6 @@ impl<'a> NavRow<'a> {
         self
     }
 
-    fn note(mut self, note: &'a str) -> Self {
-        self.note = note;
-        self
-    }
-
     fn badge(mut self, badge: &'a str) -> Self {
         self.badge = badge;
         self
@@ -618,6 +572,7 @@ fn page_location(page: &Page) -> (String, String) {
         Page::HelmCharts => fixed("Helm", "Charts"),
         Page::HelmReleases => fixed("Helm", "Releases"),
         Page::IstioUpgrade => fixed("Istio", "Upgrade"),
+        Page::Chat => fixed("AI Assistant", "AI Assistant"),
         Page::Kind(key) => (kinds::section_of(page).to_string(), kinds::title_for(key)),
     }
 }

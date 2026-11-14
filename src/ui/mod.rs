@@ -3,6 +3,7 @@
 pub mod about;
 pub mod catalog;
 pub mod charts;
+pub mod chat;
 pub mod cluster;
 pub mod config_form;
 pub mod configure;
@@ -619,7 +620,7 @@ pub fn icon_button_styled(
 }
 
 /// Size of a [`mini_close`] button.
-const MINI_CLOSE: f32 = 16.0;
+pub const MINI_CLOSE: f32 = 16.0;
 
 /// A small frameless × for dismissing a chip, toast or search text. True when clicked.
 pub fn mini_close(ui: &mut egui::Ui, tip: &str, p: &Palette) -> bool {
@@ -687,7 +688,7 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
 }
 
 /// The outline a focused field gets: the same stroke egui gives a focused [`egui::TextEdit`].
-fn focus_ring(ui: &egui::Ui, rect: egui::Rect, focused: bool) {
+pub fn focus_ring(ui: &egui::Ui, rect: egui::Rect, focused: bool) {
     if focused {
         ui.painter()
             .rect_stroke(rect, radius::M, ui.visuals().selection.stroke, egui::StrokeKind::Inside);

@@ -4,6 +4,7 @@
 
 use eframe::egui;
 use egui_kittest::Harness;
+use egui_kittest::kittest::NodeT as _;
 use kaleido::app::{App, ObjRef, Screen};
 use kaleido::k8s::kinds::Page;
 
@@ -317,18 +318,40 @@ fn sidebar_click_opens_a_page() {
 }
 
 #[test]
-fn find_a_resource_by_typing() {
+fn sidebar_click_opens_the_assistant() {
     let mut h = harness(1440.0, 900.0);
-    let find = h.get_by(|node| node.placeholder() == Some("Find a resource"));
-    find.focus();
-    find.type_text("ingress");
+    // The breadcrumb and the page header also say Assistant, so go by the nav row's role.
+    h.get_by_role_and_label(Role::Button, "AI Assistant").click();
     settle(&mut h);
-    // The tree turns into a flat list of matches; Enter opens the first.
-    assert!(h.query_by_label("Ingress Classes").is_some());
-    assert!(h.query_by_label("Pods").is_none());
-    h.key_press(egui::Key::Enter);
-    settle(&mut h);
-    assert_eq!(page(&h), Page::Kind("Ingress.networking.k8s.io".into()));
+    assert_eq!(page(&h), Page::Chat);
+}
+
+/// The header row: the Clear and History buttons sit vertically centered on the title, History
+/// left of Clear.
+#[test]
+fn the_chat_header_buttons_sit_centered_beside_the_title() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Chat);
+    let clear = h.get_by_label("Clear").rect();
+    let history = h.get_by_label("Chat history").rect();
+    // Three nodes carry "AI Assistant": the sidebar's nav button, the page's breadcrumb and the
+    // header's title. The title is the one that sits on the buttons' row.
+    let title = h
+        .get_all_by_label("AI Assistant")
+        .filter(|node| node.accesskit_node().role() != Role::Button)
+        .map(|node| node.rect())
+        .min_by_key(|rect| (rect.center().y - clear.center().y).abs() as u32)
+        .expect("the AI Assistant header title");
+    assert!(
+        (clear.center().y - title.center().y).abs() < 2.0,
+        "Clear must center on the title row"
+    );
+    assert!(
+        (history.center().y - title.center().y).abs() < 2.0,
+        "History must center on the title row"
+    );
+    assert!(history.right() < clear.left(), "History sits left of Clear");
+    assert!(title.left() < history.left(), "The title sits left of the buttons");
 }
 
 #[test]
@@ -373,7 +396,7 @@ fn columns_give_way_in_narrow_windows() {
 fn sidebar_keeps_its_width() {
     let mut h = harness(1440.0, 900.0);
     let width = |h: &Harness<'_, App>| {
-        h.get_by(|node| node.placeholder() == Some("Find a resource"))
+        h.get_by_role_and_label(Role::Button, "AI Assistant")
             .rect()
             .width()
     };
@@ -382,6 +405,76 @@ fn sidebar_keeps_its_width() {
         h.step();
     }
     assert_eq!(before, width(&h), "the sidebar must not grow frame by frame");
+}
+
+/// A long assistant answer with a wide table and mixed Thai/English lists, like the ones the
+/// agent produces.
+const LONG_MARKDOWN: &str = "\
+### Deployment status
+
+| Component | Replicas | สถานะ |
+| --- | --- | --- |
+| api-gateway-with-a-very-long-name-to-make-this-column-wide | five-replicas | Ready |
+| billing-worker | two-replicas | พร้อมใช้งาน |
+
+รายการที่ต้องแก้ไข:
+
+- Scale `api-gateway` to 5 replicas
+- Restart the `billing-worker` pods ทีละตัว เพื่อไม่ให้ผู้ใช้เห็นข้อผิดพลาด
+  - ถ้า pod ล้มเหลว ให้ rollback กลับทันที
+  - The rollout has to finish before the next step starts
+
+ย่อหน้าสุดท้ายอธิบายรายละเอียดของการแก้ไขทั้งหมดก่อนที่จะดำเนินการต่อ.
+";
+
+/// A short assistant answer whose table needs far narrower columns than [`LONG_MARKDOWN`]'s.
+const SHORT_MARKDOWN: &str = "\
+### Pod status
+
+| Component | Replicas | สถานะ |
+| --- | --- | --- |
+| pod | one-replica | Ready |
+";
+
+/// Two markdown answers must lay out one below the other, and each table must size its own
+/// columns: the viewer's widgets (tables, lists) hang off each message's own id space, so one
+/// message's table can neither overlap another's nor inherit the column widths it cached.
+#[test]
+fn assistant_markdown_messages_render_one_below_the_other() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Chat);
+    let message = |text: &str| kaleido::ui::chat::ChatMessage {
+        role: kaleido::ui::chat::Role::Assistant,
+        text: text.into(),
+        summary: String::new(),
+        call: None,
+        ok: None,
+        pending: false,
+        denied: false,
+        images: Vec::new(),
+    };
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .chat
+        .messages
+        .extend([message(LONG_MARKDOWN), message(SHORT_MARKDOWN)]);
+    settle(&mut h);
+    // One cell of each table's second column: a name nothing else on the page shares.
+    let wide = h.get_by_label_contains("five-replicas").rect();
+    let narrow = h.get_by_label_contains("one-replica").rect();
+    // The second message renders below the first, never on top of it.
+    assert!(
+        narrow.top() >= wide.bottom(),
+        "the second message renders below the first, not on top of it"
+    );
+    // The second table starts its second column right after its own narrow first column, so it
+    // did not reuse the first table's cached column widths (which hang off the table's id).
+    assert!(
+        narrow.left() < wide.left(),
+        "each table sizes its own columns; one table inherited another's widths"
+    );
 }
 
 at_sizes!(preferences, |h| {
@@ -2473,3 +2566,4 @@ fn mcp_permissions_save_cluster_and_access_mode() {
             .contains("kaleido_get_logs")
     );
 }
+

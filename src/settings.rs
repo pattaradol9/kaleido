@@ -61,6 +61,10 @@ pub struct Settings {
     pub ai_endpoint: String,
     /// Model name understood by the configured compatible endpoint.
     pub ai_model: String,
+    /// Optional model override for the AI chat agent; `None` means "use `ai_model`".
+    pub ai_chat_model: Option<String>,
+    /// Whether Secret resource data is sent to the AI provider unredacted.
+    pub ai_reveal_secrets: bool,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
     pub read_only: bool,
@@ -142,6 +146,8 @@ impl Default for Settings {
             ai_provider: crate::ai::Provider::default(),
             ai_endpoint: "https://api.openai.com/v1".into(),
             ai_model: crate::ai::Provider::OpenAi.model().into(),
+            ai_chat_model: None,
+            ai_reveal_secrets: false,
             read_only: false,
         }
     }
