@@ -448,6 +448,8 @@ fn assistant_markdown_messages_render_one_below_the_other() {
         pending: false,
         denied: false,
         images: Vec::new(),
+        reasoning: None,
+        usage: None,
     };
     h.state_mut()
         .clusters
@@ -471,6 +473,69 @@ fn assistant_markdown_messages_render_one_below_the_other() {
         narrow.left() < wide.left(),
         "each table sizes its own columns; one table inherited another's widths"
     );
+}
+
+/// A settled `todo_write` card shows the current plan as a checklist, read from the state the
+/// model maintains — the same card updates live as the model rewrites the plan mid-request.
+#[test]
+fn the_plan_card_renders_the_current_checklist() {
+    use kaleido::ai::agent::{Todo, TodoPriority, TodoStatus};
+
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Chat);
+    {
+        let view = h
+            .state_mut()
+            .clusters
+            .get_mut(kaleido::demo::CLUSTER_ID)
+            .expect("demo view");
+        view.chat.todos = vec![
+            Todo {
+                content: "List pods".into(),
+                status: TodoStatus::Completed,
+                priority: TodoPriority::Medium,
+            },
+            Todo {
+                content: "Patch checkout".into(),
+                status: TodoStatus::InProgress,
+                priority: TodoPriority::High,
+            },
+            Todo {
+                content: "Verify rollout".into(),
+                status: TodoStatus::Pending,
+                priority: TodoPriority::Low,
+            },
+        ];
+        view.chat.messages.push(kaleido::ui::chat::ChatMessage {
+            role: kaleido::ui::chat::Role::Tool,
+            text: r#"{"oldTodos":[],"todos":[],"summary":"Plan updated: 1 pending, 1 in progress, 1 completed"}"#
+                .into(),
+            summary: "Plan updated: 1 pending, 1 in progress, 1 completed".into(),
+            call: Some(kaleido::ai::ToolCall {
+                id: "plan-1".into(),
+                name: "todo_write".into(),
+                arguments: serde_json::json!({}),
+            }),
+            ok: Some(true),
+            pending: false,
+            denied: false,
+            images: Vec::new(),
+            reasoning: None,
+            usage: None,
+        });
+    }
+    settle(&mut h);
+    // The row's summary and each item of the checklist are on the page.
+    assert!(
+        h.query_by_label_contains("Plan updated").is_some(),
+        "the plan row's summary shows"
+    );
+    for item in ["List pods", "Patch checkout", "Verify rollout"] {
+        assert!(
+            h.query_by_label_contains(item).is_some(),
+            "the checklist lacks {item:?}"
+        );
+    }
 }
 
 at_sizes!(preferences, |h| {

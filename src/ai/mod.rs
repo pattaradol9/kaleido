@@ -2,8 +2,12 @@
 //! the OS credential store; the traffic helper sends only the user's question and capture context,
 //! and the chat agent sends its transcript and tool results — captured traffic itself only leaves
 //! this computer when the user asks the assistant to query it.
+//!
+//! [`agent_turn`] stays as the non-streaming fallback; the streaming harness lives in
+//! [`stream`].
 
 pub mod agent;
+pub mod stream;
 pub mod tools;
 
 use anyhow::{Context, ensure};
@@ -556,6 +560,16 @@ const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(600)
 /// whole context window.
 pub(crate) const TOOL_BODY_CAP: usize = 40_000;
 
+/// ZCode-style tool metadata (derived from zai-org/ZCode's ToolMetadata cascade). How risky one
+/// call is, shown on approval cards and used by permission modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
 /// One tool the agent may call. `write` tools require UI approval and an RBAC precheck before
 /// they run; the executor and the precheck live in [`crate::ai::tools`].
 #[derive(Clone)]
@@ -566,6 +580,13 @@ pub struct ToolDef {
     pub parameters: Value,
     /// Write tools require UI approval + an RBAC precheck before they run.
     pub write: bool,
+    /// How risky one call is, shown on approval cards and used by permission modes.
+    pub risk: Risk,
+    /// The call is irreversible or destroying: a delete, a drain, or a patch that can remove
+    /// fields. Always paired with `Risk::High` or above in the registry.
+    pub destructive: bool,
+    /// The executor may run this call alongside other pending calls without a wrong result.
+    pub concurrent_safe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -636,7 +657,7 @@ pub async fn complete(
 
 /// Truncates a tool result body to [`TOOL_BODY_CAP`] characters without cutting a UTF-8
 /// character in half.
-fn bounded_body(body: &str) -> String {
+pub(crate) fn bounded_body(body: &str) -> String {
     if body.len() <= TOOL_BODY_CAP {
         return body.to_string();
     }
@@ -650,13 +671,13 @@ fn bounded_body(body: &str) -> String {
 /// Whether a failure to get any answer is worth retrying: a dropped connection is transient; a
 /// timeout or an unreachable host is not — the user should see those instead of waiting through
 /// the backoff.
-fn transient(error: &ureq::Error) -> bool {
+pub(crate) fn transient(error: &ureq::Error) -> bool {
     matches!(error, ureq::Error::Io(_))
 }
 
 /// Whether an HTTP status is worth retrying: rate limits and server errors pass; a rejected
 /// request stays rejected.
-fn transient_status(status: u16) -> bool {
+pub(crate) fn transient_status(status: u16) -> bool {
     status == 429 || status >= 500
 }
 
@@ -667,7 +688,7 @@ const ERROR_TEXT_CAP: usize = 400;
 
 /// The reason a provider gave in an error body, if it gave one: `error.message` (OpenAI,
 /// Anthropic, Gemini), a plain `error` or `message` string, or `detail`.
-fn error_message(body: &Value) -> Option<String> {
+pub(crate) fn error_message(body: &Value) -> Option<String> {
     let error = &body["error"];
     error["message"]
         .as_str()
@@ -681,7 +702,7 @@ fn error_message(body: &Value) -> Option<String> {
 
 /// What a rejected request says to the user: the status and the provider's own reason, so a 400
 /// names the parameter or the limit that caused it instead of ending at a bare status code.
-fn provider_error(status: u16, body: &str) -> String {
+pub(crate) fn provider_error(status: u16, body: &str) -> String {
     let reason = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|value| error_message(&value))
@@ -748,7 +769,7 @@ fn send_with_retry(
 /// Tool arguments arrive as a JSON object, or as a JSON string (OpenAI-compatible wire format).
 /// Anything unparseable, or anything that parses to something other than an object, becomes an
 /// empty object, so the executor reports the missing arguments instead of the turn failing.
-fn parse_arguments(raw: Value) -> Value {
+pub(crate) fn parse_arguments(raw: Value) -> Value {
     match raw {
         object @ Value::Object(_) => object,
         Value::String(text) => match serde_json::from_str(&text) {
@@ -760,7 +781,7 @@ fn parse_arguments(raw: Value) -> Value {
 }
 
 /// The OpenAI-compatible `messages` array, system prompt first.
-fn openai_messages(system: &str, turns: &[ChatTurn]) -> Vec<Value> {
+pub(crate) fn openai_messages(system: &str, turns: &[ChatTurn]) -> Vec<Value> {
     let mut messages = vec![json!({"role":"system","content":system})];
     for turn in turns {
         match turn {
@@ -822,7 +843,7 @@ fn openai_messages(system: &str, turns: &[ChatTurn]) -> Vec<Value> {
     messages
 }
 
-fn openai_tools(tools: &[ToolDef]) -> Vec<Value> {
+pub(crate) fn openai_tools(tools: &[ToolDef]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
@@ -962,7 +983,7 @@ fn openai_output(body: &Value) -> anyhow::Result<TurnOutput> {
 
 /// Anthropic turns: tool results are user turns carrying `tool_result` blocks. Consecutive
 /// results are merged into one user message, since the API requires roles to alternate.
-fn anthropic_messages(turns: &[ChatTurn]) -> Vec<Value> {
+pub(crate) fn anthropic_messages(turns: &[ChatTurn]) -> Vec<Value> {
     fn flush(pending: &mut Vec<Value>, messages: &mut Vec<Value>) {
         if !pending.is_empty() {
             messages.push(json!({"role":"user","content":std::mem::take(pending)}));
@@ -1017,7 +1038,7 @@ fn anthropic_messages(turns: &[ChatTurn]) -> Vec<Value> {
     messages
 }
 
-fn anthropic_tools(tools: &[ToolDef]) -> Vec<Value> {
+pub(crate) fn anthropic_tools(tools: &[ToolDef]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters}))
@@ -1335,6 +1356,9 @@ mod tests {
             description: "d",
             parameters: json!({"type":"object"}),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         };
         assert_eq!(
             openai_tools(&[def])[0],

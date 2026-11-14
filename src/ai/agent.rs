@@ -1,4 +1,7 @@
-//! The in-app assistant's system prompt: identity, guardrails and the live cluster context.
+//! The in-app assistant's system prompts: identity, guardrails and the live cluster context,
+//! plus the explorer sub-agent's prompt, the plan renderer and the compaction summarizer.
+
+use serde::{Deserialize, Serialize};
 
 /// What the assistant knows about where the user is. Every field is already rendered text, so
 /// the prompt stays small and cannot drift from what the UI shows.
@@ -16,6 +19,41 @@ pub struct AgentContext {
     pub kinds: String,
     /// Connected cluster labels.
     pub connected: String,
+}
+
+/// One item of the assistant's task plan, written by the `todo_write` tool and shown as a
+/// checklist in the chat. It is persisted with the chat session, so the serde shape is stable:
+/// a missing field falls back to its default instead of failing an old session file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub status: TodoStatus,
+    #[serde(default)]
+    pub priority: TodoPriority,
+}
+
+/// Where an item of the plan stands. Serializes as the lowercase strings the `todo_write`
+/// schema's enum names, so the model's output and the stored form match.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// How much an item of the plan matters. Serializes as the lowercase strings the `todo_write`
+/// schema's enum names, for the same reason as [`TodoStatus`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoPriority {
+    High,
+    #[default]
+    Medium,
+    Low,
 }
 
 /// The assistant's instructions, followed by the cluster context block.
@@ -60,6 +98,115 @@ Cluster context
     )
 }
 
+/// The explorer sub-agent's instructions: the same cluster context block as the main prompt, but
+/// a read-only investigator identity whose whole output is one findings report. Derived from
+/// zai-org/ZCode (Apache-2.0), the Explore agent prompt.
+pub fn explore_system_prompt(ctx: &AgentContext) -> String {
+    format!(
+        "You are a read-only explorer agent sweeping a Kubernetes cluster on behalf of the main \
+assistant. Investigate with tools, then return one dense findings report as your final answer.
+
+How you work
+- You may only call read tools: lists, gets, logs, events, metrics and permission checks. No \
+write tool exists here, and calling one is an error.
+- Batch independent read calls into one reply: they run in parallel, so one round with several \
+calls beats several rounds with one.
+- Sweep, don't wander: list broadly first, read the objects that matter, and stop as soon as \
+the brief is answered.
+- Never repeat a call that already answered; build on what the result said.
+- Your tools run as the user's kubeconfig identity, so the cluster's RBAC decides what you can \
+see. A denied read is a finding: report it, do not retry it.
+- Never invent resource names, namespaces or kinds: list first, then use what you saw.
+
+Report format
+- Findings: the answer to the brief, most important first, in concise markdown.
+- Evidence: which calls back each finding, with exact names and namespaces.
+- Open questions: what you could not determine, and which read would settle it.
+
+Cluster context
+- Cluster: {cluster} (server {server_version})
+- Connected clusters: {connected}
+- Current page: {page}
+- Selection: {selection}
+- Namespaces in scope: {namespaces}
+- Kinds served: {kinds}",
+        cluster = ctx.cluster,
+        server_version = ctx.server_version,
+        connected = ctx.connected,
+        page = ctx.page,
+        selection = ctx.selection.as_deref().unwrap_or("none"),
+        namespaces = ctx.namespaces,
+        kinds = ctx.kinds,
+    )
+}
+
+/// The current plan rendered for the system prompt: one line per item with a status glyph, so
+/// the model sees where it stands without re-reading tool results. Empty while there is no plan.
+pub fn todo_context(todos: &[Todo]) -> String {
+    if todos.is_empty() {
+        return String::new();
+    }
+    let glyph = |status: TodoStatus| match status {
+        TodoStatus::Pending => "○",
+        TodoStatus::InProgress => "◐",
+        TodoStatus::Completed => "✓",
+    };
+    let priority = |priority: TodoPriority| match priority {
+        TodoPriority::High => "high",
+        TodoPriority::Medium => "medium",
+        TodoPriority::Low => "low",
+    };
+    todos
+        .iter()
+        .map(|todo| format!("- {} {} [{}]", glyph(todo.status), todo.content, priority(todo.priority)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The system prompt for auto-compaction: when the transcript no longer fits the context window,
+/// it is replaced by a summary written to this recipe. Derived from zai-org/ZCode (Apache-2.0),
+/// compact/prompt.ts, reworded for the cluster domain: cluster state stands in for files.
+pub fn compaction_prompt() -> String {
+    "You are the summarizer for an AI chat assistant working with Kubernetes clusters. Write a \
+summary of the conversation so far that lets a fresh assistant continue exactly where this one \
+stopped.
+
+Output TEXT ONLY in two sections, in this order, with no markdown fences and no text outside \
+them:
+
+<analysis>
+Review the conversation chronologically: what the user asked and in which order, which tool \
+calls ran and what they returned, what changed in the cluster, which errors appeared and how \
+they were resolved, and where the work stood when it was interrupted.
+</analysis>
+
+<summary>
+1. Primary Request and Intent: what the user asked for across the whole conversation, including \
+later additions and corrections, in the user's own terms.
+2. Key Technical Concepts: the Kubernetes kinds, controllers, tools and techniques the work \
+relied on.
+3. Cluster State and Resources Touched: the clusters, namespaces and objects involved, with \
+their exact names, and what changed on them (scaled, patched, deleted, rolled back). Record \
+only what the transcript shows, never an assumed state.
+4. Errors and Fixes: every error, its message, and how it was resolved or why it still stands.
+5. Problem Solving: the approaches tried, what worked, what did not.
+6. All User Messages: every message the user sent, quoted as close to verbatim as the transcript \
+allows, in order. Do not collapse them into one paraphrase.
+7. Pending Tasks: what was asked but not finished.
+8. Current Work: what was happening immediately before this summary.
+9. Next Step: the concrete next action, tied directly to the most recent user request.
+</summary>
+
+Rules
+- Never invent user messages, tool results or cluster state: the summary is built only from the \
+transcript. Where a part is missing or unclear, say so in that section instead of guessing.
+- Keep names, replica counts, revisions, commands and YAML snippets exactly as they appeared: \
+the next assistant uses them verbatim.
+- The summary replaces the conversation, so it must stand alone without asking the user \
+anything new."
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +247,88 @@ mod tests {
     #[test]
     fn the_prompt_stays_small() {
         assert!(system_prompt(&context()).len() < 3072);
+    }
+
+    #[test]
+    fn the_explore_prompt_carries_the_read_only_guardrails() {
+        let prompt = explore_system_prompt(&context());
+        for needle in [
+            "read-only explorer agent",
+            "may only call read tools",
+            "calling one is an error",
+            "Batch independent read calls",
+            "A denied read is a finding",
+            "Never invent resource names",
+            "Findings",
+            "Evidence",
+            "Open questions",
+            "Cluster: prod (server v1.33.1)",
+            "Kinds served: Pod, Deployment.apps",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
+        }
+    }
+
+    #[test]
+    fn the_explore_prompt_stays_small() {
+        assert!(explore_system_prompt(&context()).len() < 3072);
+    }
+
+    #[test]
+    fn todo_context_is_empty_without_a_plan() {
+        assert_eq!(todo_context(&[]), "");
+    }
+
+    #[test]
+    fn todo_context_shows_one_glyph_line_per_item() {
+        let plan = vec![
+            Todo { content: "List pods".into(), status: TodoStatus::Completed, priority: TodoPriority::Medium },
+            Todo { content: "Patch checkout".into(), status: TodoStatus::InProgress, priority: TodoPriority::High },
+            Todo { content: "Verify rollout".into(), status: TodoStatus::Pending, priority: TodoPriority::Low },
+        ];
+        let rendered = todo_context(&plan);
+        let lines: Vec<_> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("✓ List pods [medium]"), "got: {rendered}");
+        assert!(lines[1].contains("◐ Patch checkout [high]"), "got: {rendered}");
+        assert!(lines[2].contains("○ Verify rollout [low]"), "got: {rendered}");
+    }
+
+    #[test]
+    fn todos_round_trip_through_serde_with_defaults() {
+        let written = serde_json::to_string(&Todo {
+            content: "Restart rollout".into(),
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::High,
+        })
+        .unwrap();
+        assert_eq!(written, r#"{"content":"Restart rollout","status":"in_progress","priority":"high"}"#);
+        // An old session file missing the priority still loads.
+        let read: Todo = serde_json::from_str(r#"{"content":"Restart rollout","status":"in_progress"}"#).unwrap();
+        assert_eq!(read.priority, TodoPriority::Medium);
+    }
+
+    #[test]
+    fn the_compaction_prompt_demands_analysis_then_summary() {
+        let prompt = compaction_prompt();
+        for needle in [
+            "TEXT ONLY",
+            "<analysis>",
+            "<summary>",
+            "Primary Request and Intent",
+            "Key Technical Concepts",
+            "Cluster State and Resources Touched",
+            "Errors and Fixes",
+            "Problem Solving",
+            "All User Messages",
+            "Pending Tasks",
+            "Current Work",
+            "Next Step",
+            "Never invent user messages",
+            "close to verbatim",
+        ] {
+            assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
+        }
+        assert!(prompt.find("<analysis>").unwrap() < prompt.find("<summary>").unwrap());
     }
 }

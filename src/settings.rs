@@ -65,6 +65,20 @@ pub struct Settings {
     pub ai_chat_model: Option<String>,
     /// Whether Secret resource data is sent to the AI provider unredacted.
     pub ai_reveal_secrets: bool,
+    /// The permission mode the AI chat composer starts in; the composer switches it live.
+    #[serde(default)]
+    pub chat_mode: ChatMode,
+    /// Whether assistant responses stream into the chat as they are generated.
+    #[serde(default = "enabled_by_default")]
+    pub ai_streaming: bool,
+    /// Token budget of the chat's context window, counted against for auto-compaction: when the
+    /// transcript would overflow it, it is summarized instead of sent in full.
+    #[serde(default = "default_context_window")]
+    pub ai_context_window: u32,
+    /// Tools the user permanently allowed from a chat approval card; they run without asking
+    /// again. Only removed from the AI preferences page.
+    #[serde(default)]
+    pub ai_allow_always: Vec<String>,
     /// Model list cached from the provider's catalog for the AI settings page, with the time
     /// (unix seconds) it was fetched and the provider endpoint it belongs to. Refreshed once a day.
     #[serde(default)]
@@ -80,6 +94,10 @@ pub struct Settings {
 
 fn enabled_by_default() -> bool {
     true
+}
+
+fn default_context_window() -> u32 {
+    DEFAULT_CONTEXT_WINDOW
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,6 +141,40 @@ pub enum CatalogLayout {
     List,
 }
 
+/// How much the AI assistant asks before its write tools touch the cluster. The chat composer
+/// switches the mode live; this preference is the mode it starts in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatMode {
+    /// Read-only exploration: write tools are refused outright.
+    Plan,
+    /// Write tools ask for approval on a card before they run.
+    #[default]
+    Build,
+    /// Write tools run without asking; the cluster's RBAC is still enforced.
+    Yolo,
+}
+
+impl ChatMode {
+    /// Short name shown in the composer and the preferences selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::Build => "Build",
+            Self::Yolo => "Yolo",
+        }
+    }
+
+    /// One-line explanation of what the mode changes, shown under the selectors.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Plan => "Read-only exploration; write tools are refused",
+            Self::Build => "Write tools ask for approval before they run",
+            Self::Yolo => "Auto-approve write tools; RBAC is still enforced",
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -156,6 +208,10 @@ impl Default for Settings {
             ai_model: crate::ai::Provider::OpenAi.model().into(),
             ai_chat_model: None,
             ai_reveal_secrets: false,
+            chat_mode: ChatMode::default(),
+            ai_streaming: true,
+            ai_context_window: DEFAULT_CONTEXT_WINDOW,
+            ai_allow_always: Vec::new(),
             ai_models: Vec::new(),
             ai_models_at: None,
             ai_models_for: None,
@@ -166,6 +222,9 @@ impl Default for Settings {
 
 /// Body text size, in points, that the interface is designed at: a scale of 1.
 pub const BASE_FONT_SIZE: f32 = 13.5;
+/// Context window the AI chat assumes when the provider's real one is unknown: large enough for
+/// long tool-heavy sessions, small enough that auto-compaction starts before typical models run out.
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 /// What a fresh install uses: compact, so more data fits on screen.
 pub const DEFAULT_FONT_SIZE: f32 = 12.0;
 /// The display scales offered in Preferences besides Auto.
@@ -411,5 +470,30 @@ mod tests {
     fn settings_files_without_a_font_size_get_the_default() {
         let s: Settings = serde_json::from_str("{\"theme\":\"nord\"}").unwrap();
         assert_eq!(s.font_size, DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn chat_files_without_the_ai_fields_get_the_defaults() {
+        // An old settings file predating the chat modes must keep loading, with Build as the
+        // safe default and streaming on.
+        let s: Settings = serde_json::from_str("{\"theme\":\"nord\"}").unwrap();
+        assert_eq!(s.chat_mode, ChatMode::Build);
+        assert!(s.ai_streaming);
+        assert_eq!(s.ai_context_window, DEFAULT_CONTEXT_WINDOW);
+        assert!(s.ai_allow_always.is_empty());
+    }
+
+    #[test]
+    fn the_chat_mode_round_trips_in_lowercase() {
+        for (mode, text) in [
+            (ChatMode::Plan, "\"plan\""),
+            (ChatMode::Build, "\"build\""),
+            (ChatMode::Yolo, "\"yolo\""),
+        ] {
+            let written = serde_json::to_string(&mode).unwrap();
+            assert_eq!(written, text);
+            let read: ChatMode = serde_json::from_str(&written).unwrap();
+            assert_eq!(read, mode);
+        }
     }
 }

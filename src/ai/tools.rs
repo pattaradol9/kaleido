@@ -2,7 +2,7 @@
 //! bounded executor and an RBAC precheck. Read tools run as soon as the model asks for them;
 //! write tools are only executed after the user approves and [`check`] passed.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +11,8 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DynamicObject, ListParams, LogParams};
 use serde_json::{Value, json};
 
-use super::ToolDef;
+use super::agent::{AgentContext, explore_system_prompt};
+use super::{ChatTurn, Risk, ToolDef, TurnOutput};
 use crate::k8s::conn::Connection;
 use crate::k8s::{helm, ops};
 
@@ -42,12 +43,18 @@ pub fn registry() -> Vec<ToolDef> {
             description: "List the clusters currently connected in Kaleido.",
             parameters: schema(json!({}), &[]),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "list_kinds",
             description: "List the resource kinds the cluster serves, with group, scope and verbs.",
             parameters: schema(json!({}), &[]),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "list_resources",
@@ -61,6 +68,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["kind"],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "get_resource",
@@ -74,6 +84,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["kind", "name"],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "get_pod_logs",
@@ -88,6 +101,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["namespace", "pod"],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "get_events",
@@ -97,6 +113,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &[],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "get_metrics",
@@ -110,6 +129,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &[],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "query_traffic",
@@ -122,6 +144,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["query"],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "service_map",
@@ -131,12 +156,18 @@ pub fn registry() -> Vec<ToolDef> {
                 &[],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "list_helm_releases",
             description: "List the Helm releases installed in the cluster.",
             parameters: schema(json!({}), &[]),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "get_helm_release",
@@ -149,6 +180,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["name", "namespace"],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
         },
         ToolDef {
             name: "can_i",
@@ -165,6 +199,56 @@ pub fn registry() -> Vec<ToolDef> {
                 &["verb", "resource"],
             ),
             write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
+        },
+        // The model's planning tool. No executor by design: like open_port_forward, the chat UI
+        // intercepts the call and applies the plan to its own checklist state instead of running
+        // it here. `execute` refuses this tool if a call ever slips through.
+        ToolDef {
+            name: "todo_write",
+            description: "Write the whole task plan for the current request, replacing the previous list. Use it to track multi-step work; keep at most one item in_progress; mark items completed as you finish them.",
+            parameters: schema(
+                json!({
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string", "minLength": 1},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                                "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                            },
+                            "required": ["content", "status", "priority"],
+                        },
+                    },
+                }),
+                &["todos"],
+            ),
+            write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
+        },
+        // The read-only explorer sub-agent dispatch (derived from zai-org/ZCode, Apache-2.0).
+        // Its executor lives in [`run_explore`], which the chat UI calls directly: the dispatch
+        // needs the provider credentials and reports loop progress the transcript does not
+        // carry. `execute` refuses this tool if a call ever slips through.
+        ToolDef {
+            name: "explore",
+            description: "Dispatch a read-only explorer sub-agent to sweep the cluster (lists, logs, events, metrics) and return a findings report. Use for broad multi-resource investigations that would flood the main transcript.",
+            parameters: schema(
+                json!({
+                    "prompt": {"type": "string", "description": "Self-contained research brief for the explorer agent"},
+                    "breadth": {"type": "string", "enum": ["medium", "very thorough"], "description": "How widely to sweep; default medium"},
+                }),
+                &["prompt"],
+            ),
+            write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: false,
         },
         // Write tools: shown to the user and RBAC-prechecked before they run.
         ToolDef {
@@ -180,6 +264,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["kind", "namespace", "name", "replicas"],
             ),
             write: true,
+            risk: Risk::Medium,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "restart",
@@ -193,6 +280,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["kind", "namespace", "name"],
             ),
             write: true,
+            risk: Risk::Medium,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "delete",
@@ -206,6 +296,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["kind", "name"],
             ),
             write: true,
+            risk: Risk::Critical,
+            destructive: true,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "patch",
@@ -220,6 +313,11 @@ pub fn registry() -> Vec<ToolDef> {
                 &["kind", "name", "patch"],
             ),
             write: true,
+            risk: Risk::High,
+            // A merge patch can remove fields as easily as add them, so it is destructive even
+            // though it never deletes whole objects.
+            destructive: true,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "apply_yaml",
@@ -229,24 +327,38 @@ pub fn registry() -> Vec<ToolDef> {
                 &["yaml"],
             ),
             write: true,
+            risk: Risk::High,
+            destructive: true,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "cordon",
             description: "Mark a node unschedulable.",
             parameters: schema(json!({"node": {"type":"string"}}), &["node"]),
             write: true,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "uncordon",
             description: "Mark a node schedulable again.",
             parameters: schema(json!({"node": {"type":"string"}}), &["node"]),
             write: true,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "drain",
             description: "Cordon a node and evict its pods; DaemonSet and mirror pods stay.",
             parameters: schema(json!({"node": {"type":"string"}}), &["node"]),
             write: true,
+            risk: Risk::High,
+            // Evicting pods moves running workloads off the node, so it is destructive even
+            // though DaemonSet and mirror pods survive.
+            destructive: true,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "suspend_cronjob",
@@ -260,6 +372,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["namespace", "name", "suspend"],
             ),
             write: true,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "trigger_cronjob",
@@ -272,6 +387,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["namespace", "name"],
             ),
             write: true,
+            risk: Risk::Medium,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "exec_pod",
@@ -286,6 +404,11 @@ pub fn registry() -> Vec<ToolDef> {
                 &["namespace", "pod", "command"],
             ),
             write: true,
+            // Arbitrary command execution in the cluster, even though the tool's own effect is
+            // read-shaped: risk tracks what the command could do, not what the schema does.
+            risk: Risk::High,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "helm_rollback",
@@ -299,6 +422,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["name", "namespace", "revision"],
             ),
             write: true,
+            risk: Risk::High,
+            destructive: false,
+            concurrent_safe: false,
         },
         ToolDef {
             name: "helm_uninstall",
@@ -311,6 +437,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["name", "namespace"],
             ),
             write: true,
+            risk: Risk::Critical,
+            destructive: true,
+            concurrent_safe: false,
         },
         // No executor by design: a port forward is opened by the interface, which shows the
         // existing forward dialog for the user to confirm. `execute` refuses this tool; the UI
@@ -328,6 +457,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["namespace", "name", "port"],
             ),
             write: true,
+            risk: Risk::Medium,
+            destructive: false,
+            concurrent_safe: false,
         },
     ]
 }
@@ -1168,12 +1300,231 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
                 .await?;
             Ok(json!({"applied": true, "output": output}))
         }
-        // Reached only when the UI lets a model call through without intercepting it first.
+        // Reached only when the UI lets a model call through without intercepting it first. Like
+        // open_port_forward, the plan tool's effect belongs to the chat UI, which owns the
+        // checklist state.
+        "todo_write" => bail!(
+            "todo_write is applied by the Kaleido interface, which updates its plan checklist; \
+             nothing runs here"
+        ),
+        // Same for the explorer dispatch: the chat UI runs it through run_explore, where the
+        // provider credentials and the progress reporting are available.
+        "explore" => bail!(
+            "explore is dispatched by the Kaleido interface through run_explore; nothing runs here"
+        ),
         "open_port_forward" => bail!(
             "open_port_forward is executed by the Kaleido interface: it opens the port-forwarding \
              dialog instead of running here"
         ),
         _ => bail!("unknown tool {name}"),
+    }
+}
+
+/// How many rounds one explore dispatch may take: the explorer works with bounded reads, so a
+/// run that has not concluded after this many rounds has wandered, not researched. The chat page
+/// reads it for its in-flight card's round counter.
+pub(crate) const EXPLORE_MAX_ITERATIONS: usize = 12;
+
+/// How much of the explorer's brief the audit ring keeps in its one-line summary.
+const EXPLORE_SUMMARY_CAP: usize = 80;
+
+/// The read-only tool catalogue the explorer's sub-model is offered: writes are excluded, and
+/// so are the two interface-owned dispatchers — `explore` would nest another dispatch, and
+/// `todo_write` edits a plan checklist the sub-agent has no state for, so the executor would
+/// only bail on it and burn a round.
+fn explorer_catalogue() -> Vec<ToolDef> {
+    registry()
+        .into_iter()
+        .filter(|def| !def.write && def.name != "explore" && def.name != "todo_write")
+        .collect()
+}
+
+/// Whether the explorer may run one call its sub-model emitted, and it fails closed. The
+/// catalogue the provider saw is read-only, but nothing stops the sub-model from emitting a
+/// call it was never offered — a hallucinated or injected write would otherwise run here with
+/// no approval card and no RBAC precheck, in every mode. Only names inside the read-only
+/// catalogue pass. Pure, so the gate is unit-testable without a provider.
+fn explorer_may_run(name: &str, catalogue: &[ToolDef]) -> bool {
+    match tool(name) {
+        // A write tool never belongs to the explorer's work, whatever the call claims to need.
+        Some(def) => !def.write && catalogue.iter().any(|offered| offered.name == def.name),
+        // An unknown name is not a read the sub-model was offered either.
+        None => false,
+    }
+}
+
+/// The one-line sweep instruction the `breadth` argument turns into, so the schema's parameter
+/// steers the sweep instead of being ignored. Anything the enum does not name falls back to the
+/// default breadth rather than failing the dispatch: the argument is a steer, not a contract.
+fn breadth_prompt(breadth: &str) -> &'static str {
+    match breadth {
+        "very thorough" => {
+            "Sweep breadth: very thorough — cover many resource kinds and namespaces; report \
+             breadth over depth."
+        }
+        _ => "Sweep breadth: medium — cover the kinds the brief names, then widen only if needed.",
+    }
+}
+
+/// Runs the `explore` sub-agent: a bounded loop of non-streaming agent turns whose only tools
+/// are the read tools, ending in one findings report. Derived from zai-org/ZCode (Apache-2.0),
+/// the Explore sub-agent. The chat UI calls this directly when it intercepts an `explore` tool
+/// call — the executor refuses the tool, because the dispatch needs the provider credentials and
+/// reports loop progress the transcript does not carry. `progress` is set to the current round
+/// number so the UI can show movement while the report is being built.
+// The arguments are the chat UI's dispatch state passed straight through, so a parameter struct
+// would only rename them at the single call site.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_explore(
+    provider: crate::ai::Provider,
+    endpoint: String,
+    model: String,
+    key: String,
+    conn: Arc<Connection>,
+    opts: &ToolOptions,
+    args: &Value,
+    progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<String> {
+    let started = std::time::Instant::now();
+    let prompt = arg_str(args, "prompt")?.to_string();
+    // The audit summary records the user's brief, so it is capped before the breadth line is
+    // prepended and the summary stays about the request, not our instruction.
+    let summary: String = prompt.chars().take(EXPLORE_SUMMARY_CAP).collect();
+    let brief = format!("{}\n{prompt}", breadth_prompt(args["breadth"].as_str().unwrap_or("medium")));
+    let result = run_explore_inner(provider, endpoint, model, key, conn, opts, brief, progress).await;
+    // One audit entry per dispatch, not per read the explorer made: its reads record their own
+    // entries by going through `execute`.
+    record(AuditEntry {
+        time: jiff::Timestamp::now().to_string(),
+        tool: "explore".into(),
+        ok: result.is_ok(),
+        summary,
+        duration_ms: started.elapsed().as_millis(),
+    });
+    result
+}
+
+// Same shape as run_explore: the arguments are the dispatch state passed straight through.
+#[allow(clippy::too_many_arguments)]
+async fn run_explore_inner(
+    provider: crate::ai::Provider,
+    endpoint: String,
+    model: String,
+    key: String,
+    conn: Arc<Connection>,
+    opts: &ToolOptions,
+    prompt: String,
+    progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<String> {
+    // The explorer sees what its caller sees, so its context block is rebuilt from the
+    // connection rather than carried over from the main transcript.
+    let ctx = AgentContext {
+        cluster: conn.entry.context.clone(),
+        server_version: conn.server_version.clone(),
+        page: "Explorer sweep (read-only)".into(),
+        selection: None,
+        namespaces: conn.default_namespace.clone(),
+        kinds: conn
+            .resources
+            .values()
+            .take(12)
+            .map(|info| info.key())
+            .collect::<Vec<_>>()
+            .join(", "),
+        connected: conn.entry.context.clone(),
+    };
+    let tools = explorer_catalogue();
+    let mut turns = vec![ChatTurn::User { text: prompt, images: Vec::new() }];
+    for round in 0..EXPLORE_MAX_ITERATIONS {
+        progress.store(round, std::sync::atomic::Ordering::Relaxed);
+        let output = super::agent_turn(
+            provider,
+            endpoint.clone(),
+            model.clone(),
+            key.clone(),
+            explore_system_prompt(&ctx),
+            &turns,
+            &tools,
+        )
+        .await
+        .context("explore agent turn failed")?;
+        match output {
+            TurnOutput::Text(report) => return Ok(report),
+            TurnOutput::ToolCalls { text, calls } => {
+                if calls.is_empty() {
+                    // With nothing left to call, whatever the model wrote is the report.
+                    return Ok(text);
+                }
+                turns.push(ChatTurn::Assistant { text, tool_calls: calls.clone() });
+                for call in calls {
+                    // A refused call is still fed back as a failed tool result, so the
+                    // sub-model sees the refusal instead of losing its call into silence.
+                    let (ok, body) = if explorer_may_run(&call.name, &tools) {
+                        let result =
+                            execute(conn.clone(), opts.clone(), &call.name, call.arguments.clone()).await;
+                        match result {
+                            Ok(value) => (true, value.to_string()),
+                            Err(error) => (false, format!("{error:#}")),
+                        }
+                    } else {
+                        (
+                            false,
+                            format!(
+                                "refused: the explorer is a read-only agent and `{}` is not one \
+                                 of its read tools; the call was not executed",
+                                call.name
+                            ),
+                        )
+                    };
+                    turns.push(ChatTurn::ToolResult { call, ok, body });
+                }
+            }
+        }
+    }
+    bail!("the explorer did not conclude within {EXPLORE_MAX_ITERATIONS} rounds; narrow the brief")
+}
+
+/// What the permission pipeline says about one tool call: run it, show an approval card, or
+/// refuse it. About the UI prompt only — the RBAC precheck ([`check`]) runs separately and
+/// still fails closed, whatever this returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// The permission decision for one tool call (derived from zai-org/ZCode, Apache-2.0): the hard
+/// deny beats everything, the persistent allow-list beats the session's, and only then does the
+/// mode's default apply.
+pub fn decide(
+    mode: crate::settings::ChatMode,
+    def: &ToolDef,
+    session_allow: &HashSet<String>,
+    always_allow: &HashSet<String>,
+) -> Decision {
+    // Plan mode is read-only exploration: a write tool is refused before any allow-list can
+    // widen what the model may do.
+    if mode == crate::settings::ChatMode::Plan && def.write {
+        return Decision::Deny;
+    }
+    // "Always allow" is the user's persistent choice made on an approval card, so it outranks
+    // the session's choice: approving a tool for every session must survive one session's list.
+    if always_allow.contains(def.name) {
+        return Decision::Allow;
+    }
+    if session_allow.contains(def.name) {
+        return Decision::Allow;
+    }
+    match mode {
+        // Read tools never ask, in any mode that allows them at all.
+        _ if !def.write => Decision::Allow,
+        crate::settings::ChatMode::Build => Decision::Ask,
+        // Yolo auto-approves; the cluster's RBAC is still enforced by `check`, which fails closed.
+        crate::settings::ChatMode::Yolo => Decision::Allow,
+        // Unreachable at runtime: Plan with a write tool returned Deny above. Kept so the match
+        // covers every mode explicitly instead of hiding a default.
+        crate::settings::ChatMode::Plan => Decision::Allow,
     }
 }
 
@@ -1369,6 +1720,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), count, "tool names must be unique");
+        assert_eq!(count, 28, "the catalogue changed; check the chat UI's interception list");
         // Every read tool comes before every write tool.
         let first_write = registry.iter().position(|def| def.write).unwrap();
         assert!(registry[..first_write].iter().all(|def| !def.write));
@@ -1376,9 +1728,111 @@ mod tests {
         for def in &registry {
             assert_eq!(def.parameters["type"], "object", "{} needs an object schema", def.name);
             assert!(!def.description.is_empty());
+            // Every read tool is Low risk and never destructive; only the explorer, which runs
+            // its own loop of turns, is unsafe to run alongside its siblings.
+            if !def.write {
+                assert_eq!(def.risk, Risk::Low, "{}", def.name);
+                assert!(!def.destructive, "{}", def.name);
+                if def.name != "explore" {
+                    assert!(def.concurrent_safe, "{}", def.name);
+                }
+            }
         }
+        // Spot-check the riskiest writes keep their flags.
+        let delete = tool("delete").unwrap();
+        assert_eq!(delete.risk, Risk::Critical);
+        assert!(delete.destructive);
+        let drain = tool("drain").unwrap();
+        assert_eq!(drain.risk, Risk::High);
+        assert!(drain.destructive);
+        let patch = tool("patch").unwrap();
+        assert_eq!(patch.risk, Risk::High);
+        assert!(patch.destructive);
+        let exec_pod = tool("exec_pod").unwrap();
+        assert_eq!(exec_pod.risk, Risk::High);
+        assert!(!exec_pod.destructive);
         assert!(tool("get_resource").is_some());
+        assert!(tool("todo_write").is_some());
+        assert!(tool("explore").is_some());
         assert!(tool("nope").is_none());
+    }
+
+    #[test]
+    fn todo_and_explore_schemas_match_their_contracts() {
+        let todo = tool("todo_write").unwrap();
+        assert!(!todo.write);
+        assert_eq!(todo.parameters["required"], json!(["todos"]));
+        let item = &todo.parameters["properties"]["todos"]["items"];
+        assert_eq!(item["type"], "object");
+        assert_eq!(item["required"], json!(["content", "status", "priority"]));
+        assert_eq!(
+            item["properties"]["status"]["enum"],
+            json!(["pending", "in_progress", "completed"])
+        );
+        assert_eq!(item["properties"]["priority"]["enum"], json!(["high", "medium", "low"]));
+        let explore = tool("explore").unwrap();
+        assert!(!explore.write);
+        // A dispatch holds the loop's whole conversation, so two at once would double-bill.
+        assert!(!explore.concurrent_safe);
+        assert_eq!(explore.parameters["required"], json!(["prompt"]));
+        assert_eq!(
+            explore.parameters["properties"]["breadth"]["enum"],
+            json!(["medium", "very thorough"])
+        );
+    }
+
+    #[test]
+    fn the_explore_gate_refuses_every_call_outside_the_read_only_catalogue() {
+        let catalogue = explorer_catalogue();
+        // The catalogue itself stays read-only and free of the interface-owned dispatchers.
+        assert!(catalogue.iter().all(|def| !def.write));
+        assert!(catalogue.iter().all(|def| def.name != "explore" && def.name != "todo_write"));
+        // Reads the sub-model was offered pass the gate.
+        assert!(explorer_may_run("get_resource", &catalogue));
+        assert!(explorer_may_run("get_pod_logs", &catalogue));
+        // A hallucinated or injected write must be refused, never executed: the explorer runs
+        // with no approval card and no RBAC precheck, so this gate is the only line of defense.
+        for name in ["delete", "patch", "helm_uninstall", "scale", "drain", "apply_yaml"] {
+            assert!(!explorer_may_run(name, &catalogue), "{name} must be refused");
+        }
+        // todo_write is not flagged write, but it was never offered either, so it fails closed.
+        assert!(!explorer_may_run("todo_write", &catalogue));
+        assert!(!explorer_may_run("explore", &catalogue));
+        // A name no tool has is refused as well.
+        assert!(!explorer_may_run("definitely_not_a_tool", &catalogue));
+    }
+
+    #[test]
+    fn breadth_becomes_a_sweep_instruction_that_defaults_to_medium() {
+        let medium = breadth_prompt("medium");
+        let thorough = breadth_prompt("very thorough");
+        assert!(medium.contains("Sweep breadth: medium"));
+        assert!(thorough.contains("Sweep breadth: very thorough"));
+        // Anything outside the schema's enum falls back to the default breadth.
+        assert_eq!(breadth_prompt("nonsense"), medium);
+        assert_ne!(medium, thorough);
+    }
+
+    #[test]
+    fn the_decision_matrix_orders_deny_allow_lists_then_mode() {
+        use crate::settings::ChatMode;
+        let read = tool("get_resource").unwrap();
+        let write = tool("delete").unwrap();
+        let unlisted_write = tool("helm_uninstall").unwrap();
+        let session = HashSet::from(["scale".to_string()]);
+        let always = HashSet::from(["delete".to_string()]);
+        // Plan mode is read-only: a write tool is denied before any allow-list is consulted.
+        assert_eq!(decide(ChatMode::Plan, &read, &session, &always), Decision::Allow);
+        assert_eq!(decide(ChatMode::Plan, &write, &session, &always), Decision::Deny);
+        // The persistent allow-list outranks the session's, and both outrank Build's default.
+        assert_eq!(decide(ChatMode::Build, &write, &session, &always), Decision::Allow);
+        assert_eq!(decide(ChatMode::Build, &tool("scale").unwrap(), &session, &always), Decision::Allow);
+        assert_eq!(decide(ChatMode::Build, &unlisted_write, &session, &always), Decision::Ask);
+        // Reads never ask, and Yolo approves everything; RBAC is checked separately either way.
+        assert_eq!(decide(ChatMode::Build, &read, &HashSet::new(), &HashSet::new()), Decision::Allow);
+        assert_eq!(decide(ChatMode::Yolo, &read, &HashSet::new(), &HashSet::new()), Decision::Allow);
+        assert_eq!(decide(ChatMode::Yolo, &unlisted_write, &HashSet::new(), &HashSet::new()), Decision::Allow);
+        assert_eq!(decide(ChatMode::Yolo, &write, &HashSet::new(), &HashSet::new()), Decision::Allow);
     }
 
     #[test]

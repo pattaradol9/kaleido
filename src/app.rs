@@ -235,6 +235,11 @@ pub enum Action {
     Quit,
     /// The AI chat's model override; `None` follows `ai_model`.
     SetChatModel(Option<String>),
+    /// The AI chat's permission mode, switched from the composer's Plan/Build/Yolo control.
+    SetChatMode(crate::settings::ChatMode),
+    /// An approval card's "Always allow" click: the tool joins the persistent allow-list, which
+    /// the Preferences > AI manager lists and can remove from.
+    AddAlwaysAllow(String),
 }
 
 pub enum ConnState {
@@ -1456,6 +1461,20 @@ impl App {
             Action::SetChatModel(model) => {
                 if self.settings.ai_chat_model != model {
                     self.settings.ai_chat_model = model;
+                    self.settings.save();
+                }
+            }
+            Action::SetChatMode(mode) => {
+                if self.settings.chat_mode != mode {
+                    self.settings.chat_mode = mode;
+                    self.settings.save();
+                }
+            }
+            Action::AddAlwaysAllow(name) => {
+                // A list, not a set: repeated approvals of the same tool must not pile up
+                // entries the Preferences manager would show once per copy.
+                if !self.settings.ai_allow_always.contains(&name) {
+                    self.settings.ai_allow_always.push(name);
                     self.settings.save();
                 }
             }

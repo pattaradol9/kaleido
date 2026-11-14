@@ -20,7 +20,8 @@ tokio-util = "0.7"
 base64 = "0.23.1"
 dirs = "7.0.0"
 eframe = { version = "0.36", features = ["persistence"] }
-egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
+# `better_syntax_highlighting` pulls syntect (fancy-regex build) for chat code blocks.
+egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
 egui_extras = { version = "0.36", features = ["svg"] }
 futures = "0.3.34"
 fs2 = "0.4"

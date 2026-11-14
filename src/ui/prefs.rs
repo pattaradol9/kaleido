@@ -599,6 +599,12 @@ struct AiDraft {
     model: String,
     chat_model: Option<String>,
     reveal_secrets: bool,
+    /// The permission mode the chat composer starts in; the composer switches it live.
+    chat_mode: crate::settings::ChatMode,
+    streaming: bool,
+    /// The context window in tokens, kept as text so a half-typed number does not fight the
+    /// cursor; parsed when the draft is applied.
+    context_window: String,
 }
 
 impl AiDraft {
@@ -609,6 +615,9 @@ impl AiDraft {
             model: settings.ai_model.clone(),
             chat_model: settings.ai_chat_model.clone(),
             reveal_secrets: settings.ai_reveal_secrets,
+            chat_mode: settings.chat_mode,
+            streaming: settings.ai_streaming,
+            context_window: settings.ai_context_window.to_string(),
         }
     }
 
@@ -618,6 +627,16 @@ impl AiDraft {
         app.settings.ai_model = self.model.clone();
         app.settings.ai_chat_model = self.chat_model.clone();
         app.settings.ai_reveal_secrets = self.reveal_secrets;
+        app.settings.chat_mode = self.chat_mode;
+        app.settings.ai_streaming = self.streaming;
+        // A half-typed or empty field keeps the default rather than disabling compaction; below
+        // about 1k tokens a transcript would compact on every turn, so that is the floor.
+        app.settings.ai_context_window = self
+            .context_window
+            .trim()
+            .parse()
+            .unwrap_or(crate::settings::DEFAULT_CONTEXT_WINDOW)
+            .max(1_000);
         app.ai_setup.reset();
     }
 }
@@ -947,6 +966,42 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         setting(
             ui,
             p,
+            "Streaming",
+            "Stream assistant responses as they are generated",
+            |ui| super::checkbox(ui, &mut draft.streaming, "", p).changed(),
+        );
+        setting(
+            ui,
+            p,
+            "Context window",
+            "Tokens the chat may use before auto-compaction summarizes the transcript",
+            |ui| super::text_field(ui, &mut draft.context_window, "128000", CONTROL_WIDTH).changed(),
+        );
+        setting(
+            ui,
+            p,
+            "Permission mode",
+            draft.chat_mode.hint(),
+            |ui| {
+                // The default mode only; the chat composer switches the live mode per session.
+                egui::ComboBox::from_id_salt("ai-chat-mode")
+                    .selected_text(draft.chat_mode.label())
+                    .width(CONTROL_WIDTH)
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            crate::settings::ChatMode::Plan,
+                            crate::settings::ChatMode::Build,
+                            crate::settings::ChatMode::Yolo,
+                        ] {
+                            ui.selectable_value(&mut draft.chat_mode, mode, mode.label());
+                        }
+                    });
+                false
+            },
+        );
+        setting(
+            ui,
+            p,
             "Test connection",
             "Sends a tiny request to the selected model to check it works",
             |ui| {
@@ -969,6 +1024,42 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 false
             },
         );
+    });
+    // Tools the user permanently allowed from a chat approval card. The chat adds entries, so
+    // the list is only managed here; a removal applies at once through the section's save,
+    // instead of waiting in the draft while the chat might add another entry.
+    group(ui, p, "Always allowed tools", |ui| {
+        let mut removed = None;
+        for (index, name) in app.settings.ai_allow_always.iter().enumerate() {
+            let clicked = row(
+                ui,
+                p,
+                |ui| {
+                    lead(ui);
+                    ui.label(RichText::new(name).monospace());
+                },
+                |ui| super::small_button(ui, "Remove", p).clicked(),
+            );
+            if clicked {
+                removed = Some(index);
+            }
+        }
+        if app.settings.ai_allow_always.is_empty() {
+            row(
+                ui,
+                p,
+                |ui| {
+                    lead(ui);
+                    ui.label(RichText::new("No tools are always allowed. Approve one on a chat card and choose \"Always allow\" to add it here.").color(p.muted));
+                },
+                |_| false,
+            );
+        }
+        if let Some(index) = removed {
+            let name = app.settings.ai_allow_always.remove(index);
+            changed = true;
+            app.toast(format!("\"{name}\" will ask for approval again"), false);
+        }
     });
     ctx.data_mut(|d| {
         d.insert_temp(key_id, key.clone());
