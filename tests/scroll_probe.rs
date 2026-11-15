@@ -12,6 +12,10 @@ use kaleido::k8s::kinds::Page;
 /// The session recorded during the bouncing videos, loaded verbatim.
 const SESSION: &str = "/home/ixdev/.config/kaleido/chats/_home_ixdev__kube_config_gke_tagthai_uat_asia_so-7a2668b83afa5b62/1794631832214.json";
 
+/// The probe is one global ring; the harness tests take this guard so their samples never
+/// interleave.
+static PROBE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// kube's client needs a Tokio runtime even though the demo connection never sends a request.
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
@@ -64,6 +68,7 @@ fn wheel(harness: &mut Harness<'_, App>, delta: f32, idle_frames: usize) {
 #[test]
 fn the_real_session_rests_at_the_bottom_after_wheeling_down() {
     let _runtime = runtime().enter();
+    let _probe_guard = PROBE_GUARD.lock().expect("probe guard");
     let raw = std::fs::read_to_string(SESSION).expect("session file");
     let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
     let count = session.messages.len();
@@ -120,6 +125,7 @@ fn the_real_session_rests_at_the_bottom_after_wheeling_down() {
 #[test]
 fn the_real_session_rests_after_a_scrollbar_drag_to_the_bottom() {
     let _runtime = runtime().enter();
+    let _probe_guard = PROBE_GUARD.lock().expect("probe guard");
     let raw = std::fs::read_to_string(SESSION).expect("session file");
     let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
 
@@ -173,8 +179,101 @@ fn the_real_session_rests_after_a_scrollbar_drag_to_the_bottom() {
 }
 
 #[test]
+fn small_scrolls_near_the_bottom_never_snap_back_down() {
+    let _runtime = runtime().enter();
+    let _probe_guard = PROBE_GUARD.lock().expect("probe guard");
+    let raw = std::fs::read_to_string(SESSION).expect("session file");
+    let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
+
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Chat);
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .chat
+        .messages
+        .extend(session.messages);
+    for _ in 0..4 {
+        h.step();
+    }
+
+    let wheel_tick = |h: &mut Harness<'_, App>, delta: f32| {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    };
+    let view_top = |_h: &mut Harness<'_, App>| {
+        kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|(top, _)| *top)
+    };
+
+    // Wheel down to the bottom, so following attaches.
+    kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().clear();
+    h.hover_at(Pos2::new(720.0, 400.0));
+    h.step();
+    for _ in 0..16 {
+        wheel_tick(&mut h, -70.0);
+    }
+    kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().clear();
+
+    // Small upward ticks — a touchpad's deltas. The view must stay exactly where each tick
+    // leaves it: no snap back to the bottom, no drift.
+    for _ in 0..6 {
+        wheel_tick(&mut h, 15.0);
+    }
+    let after_up = view_top(&mut h);
+    for _ in 0..30 {
+        h.step();
+    }
+    let parked_up = view_top(&mut h);
+    eprintln!("after up ticks: {after_up:?}, after parking: {parked_up:?}");
+    let Some(after_up) = after_up else { panic!("no probe samples") };
+    let Some(parked_up) = parked_up else { panic!("no probe samples") };
+    assert!(
+        (after_up - parked_up).abs() < 0.001,
+        "the view snapped or drifted after small upward scrolls: {after_up} -> {parked_up}"
+    );
+
+    // One small downward tick while reading near the bottom must move the view by that tick
+    // only — the pin may not yank it to the bottom.
+    let before_down = view_top(&mut h);
+    wheel_tick(&mut h, -15.0);
+    let after_down = view_top(&mut h);
+    eprintln!("before down tick: {before_down:?}, after: {after_down:?}");
+    let Some(before_down) = before_down else { panic!("no probe samples") };
+    let Some(after_down) = after_down else { panic!("no probe samples") };
+    assert!(
+        (before_down - after_down).abs() < 40.0,
+        "one small downward tick teleported the view: {before_down} -> {after_down}"
+    );
+
+    // Continued downward wheeling reaches the clamped bottom and re-attaches following.
+    for _ in 0..6 {
+        wheel_tick(&mut h, -70.0);
+    }
+    let bottom = view_top(&mut h);
+    let height = kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|(_, height)| *height);
+    eprintln!("after hard wheeling down: {bottom:?}, content height {height:?}");
+    for _ in 0..30 {
+        h.step();
+    }
+    let parked_bottom = view_top(&mut h);
+    let Some(bottom) = bottom else { panic!("no probe samples") };
+    let Some(parked_bottom) = parked_bottom else { panic!("no probe samples") };
+    assert!(
+        (bottom - parked_bottom).abs() < 0.001,
+        "the view drifted at the bottom after re-attaching: {bottom} -> {parked_bottom}"
+    );
+}
+
+#[test]
 fn dragging_the_transcript_content_does_not_glide_after_release() {
     let _runtime = runtime().enter();
+    let _probe_guard = PROBE_GUARD.lock().expect("probe guard");
     let raw = std::fs::read_to_string(SESSION).expect("session file");
     let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
 

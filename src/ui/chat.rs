@@ -419,7 +419,7 @@ impl Default for ChatState {
             running: Vec::new(),
             prechecks: Vec::new(),
             session_allow: HashSet::new(),
-            follow: true,
+            follow: false,
             prechecked: HashSet::new(),
             iterations: 0,
             awaiting: false,
@@ -462,7 +462,7 @@ impl ChatState {
         self.prechecks.clear();
         self.session_allow.clear();
         self.prechecked.clear();
-        self.follow = true;
+        self.follow = false;
         self.iterations = 0;
         self.awaiting = false;
         self.error = None;
@@ -837,7 +837,7 @@ fn load_session_from(base: &Path, cluster_id: &str, chat: &mut ChatState, id: &s
     chat.prechecks.clear();
     // A session's approval grants belong to that session; the loaded one starts clean.
     chat.session_allow.clear();
-    chat.follow = true;
+    chat.follow = false;
     chat.iterations = 0;
     chat.awaiting = false;
     chat.error = None;
@@ -2444,7 +2444,12 @@ pub fn page(
                 if wheel_up {
                     *follow = false;
                 }
-                if !*follow && ui.min_rect().bottom() - ui.clip_rect().bottom() < 8.0 {
+                // Re-attach only once the view has actually reached the bottom: wheel deltas
+                // are clamped there, so continued downward wheeling lands exactly on it. A
+                // wider threshold re-attached on the first small downward tick while reading
+                // near the bottom, and the pin then yanked the view back down — a snap trap
+                // that fought every small scroll around the tail.
+                if !*follow && ui.min_rect().bottom() - ui.clip_rect().bottom() <= 1.0 {
                     *follow = true;
                 }
                 if *follow {
@@ -2533,6 +2538,8 @@ pub fn page(
                     view.chat.error = None;
                     view.chat.dirty = true;
                     view.chat.want_turn = true;
+                    // A new answer is coming: follow it from wherever the transcript was.
+                    view.chat.follow = true;
                 }
             }
             TranscriptAction::Edit(user_index) => {
@@ -2723,6 +2730,8 @@ pub fn page(
                             });
                             // The turn starts in poll, which reads the settings and the key.
                             view.chat.want_turn = true;
+                            // A new answer is coming: follow it from wherever the transcript was.
+                            view.chat.follow = true;
                             ui.memory_mut(|mem| mem.request_focus(input_id));
                         }
                     }
