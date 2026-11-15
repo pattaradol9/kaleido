@@ -92,6 +92,10 @@ const TITLE_CAP: usize = 60;
 /// How many sessions the history dropdown lists.
 const MAX_SHOWN_SESSIONS: usize = 20;
 
+/// The scroll drift probe `(viewport top, content height)` per frame, recorded by [`page`] and
+/// read by the scroll harness tests; a transcript that rests put agrees with itself.
+pub static SCROLL_PROBE: std::sync::Mutex<Vec<(f32, f32)>> = std::sync::Mutex::new(Vec::new());
+
 /// Width of the history dropdown.
 const HISTORY_WIDTH: f32 = 460.0;
 
@@ -355,6 +359,11 @@ pub struct ChatState {
     /// Tools approved for the rest of this session; never persisted — a session's grants die
     /// with the session, unlike the always-allowed list in the settings.
     pub session_allow: HashSet<String>,
+    /// Whether the transcript pins itself to its content's bottom. Wheeling up detaches it so
+    /// the user can read history in peace; scrolling back to the bottom re-attaches it, and
+    /// while attached every frame pins the view to the content's bottom, streaming growth
+    /// included.
+    pub follow: bool,
     /// Call ids whose RBAC precheck has completed, memory only. A card approved after a live
     /// precheck carries its id here, while a restored card's id is absent — how
     /// [`dispatch_choices`] tells the two apart and re-runs the check fail-closed before a
@@ -410,6 +419,7 @@ impl Default for ChatState {
             running: Vec::new(),
             prechecks: Vec::new(),
             session_allow: HashSet::new(),
+            follow: true,
             prechecked: HashSet::new(),
             iterations: 0,
             awaiting: false,
@@ -452,6 +462,7 @@ impl ChatState {
         self.prechecks.clear();
         self.session_allow.clear();
         self.prechecked.clear();
+        self.follow = true;
         self.iterations = 0;
         self.awaiting = false;
         self.error = None;
@@ -826,6 +837,7 @@ fn load_session_from(base: &Path, cluster_id: &str, chat: &mut ChatState, id: &s
     chat.prechecks.clear();
     // A session's approval grants belong to that session; the loaded one starts clean.
     chat.session_allow.clear();
+    chat.follow = true;
     chat.iterations = 0;
     chat.awaiting = false;
     chat.error = None;
@@ -2309,11 +2321,10 @@ pub fn page(
         let mut transcript = ui.new_child(
             egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(own.min, own.max + egui::vec2(reach, 0.0))),
         );
-        egui::ScrollArea::vertical()
-            .id_salt(transcript_id)
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .max_height(height)
+                egui::ScrollArea::vertical()
+                    .id_salt(transcript_id)
+                    .auto_shrink([false, false])
+                    .max_height(height)
             .content_margin(egui::Margin {
                 right: reach as i8,
                 ..egui::Margin::ZERO
@@ -2346,6 +2357,7 @@ pub fn page(
                     todos,
                     expanded,
                     exploring,
+                    follow,
                     ..
                 } = &mut view.chat;
                 let mut render = Render {
@@ -2415,6 +2427,37 @@ pub fn page(
                         .as_ref()
                         .and_then(|scratch| reasoning_preview(&scratch.reasoning));
                     working_slot(ui, p, started, reasoning.as_deref());
+                }
+                // Bottom following, in our own hands rather than egui's stick_to_bottom: that
+                // one re-engages only when the offset equals the max offset exactly, so a
+                // sub-pixel content-height wobble at the bottom — fractional points-per-point
+                // rounding, a fractional wheel delta — un-sticks the view and it never comes
+                // back until the user scrolls again, which reads as the transcript bouncing up
+                // on its own. Wheeling up detaches; scrolling back near the bottom re-attaches;
+                // while attached every frame pins the view to the content's bottom.
+                let wheel_up = ui.input(|i| {
+                    i.smooth_scroll_delta.y > 0.0
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|pos| ui.clip_rect().contains(pos))
+                });
+                if wheel_up {
+                    *follow = false;
+                }
+                if !*follow && ui.min_rect().bottom() - ui.clip_rect().bottom() < 8.0 {
+                    *follow = true;
+                }
+                if *follow {
+                    ui.scroll_to_cursor(Some(Align::Max));
+                }
+                // The scroll probe the harness tests read: the viewport's top edge and the
+                // content height, one entry per frame, so a drift in either shows up as two
+                // consecutive samples that disagree.
+                {
+                    let mut probe = SCROLL_PROBE.lock().expect("scroll probe");
+                    if probe.len() < 10_000 {
+                        probe.push((ui.clip_rect().top(), ui.min_rect().height()));
+                    }
                 }
             });
         // The page moves on at its own width: a parent that sized itself to the child would grow

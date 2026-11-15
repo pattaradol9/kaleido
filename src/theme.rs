@@ -919,6 +919,10 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     // that swells to 10 points when the pointer comes near, which makes the content under it jump.
     style.spacing.scroll.bar_width = SCROLL_BAR_WIDTH;
     style.spacing.scroll.floating_width = SCROLL_BAR_WIDTH;
+    // Wheel and scroll-to targets apply instantly: egui's animated scrolling keeps chasing a
+    // target computed from stale offsets, which reads as the view drifting after the wheel
+    // stops — the chat transcript must land exactly where the wheeling left it.
+    style.scroll_animation = egui::style::ScrollAnimation::none();
     use egui::{FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),
