@@ -3740,15 +3740,18 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                         ui.label(RichText::new(&message.text).size(13.0).color(p.text));
                     });
             });
-            // On the last question, a quiet Edit action under the bubble: it goes back into the
-            // composer with the exchange dropped, for a rewritten send.
+            // On the last question, a quiet Edit action floating over the spacing below the
+            // bubble: it goes back into the composer with the exchange dropped, for a rewritten
+            // send. Nothing is reserved here — only the last answer, at the transcript's tail,
+            // pays for its row — so the gap between a question and its answer stays tight.
             let band = message_band(ui, top);
-            let visible = *idle && *last_user == Some(index);
+            let last = *last_user == Some(index);
             hover_action_row(
                 ui,
                 band,
                 egui::Id::new(("ai-chat-hover", index, text_key(&message.text))),
-                visible,
+                last && *idle,
+                false,
                 Align::Max,
                 |ui| {
                     if super::small_button(ui, "Edit", p).clicked() {
@@ -3817,14 +3820,17 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                 }
             });
             // On the last answer, quiet Copy and Retry actions under it: the transcript keeps
-            // its full text either way; retry re-sends the question above it.
+            // its full text either way; retry re-sends the question above it. Only this message
+            // reserves its row — older answers can never grow the bar, so their spacing stays
+            // untouched.
             let band = message_band(ui, top);
-            let visible = *idle && *last_assistant == Some(index);
+            let last = *last_assistant == Some(index);
             hover_action_row(
                 ui,
                 band,
                 egui::Id::new(("ai-chat-hover", index, text_key(&message.text))),
-                visible,
+                last && *idle,
+                last,
                 Align::Min,
                 |ui| {
                     if super::small_button(ui, "Copy", p).clicked() {
@@ -3967,32 +3973,49 @@ fn message_band(ui: &egui::Ui, top: f32) -> egui::Rect {
     )
 }
 
-/// The height held open under a message for its hover action bar, shown or not.
+/// The height held open under the last answer for its hover action bar, shown or not.
 const ACTION_ROW_RESERVED: f32 = 24.0;
+/// How tall the floating action row under the last question is, riding mostly on the spacing
+/// that already follows the bubble.
+const ACTION_ROW_OVERLAY: f32 = 20.0;
+/// How far the floating row rides up onto the bubble's own bottom edge.
+const ACTION_ROW_OVERLAP: f32 = 2.0;
 
-/// Reserves a constant-height action row under `band` and, while the pointer rests on the band
-/// or the row itself, draws `buttons` into that row (`Align::Max` puts them on the right, under
-/// a right-aligned bubble). The row's height is held whether or not the buttons show: a bar
-/// that only grew while hovered pushed the transcript down, dropped the pointer out of the
-/// band, hid itself again, and flickered for as long as it sat near the message's bottom edge.
+/// Draws the hover action bar under a message (`Align::Max` puts the buttons on the right, under
+/// a right-aligned bubble). With `reserve`, the row's height is held open in the flow whether or
+/// not the buttons show: a bar that only grew while hovered pushed the transcript down, dropped
+/// the pointer out of the band, hid itself again, and flickered for as long as it sat near the
+/// message's bottom edge. Reserving is only paid where a bar can actually appear — the last
+/// answer at the transcript's tail; everywhere else the bar floats over the spacing that already
+/// follows the message, so ordinary gaps between messages stay tight. The hover zone covers the
+/// bar too: a pointer resting on the buttons has not left the message.
 fn hover_action_row(
     ui: &mut egui::Ui,
     band: egui::Rect,
     id: egui::Id,
     visible: bool,
+    reserve: bool,
     align: Align,
     buttons: impl FnOnce(&mut egui::Ui),
 ) {
-    // The row belongs to the hover zone too: with the buttons up, a pointer resting on them
-    // must not count as having left the message.
+    let height = if reserve {
+        ACTION_ROW_RESERVED
+    } else {
+        ACTION_ROW_OVERLAY
+    };
     let row_rect = egui::Rect::from_min_size(
-        egui::pos2(band.left(), band.bottom()),
-        egui::vec2(band.width(), ACTION_ROW_RESERVED),
+        egui::pos2(
+            band.left(),
+            band.bottom() - if reserve { 0.0 } else { ACTION_ROW_OVERLAP },
+        ),
+        egui::vec2(band.width(), height),
     );
     let hovered = ui
         .interact(band.union(row_rect), id, egui::Sense::hover())
         .hovered();
-    ui.allocate_space(egui::vec2(band.width(), ACTION_ROW_RESERVED));
+    if reserve {
+        ui.allocate_space(egui::vec2(band.width(), ACTION_ROW_RESERVED));
+    }
     if visible && hovered {
         ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
             let layout = match align {
@@ -4001,6 +4024,8 @@ fn hover_action_row(
             };
             ui.with_layout(layout, |ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
+                // The buttons sit a step in from the band's edge, not flush against it.
+                ui.add_space(space::S);
                 buttons(ui);
             });
         });
