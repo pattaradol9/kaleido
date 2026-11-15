@@ -60,6 +60,24 @@ const MESSAGE_THUMB: f32 = 96.0;
 /// Width of the composer's model select.
 const MODEL_SELECT_WIDTH: f32 = 180.0;
 
+/// The width of the composer's popovers — the model menu and the context detail — shared so the
+/// two panels read as one column, ZCode's shape for both.
+const POPUP_WIDTH: f32 = 320.0;
+
+/// A popover's content width: [`POPUP_WIDTH`] less the popup frame's margin on each side. The
+/// frame's margin is `spacing.menu_margin`, which the theme sets to one [`space::S`].
+const POPUP_CONTENT: f32 = POPUP_WIDTH - 2.0 * space::S;
+
+/// One row's height in the composer's popovers, ZCode's menu rhythm.
+const POPUP_ROW: f32 = 28.0;
+
+/// The cap, in points, on the model list inside its popup: the catalog can run long, and the menu
+/// scrolls like ZCode's instead of growing past the screen.
+const POPUP_LIST_MAX: f32 = 320.0;
+
+/// A row of the context detail's section list, in points.
+const CONTEXT_ROW: f32 = 24.0;
+
 /// The cap, in points, on one table column: content wider than this is clipped, so one long
 /// name cannot stretch an answer's table across the whole transcript.
 const TABLE_COLUMN_MAX: f32 = 320.0;
@@ -3060,37 +3078,176 @@ fn model_select(ui: &mut egui::Ui, settings: &Settings, models: &[String], p: &P
             .on_hover_text("Model (change it in Preferences > AI)");
         return;
     }
-    super::select(ui, &effective, MODEL_SELECT_WIDTH, p, |ui| {
-        // The catalog can run long; the popup scrolls like ZCode's model menu instead of
-        // growing past the screen, and every row stays one truncated line.
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            if ui
-                .add(
-                    egui::Button::selectable(
-                        settings.ai_chat_model.is_none(),
-                        RichText::new(format!("Default ({default})")),
-                    )
-                    .truncate(),
-                )
-                .clicked()
-            {
+    let response = super::select_field(ui, &effective, MODEL_SELECT_WIDTH, false, p);
+    egui::Popup::menu(&response).width(POPUP_WIDTH).show(|ui| {
+        // The menu shrinks to its content, so the column is a floor set here: this popover and
+        // the context detail open at exactly the same width.
+        ui.set_min_width(POPUP_CONTENT);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // Where the catalog came from, and the way to change it, like ZCode's model menu header.
+        if popover_header(ui, settings.ai_provider, p) {
+            actions.push(Action::ShowPreferences);
+            ui.close();
+        }
+        popover_divider(ui, p);
+        ui.add_space(space::S);
+        ui.label(RichText::new("Models").size(12.0).color(p.muted));
+        ui.add_space(space::XS);
+        // The catalog can run long; the popup scrolls like ZCode's model menu instead of growing
+        // past the screen, and every row stays one truncated line.
+        egui::ScrollArea::vertical().max_height(POPUP_LIST_MAX).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let label = format!("Default ({default})");
+            if popover_row(ui, &label, false, settings.ai_chat_model.is_none(), p) {
                 actions.push(Action::SetChatModel(None));
                 ui.close();
             }
             for model in models {
                 let chosen = settings.ai_chat_model.as_deref() == Some(model.as_str());
-                if ui
-                    .add(
-                        egui::Button::selectable(chosen, RichText::new(model)).truncate(),
-                    )
-                    .clicked()
-                {
+                if popover_row(ui, model, model_takes_images(model), chosen, p) {
                     actions.push(Action::SetChatModel(Some(model.clone())));
                     ui.close();
                 }
             }
         });
+        ui.add_space(space::XS);
     });
+}
+/// A hairline across a composer popover, drawn as the one-point row it occupies.
+fn popover_divider(ui: &mut egui::Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+    );
+}
+
+/// The provider header of the model menu: its brand mark, name and a small "API" tag, with the
+/// chevron that says it leads somewhere. True when clicked.
+fn popover_header(ui: &mut egui::Ui, provider: Provider, p: &Palette) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(radius::M), p.hover());
+    }
+    let center_y = rect.center().y;
+    let icon = 16.0;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + space::S + icon / 2.0, center_y),
+        egui::Vec2::splat(icon),
+    );
+    // The brand mark is a texture, so it needs a Ui of its own at the header's left edge; the
+    // rest of the header is laid out by hand from the painter.
+    ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
+        glyph::provider(ui, provider, icon, p.text);
+    });
+    let painter = ui.painter();
+    let name = painter.layout_no_wrap(provider.name().to_owned(), egui::FontId::proportional(13.5), p.text);
+    let name_x = icon_rect.right() + space::S;
+    painter.galley(egui::pos2(name_x, center_y - name.size().y / 2.0), name.clone(), p.text);
+    // The "API" tag: providers here are all API endpoints, said quietly beside the name.
+    let tag = painter.layout_no_wrap("API".to_owned(), egui::FontId::proportional(9.5), p.muted);
+    let tag_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            name_x + name.size().x + space::S + tag.size().x / 2.0 + space::XXS,
+            center_y,
+        ),
+        egui::vec2(tag.size().x + 2.0 * space::XS, tag.size().y + 2.0 * space::XXS),
+    );
+    painter.rect_stroke(
+        tag_rect,
+        egui::CornerRadius::same((tag_rect.height() / 2.0) as u8),
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(tag_rect.center().x - tag.size().x / 2.0, center_y - tag.size().y / 2.0),
+        tag.clone(),
+        p.muted,
+    );
+    super::Icon::ChevronRight.paint(
+        painter,
+        egui::pos2(rect.right() - space::S - 5.0, center_y),
+        12.0,
+        p.muted,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, provider.name()));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// One model in the menu: the id on a single truncated line, its capability tag right after it,
+/// and a check on the current choice. True when clicked.
+fn popover_row(ui: &mut egui::Ui, model: &str, vision: bool, chosen: bool, p: &Palette) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), POPUP_ROW), egui::Sense::click());
+    // The chosen row is a neutral raised fill with its text at full strength, ZCode's treatment:
+    // the accent stays for actions, the check alone marks the choice.
+    if chosen {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(radius::M), p.tint(p.text, p.card, 0.09));
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(radius::M), p.tint(p.text, p.card, 0.05));
+    }
+    let painter = ui.painter();
+    let center_y = rect.center().y;
+    let mut right = rect.right() - space::S;
+    if chosen {
+        let check = 13.0;
+        super::Icon::Check.paint(painter, egui::pos2(right - check / 2.0, center_y), check, p.muted);
+        right -= check + space::XS;
+    }
+    let left = rect.left() + space::S;
+    // The tag follows the name on the same line, so it is measured first: the name takes what
+    // the tag leaves.
+    let tag = vision.then(|| painter.layout_no_wrap("Vision".to_owned(), egui::FontId::proportional(9.5), p.muted));
+    let tag_width = tag.as_ref().map_or(0.0, |tag| tag.size().x + 2.0 * space::S + space::S);
+    let galley = galley_truncated(
+        painter,
+        model,
+        egui::FontId::proportional(13.0),
+        p.text,
+        (right - left - tag_width).max(0.0),
+    );
+    painter.galley(
+        egui::pos2(left, center_y - galley.size().y / 2.0),
+        galley.clone(),
+        p.text,
+    );
+    if let Some(tag) = tag {
+        let height = tag.size().y + 2.0 * space::XXS;
+        let width = tag.size().x + 2.0 * space::S;
+        let tag_rect = egui::Rect::from_center_size(
+            egui::pos2(left + galley.size().x + space::S + width / 2.0, center_y),
+            egui::vec2(width, height),
+        );
+        painter.rect_stroke(
+            tag_rect,
+            egui::CornerRadius::same((height / 2.0) as u8),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(tag_rect.center().x - tag.size().x / 2.0, center_y - tag.size().y / 2.0),
+            tag.clone(),
+            p.muted,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, chosen, model));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Whether a model id names a family that takes images. Provider catalogs carry no capability
+/// flags, so this is a naming heuristic like every client's; an unknown id shows no tag rather
+/// than a claim the model may not honour.
+fn model_takes_images(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    const FAMILIES: [&str; 12] = [
+        "claude", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gemini", "gemma-3", "grok-4", "vision", "-vl", "llava",
+        "pixtral",
+    ];
+    FAMILIES.iter().any(|family| id.contains(family))
 }
 
 /// The Plan/Build/Yolo segmented switch on the composer, ZCode's mode control: one bordered
@@ -3180,8 +3337,7 @@ fn context_ring(
     let radius = 7.0;
     let stroke_width = 2.5;
     let size = radius * 2.0 + stroke_width;
-    let (rect, hover) =
-        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let (rect, hover) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let center = rect.center();
     let color = if fraction > COMPACT_THRESHOLD {
         p.warning
@@ -3197,11 +3353,8 @@ fn context_ring(
     // The empty track, then the progress arc from 12 o'clock clockwise. egui has no arc
     // primitive, so the sweep is drawn as short chord segments — at this radius they read as
     // one smooth ring.
-    ui.painter().circle_stroke(
-        center,
-        radius,
-        Stroke::new(stroke_width, p.tint(p.text, p.card, 0.10)),
-    );
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(stroke_width, p.tint(p.text, p.card, 0.10)));
     let steps = ((fraction * 32.0).ceil() as usize).max(1);
     let start = -std::f32::consts::FRAC_PI_2;
     let sweep = std::f32::consts::TAU * fraction;
@@ -3213,8 +3366,11 @@ fn context_ring(
         let to = center + radius * egui::vec2(a1.cos(), a1.sin());
         ui.painter().line_segment([from, to], Stroke::new(stroke_width, color));
     }
-    hover.on_hover_ui(|ui| {
-        ui.set_min_width(240.0);
+    egui::Tooltip::for_enabled(&hover).width(POPUP_WIDTH).show(|ui| {
+        // The same column as the model menu: this popover and that one open together at
+        // [`POPUP_WIDTH`], and both floors keep the frame from shrinking to its text.
+        ui.set_min_width(POPUP_CONTENT);
+        ui.spacing_mut().item_spacing.y = 0.0;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Context window").size(13.0).semibold().color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3231,45 +3387,50 @@ fn context_ring(
                 );
             });
         });
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
-        ui.painter().rect_filled(bar, egui::CornerRadius::same(3), p.tint(p.text, p.card, 0.10));
-        let filled = egui::Rect::from_min_size(
-            bar.min,
-            egui::vec2((bar.width() * fraction).max(1.0), bar.height()),
+        ui.add_space(space::S);
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(bar, egui::CornerRadius::same(3), p.tint(p.text, p.card, 0.10));
+        let filled = egui::Rect::from_min_size(bar.min, egui::vec2((bar.width() * fraction).max(3.0), bar.height()));
+        // The bar is the accent while all is well and the warning colour once compaction is
+        // in sight, matching the ring's own colour.
+        ui.painter().rect_filled(
+            filled,
+            egui::CornerRadius::same(3),
+            if fraction > COMPACT_THRESHOLD {
+                p.warning
+            } else {
+                p.accent
+            },
         );
-        ui.painter().rect_filled(filled, egui::CornerRadius::same(3), color);
-        ui.add_space(space::XS);
+        ui.add_space(space::S);
         match breakdown {
             Some(breakdown) => {
-                let total = (breakdown.system_tokens + breakdown.tools_tokens + breakdown.messages_tokens)
-                    .max(1);
-                let section = |ui: &mut egui::Ui, label: &str, tokens: u32| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).size(12.0).color(p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.1}%", tokens as f32 / total as f32 * 100.0))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(p.muted),
-                            );
-                            ui.label(RichText::new(k_tokens(tokens)).monospace().size(11.0).color(p.muted));
-                        });
-                    });
-                };
-                section(ui, "Messages", breakdown.messages_tokens);
-                section(ui, "System prompt", breakdown.system_tokens);
-                section(ui, "Tools", breakdown.tools_tokens);
+                let total = (breakdown.system_tokens + breakdown.tools_tokens + breakdown.messages_tokens).max(1);
+                // Largest first, like ZCode's list: the section that costs the most is the one
+                // worth acting on.
+                let mut sections = [
+                    ("Messages", breakdown.messages_tokens),
+                    ("System prompt", breakdown.system_tokens),
+                    ("Tools", breakdown.tools_tokens),
+                ];
+                sections.sort_by_key(|&(_, tokens)| std::cmp::Reverse(tokens));
+                for (label, tokens) in sections {
+                    context_section(ui, label, tokens as f32 / total as f32, p);
+                }
                 if used > 0 && cache_read_tokens > 0 {
                     let hit = (cache_read_tokens as f32 / used as f32 * 100.0).min(100.0);
+                    ui.add_space(space::XS);
+                    popover_divider(ui, p);
+                    ui.add_space(space::XS);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Cache hit rate").size(12.0).color(p.text));
+                        ui.label(RichText::new("Average cache hit rate").size(12.5).color(p.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{:.1}%", hit))
                                     .monospace()
-                                    .size(11.0)
-                                    .color(p.muted),
+                                    .size(11.5)
+                                    .color(p.text),
                             );
                         });
                     });
@@ -3290,6 +3451,35 @@ fn context_ring(
                 .color(p.muted),
         );
     });
+}
+
+/// One section of the context detail: a dot whose brightness tracks the section's share, the
+/// section's name, and its percentage right-aligned — ZCode's row for the same breakdown. The
+/// name stays muted and the number carries the weight, so a scan down the column finds the cost.
+fn context_section(ui: &mut egui::Ui, label: &str, share: f32, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CONTEXT_ROW), egui::Sense::hover());
+    let painter = ui.painter();
+    let center_y = rect.center().y;
+    painter.circle_filled(
+        egui::pos2(rect.left() + space::S + 3.0, center_y),
+        3.0,
+        p.accent.gamma_multiply(0.25 + 0.75 * share.clamp(0.0, 1.0)),
+    );
+    let name = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.5), p.muted);
+    painter.galley(
+        egui::pos2(rect.left() + 2.0 * space::S + 8.0, center_y - name.size().y / 2.0),
+        name,
+        p.muted,
+    );
+    let value = painter.layout_no_wrap(format!("{:.1}%", share * 100.0), egui::FontId::monospace(11.5), p.text);
+    painter.galley(
+        egui::pos2(
+            rect.right() - space::S - value.size().x,
+            center_y - value.size().y / 2.0,
+        ),
+        value,
+        p.text,
+    );
 }
 
 /// Stages one picked image file: read, capped, decoded, downscaled and encoded.
