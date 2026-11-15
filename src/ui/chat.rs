@@ -3743,18 +3743,19 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             // On the last question, a quiet Edit action under the bubble: it goes back into the
             // composer with the exchange dropped, for a rewritten send.
             let band = message_band(ui, top);
-            let hover = ui.interact(
+            let visible = *idle && *last_user == Some(index);
+            hover_action_row(
+                ui,
                 band,
                 egui::Id::new(("ai-chat-hover", index, text_key(&message.text))),
-                egui::Sense::hover(),
-            );
-            if hover.hovered() && *idle && *last_user == Some(index) {
-                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                visible,
+                Align::Max,
+                |ui| {
                     if super::small_button(ui, "Edit", p).clicked() {
                         asked.push(TranscriptAction::Edit(index));
                     }
-                });
-            }
+                },
+            );
         }
         Role::Assistant => {
             // The assistant's answer stays on the regular transcript surface — no card, no
@@ -3818,15 +3819,14 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             // On the last answer, quiet Copy and Retry actions under it: the transcript keeps
             // its full text either way; retry re-sends the question above it.
             let band = message_band(ui, top);
-            let hover = ui.interact(
+            let visible = *idle && *last_assistant == Some(index);
+            hover_action_row(
+                ui,
                 band,
                 egui::Id::new(("ai-chat-hover", index, text_key(&message.text))),
-                egui::Sense::hover(),
-            );
-            if hover.hovered() && *idle && *last_assistant == Some(index) {
-                ui.horizontal(|ui| {
-                    ui.add_space(space::S);
-                    ui.spacing_mut().item_spacing.x = space::S;
+                visible,
+                Align::Min,
+                |ui| {
                     if super::small_button(ui, "Copy", p).clicked() {
                         ui.ctx().copy_text(message.text.clone());
                     }
@@ -3835,8 +3835,8 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                     {
                         asked.push(TranscriptAction::Retry(user_index));
                     }
-                });
-            }
+                },
+            );
         }
         Role::Tool => {
             let Some(call) = &message.call else { return };
@@ -3965,6 +3965,46 @@ fn message_band(ui: &egui::Ui, top: f32) -> egui::Rect {
         egui::pos2(ui.min_rect().left(), top),
         egui::pos2(ui.min_rect().right(), ui.cursor().top()),
     )
+}
+
+/// The height held open under a message for its hover action bar, shown or not.
+const ACTION_ROW_RESERVED: f32 = 24.0;
+
+/// Reserves a constant-height action row under `band` and, while the pointer rests on the band
+/// or the row itself, draws `buttons` into that row (`Align::Max` puts them on the right, under
+/// a right-aligned bubble). The row's height is held whether or not the buttons show: a bar
+/// that only grew while hovered pushed the transcript down, dropped the pointer out of the
+/// band, hid itself again, and flickered for as long as it sat near the message's bottom edge.
+fn hover_action_row(
+    ui: &mut egui::Ui,
+    band: egui::Rect,
+    id: egui::Id,
+    visible: bool,
+    align: Align,
+    buttons: impl FnOnce(&mut egui::Ui),
+) {
+    // The row belongs to the hover zone too: with the buttons up, a pointer resting on them
+    // must not count as having left the message.
+    let row_rect = egui::Rect::from_min_size(
+        egui::pos2(band.left(), band.bottom()),
+        egui::vec2(band.width(), ACTION_ROW_RESERVED),
+    );
+    let hovered = ui
+        .interact(band.union(row_rect), id, egui::Sense::hover())
+        .hovered();
+    ui.allocate_space(egui::vec2(band.width(), ACTION_ROW_RESERVED));
+    if visible && hovered {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+            let layout = match align {
+                Align::Max => Layout::right_to_left(Align::Center),
+                _ => Layout::left_to_right(Align::Center),
+            };
+            ui.with_layout(layout, |ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                buttons(ui);
+            });
+        });
+    }
 }
 
 /// The height of one tool row's reserved chevron slot.
