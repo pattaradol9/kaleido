@@ -3749,7 +3749,6 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             hover_action_row(
                 ui,
                 band,
-                egui::Id::new(("ai-chat-hover", index, text_key(&message.text))),
                 last && *idle,
                 false,
                 Align::Max,
@@ -3828,7 +3827,6 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             hover_action_row(
                 ui,
                 band,
-                egui::Id::new(("ai-chat-hover", index, text_key(&message.text))),
                 last && *idle,
                 last,
                 Align::Min,
@@ -3992,7 +3990,6 @@ const ACTION_ROW_OVERLAP: f32 = 2.0;
 fn hover_action_row(
     ui: &mut egui::Ui,
     band: egui::Rect,
-    id: egui::Id,
     visible: bool,
     reserve: bool,
     align: Align,
@@ -4010,14 +4007,17 @@ fn hover_action_row(
         ),
         egui::vec2(band.width(), height),
     );
-    let hovered = ui
-        .interact(band.union(row_rect), id, egui::Sense::hover())
-        .hovered();
+    // The zone is hit-tested geometrically, not through [`egui::Ui::interact`]: the bar's own
+    // buttons are drawn on top of the zone, and egui only marks a hover-only widget hovered
+    // when it sits above the top-most interactive widget under the pointer (see egui's
+    // interaction snapshot). A pointer resting on a button would therefore drop the zone's
+    // hover, hide the bar, reveal it again under the pointer, and flicker forever.
+    let hovered = ui.rect_contains_pointer(band.union(row_rect));
     if reserve {
         ui.allocate_space(egui::vec2(band.width(), ACTION_ROW_RESERVED));
     }
     if visible && hovered {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+        let draw = |ui: &mut egui::Ui| {
             let layout = match align {
                 Align::Max => Layout::right_to_left(Align::Center),
                 _ => Layout::left_to_right(Align::Center),
@@ -4028,7 +4028,15 @@ fn hover_action_row(
                 ui.add_space(space::S);
                 buttons(ui);
             });
-        });
+        };
+        if reserve {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), draw);
+        } else {
+            // The floating bar borrows a child ui at its rect but never hands the child's
+            // bounds back to the parent's layout: its own appearance must not shift anything.
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(row_rect));
+            draw(&mut row);
+        }
     }
 }
 
