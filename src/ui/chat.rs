@@ -2306,21 +2306,8 @@ pub fn page(
                 ChatState::new_session(&view.entry.id.clone(), &mut view.chat);
             }
             history_button(ui, view, p);
-            // Sized to the small buttons' height, so the one-liner centers on the same band.
-            ui.add_sized(
-                [ui.available_width(), size::CONTROL_S],
-                egui::Label::new(
-                    RichText::new("Investigate with read-only tools; write actions need your approval.")
-                        .size(12.0)
-                        .color(p.muted),
-                )
-                .truncate(),
-            );
         });
     });
-    let line = ui.available_rect_before_wrap();
-    ui.painter()
-        .hline(line.x_range(), line.top() + 2.0, Stroke::new(1.0, p.border));
     ui.add_space(space::M);
 
     // The transcript: whatever room the composer card leaves below it. The reservation is what
@@ -2723,13 +2710,6 @@ pub fn page(
                 paste_image(&mut view.chat);
             }
 
-            // The context meter: the last turn's input tokens against the window's budget, so
-            // the auto-compaction the loop may run is never a surprise. Only with a reported
-            // token count, which the streaming providers send with every turn.
-            if view.chat.last_context_tokens > 0 {
-                context_meter(ui, view.chat.last_context_tokens, settings.ai_context_window, p);
-            }
-
             ui.horizontal(|ui| {
                 // Attach images from disk.
                 let attach = ui
@@ -2807,6 +2787,13 @@ pub fn page(
                         }
                     }
                     model_select(ui, settings, models, p, actions);
+                    // The context ring: the last turn's input tokens against the window's
+                    // budget, so the auto-compaction the loop may run is never a surprise. Only
+                    // with a reported token count, which the streaming providers send with
+                    // every turn.
+                    if view.chat.last_context_tokens > 0 {
+                        context_ring(ui, view.chat.last_context_tokens, settings.ai_context_window, p);
+                    }
                 });
             });
         });
@@ -3107,36 +3094,48 @@ fn mode_switch(ui: &mut egui::Ui, mode: ChatMode, p: &Palette, actions: &mut Vec
 }
 
 /// The context meter under the composer's field: a slim bar of the last turn's input tokens
-/// against the window's budget, with the fraction beside it in k units. Warns by color once the
-/// auto-compaction threshold is in sight.
-fn context_meter(ui: &mut egui::Ui, used: u32, window: u32, p: &Palette) {
+/// against the window's budget, as a small ring beside the model select. Warns by color once
+/// the auto-compaction threshold is in sight; the exact numbers live on the hover.
+fn context_ring(ui: &mut egui::Ui, used: u32, window: u32, p: &Palette) {
     if window == 0 {
         return;
     }
     let fraction = (used as f32 / window as f32).min(1.0);
-    let label = format!("{} / {}", k_tokens(used), k_tokens(window));
-    let label_width = ui
-        .painter()
-        .layout_no_wrap(label.clone(), egui::FontId::monospace(10.5), egui::Color32::WHITE)
-        .size()
-        .x;
-    let bar_width = (ui.available_width() - label_width - space::S).max(60.0);
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_width, 3.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(2), p.tint(p.text, p.card, 0.08));
-        let color = if fraction > COMPACT_THRESHOLD {
-            p.warning
-        } else {
-            p.muted
-        };
-        let filled = egui::Rect::from_min_size(rect.min, egui::vec2((rect.width() * fraction).max(1.0), rect.height()));
-        ui.painter().rect_filled(filled, egui::CornerRadius::same(2), color);
-        ui.label(RichText::new(label).monospace().size(10.5).color(p.muted))
-            .on_hover_text(
-                "Last turn's input tokens against the context window; the transcript is summarized past 85%.",
-            );
-    });
+    let radius = 7.0;
+    let stroke_width = 2.5;
+    let size = radius * 2.0 + stroke_width;
+    let (rect, hover) =
+        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let center = rect.center();
+    let color = if fraction > COMPACT_THRESHOLD {
+        p.warning
+    } else {
+        p.muted
+    };
+    // The empty track, then the progress arc from 12 o'clock clockwise. egui has no arc
+    // primitive, so the sweep is drawn as short chord segments — at this radius they read as
+    // one smooth ring.
+    ui.painter().circle_stroke(
+        center,
+        radius,
+        Stroke::new(stroke_width, p.tint(p.text, p.card, 0.10)),
+    );
+    let steps = ((fraction * 32.0).ceil() as usize).max(1);
+    let start = -std::f32::consts::FRAC_PI_2;
+    let sweep = std::f32::consts::TAU * fraction;
+    let step = sweep / steps as f32;
+    for i in 0..steps {
+        let a0 = start + step * i as f32;
+        let a1 = start + step * (i + 1) as f32;
+        let from = center + radius * egui::vec2(a0.cos(), a0.sin());
+        let to = center + radius * egui::vec2(a1.cos(), a1.sin());
+        ui.painter().line_segment([from, to], Stroke::new(stroke_width, color));
+    }
+    hover.on_hover_text(format!(
+        "{} / {} — Last turn's input tokens against the context window; the transcript is summarized past 85%.",
+        k_tokens(used),
+        k_tokens(window)
+    ));
 }
 
 /// Stages one picked image file: read, capped, decoded, downscaled and encoded.
