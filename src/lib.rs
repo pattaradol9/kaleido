@@ -16,6 +16,7 @@ pub mod settings;
 pub mod shell_env;
 pub mod task;
 pub mod term;
+pub mod thai;
 pub mod theme;
 pub mod tray;
 pub mod ui;

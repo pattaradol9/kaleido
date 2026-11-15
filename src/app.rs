@@ -16,6 +16,7 @@ use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::{ops, util};
 use crate::settings::Settings;
 use crate::task::Task;
+use crate::thai;
 use crate::theme::{self, Palette};
 use crate::ui;
 use crate::ui::dock::{Dock, DockKind};
@@ -2682,6 +2683,7 @@ impl eframe::App for App {
     // The window system swallows the button release of a move or a resize; see the function.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         ui::titlebar::release_after_grab(ctx, raw_input);
+        thai::fix_caret_in_raw_input(raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

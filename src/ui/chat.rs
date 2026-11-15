@@ -1695,7 +1695,9 @@ fn build_turns(messages: &[ChatMessage]) -> Vec<crate::ai::ChatTurn> {
             Role::User => {
                 flush(&mut turns, &mut batch, &mut prose, &mut carried);
                 turns.push(ChatTurn::User {
-                    text: message.text.clone(),
+                    // The composer holds the text the way HarfBuzz shapes it, so the caret lands
+                    // right; the model reads it as the user typed it (see `crate::thai`).
+                    text: crate::thai::compose(&message.text),
                     images: message.images.clone(),
                 });
             }
