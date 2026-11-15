@@ -112,8 +112,8 @@ fn the_real_session_rests_at_the_bottom_after_wheeling_down() {
         park_samples.len(),
         &park_samples[..park_samples.len().min(12)]
     );
-    let park_tops: Vec<f32> = park_samples.iter().map(|(top, _)| *top).collect();
-    let park_heights: Vec<f32> = park_samples.iter().map(|(_, height)| *height).collect();
+    let park_tops: Vec<f32> = park_samples.iter().map(|s| s.view_top).collect();
+    let park_heights: Vec<f32> = park_samples.iter().map(|s| s.content_height).collect();
     let stable_tops = park_tops.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
     let stable_heights = park_heights.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
     assert!(
@@ -168,8 +168,8 @@ fn the_real_session_rests_after_a_scrollbar_drag_to_the_bottom() {
         &park_samples[..park_samples.len().min(12)]
     );
 
-    let park_tops: Vec<f32> = park_samples.iter().map(|(top, _)| *top).collect();
-    let park_heights: Vec<f32> = park_samples.iter().map(|(_, height)| *height).collect();
+    let park_tops: Vec<f32> = park_samples.iter().map(|s| s.view_top).collect();
+    let park_heights: Vec<f32> = park_samples.iter().map(|s| s.content_height).collect();
     let stable_tops = park_tops.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
     let stable_heights = park_heights.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
     assert!(
@@ -208,7 +208,7 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
         h.step();
     };
     let view_top = |_h: &mut Harness<'_, App>| {
-        kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|(top, _)| *top)
+        kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|s| s.view_top)
     };
 
     // Wheel down to the bottom, so following attaches.
@@ -256,7 +256,7 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
         wheel_tick(&mut h, -70.0);
     }
     let bottom = view_top(&mut h);
-    let height = kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|(_, height)| *height);
+    let height = kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|s| s.content_height);
     eprintln!("after hard wheeling down: {bottom:?}, content height {height:?}");
     for _ in 0..30 {
         h.step();
@@ -312,8 +312,8 @@ fn dragging_the_transcript_content_does_not_glide_after_release() {
     eprintln!("after release (view_top, content_height): {after_release:?}");
     eprintln!("glide phase (view_top, content_height): {park_samples:?}");
 
-    let tops: Vec<f32> = park_samples.iter().map(|(top, _)| *top).collect();
-    let heights: Vec<f32> = park_samples.iter().map(|(_, height)| *height).collect();
+    let tops: Vec<f32> = park_samples.iter().map(|s| s.view_top).collect();
+    let heights: Vec<f32> = park_samples.iter().map(|s| s.content_height).collect();
     let stable_tops = tops.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
     let stable_heights = heights.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
     assert!(

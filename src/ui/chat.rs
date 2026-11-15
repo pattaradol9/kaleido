@@ -92,9 +92,26 @@ const TITLE_CAP: usize = 60;
 /// How many sessions the history dropdown lists.
 const MAX_SHOWN_SESSIONS: usize = 20;
 
-/// The scroll drift probe `(viewport top, content height)` per frame, recorded by [`page`] and
-/// read by the scroll harness tests; a transcript that rests put agrees with itself.
-pub static SCROLL_PROBE: std::sync::Mutex<Vec<(f32, f32)>> = std::sync::Mutex::new(Vec::new());
+/// One frame's scroll geometry, recorded by [`page`] for the scroll harness tests.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollProbe {
+    /// The viewport's top edge within the content.
+    pub view_top: f32,
+    /// The content's full height.
+    pub content_height: f32,
+    /// The viewport's height.
+    pub viewport_height: f32,
+    /// Whether the transcript pinned itself to the bottom this frame.
+    pub following: bool,
+}
+
+/// The scroll drift probe: one [`ScrollProbe`] per frame, read by the scroll harness tests. A
+/// transcript that rests put agrees with itself frame over frame.
+pub static SCROLL_PROBE: std::sync::Mutex<Vec<ScrollProbe>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the scroll probe spills its batches, for diagnosing a bounce on a real display from
+/// that display's own frame geometry.
+const SCROLL_LOG_PATH: &str = "/tmp/kaleido-scroll-probe.log";
 
 /// Width of the history dropdown.
 const HISTORY_WIDTH: f32 = 460.0;
@@ -364,6 +381,9 @@ pub struct ChatState {
     /// while attached every frame pins the view to the content's bottom, streaming growth
     /// included.
     pub follow: bool,
+    /// A downward wheel armed the bottom re-attach; it lands when the view reaches the clamped
+    /// bottom. Never persisted.
+    pub wheel_down_pending: bool,
     /// Call ids whose RBAC precheck has completed, memory only. A card approved after a live
     /// precheck carries its id here, while a restored card's id is absent — how
     /// [`dispatch_choices`] tells the two apart and re-runs the check fail-closed before a
@@ -420,6 +440,7 @@ impl Default for ChatState {
             prechecks: Vec::new(),
             session_allow: HashSet::new(),
             follow: false,
+            wheel_down_pending: false,
             prechecked: HashSet::new(),
             iterations: 0,
             awaiting: false,
@@ -463,6 +484,7 @@ impl ChatState {
         self.session_allow.clear();
         self.prechecked.clear();
         self.follow = false;
+        self.wheel_down_pending = false;
         self.iterations = 0;
         self.awaiting = false;
         self.error = None;
@@ -838,6 +860,7 @@ fn load_session_from(base: &Path, cluster_id: &str, chat: &mut ChatState, id: &s
     // A session's approval grants belong to that session; the loaded one starts clean.
     chat.session_allow.clear();
     chat.follow = false;
+    chat.wheel_down_pending = false;
     chat.iterations = 0;
     chat.awaiting = false;
     chat.error = None;
@@ -2358,6 +2381,7 @@ pub fn page(
                     expanded,
                     exploring,
                     follow,
+                    wheel_down_pending,
                     ..
                 } = &mut view.chat;
                 let mut render = Render {
@@ -2431,37 +2455,78 @@ pub fn page(
                 // Bottom following, in our own hands rather than egui's stick_to_bottom: that
                 // one re-engages only when the offset equals the max offset exactly, so a
                 // sub-pixel content-height wobble at the bottom — fractional points-per-point
-                // rounding, a fractional wheel delta — un-sticks the view and it never comes
-                // back until the user scrolls again, which reads as the transcript bouncing up
-                // on its own. Wheeling up detaches; scrolling back near the bottom re-attaches;
-                // while attached every frame pins the view to the content's bottom.
-                let wheel_up = ui.input(|i| {
-                    i.smooth_scroll_delta.y > 0.0
-                        && i.pointer
-                            .interact_pos()
-                            .is_some_and(|pos| ui.clip_rect().contains(pos))
+                // rounding — un-sticks the view and it never comes back until the user scrolls
+                // again, which read as the transcript bouncing up on its own. Wheeling up
+                // detaches; re-attaching is deliberately an event, never a position: a downward
+                // wheel arms the attach and it lands only once the wheel has actually reached
+                // the clamped bottom. Judging by position alone re-attached on the smallest
+                // downward tick while reading near the tail, and the pin then yanked the view
+                // back down — a snap trap that fought every small scroll around the end.
+                let in_transcript = ui.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| ui.clip_rect().contains(pos))
                 });
-                if wheel_up {
+                let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
+                if in_transcript && wheel_y > 0.0 {
                     *follow = false;
+                    *wheel_down_pending = false;
                 }
-                // Re-attach only once the view has actually reached the bottom: wheel deltas
-                // are clamped there, so continued downward wheeling lands exactly on it. A
-                // wider threshold re-attached on the first small downward tick while reading
-                // near the bottom, and the pin then yanked the view back down — a snap trap
-                // that fought every small scroll around the tail.
-                if !*follow && ui.min_rect().bottom() - ui.clip_rect().bottom() <= 1.0 {
+                if in_transcript && !*follow && wheel_y < 0.0 {
+                    *wheel_down_pending = true;
+                }
+                if *wheel_down_pending && ui.min_rect().bottom() - ui.clip_rect().bottom() <= 1.0 {
                     *follow = true;
+                    *wheel_down_pending = false;
                 }
                 if *follow {
                     ui.scroll_to_cursor(Some(Align::Max));
                 }
-                // The scroll probe the harness tests read: the viewport's top edge and the
-                // content height, one entry per frame, so a drift in either shows up as two
-                // consecutive samples that disagree.
+                // The scroll probe the harness tests read, spilled to a log file in batches so
+                // a bounce on a real display can be diagnosed from its own frame geometry.
                 {
                     let mut probe = SCROLL_PROBE.lock().expect("scroll probe");
                     if probe.len() < 10_000 {
-                        probe.push((ui.clip_rect().top(), ui.min_rect().height()));
+                        probe.push(ScrollProbe {
+                            view_top: ui.clip_rect().top(),
+                            content_height: ui.min_rect().height(),
+                            viewport_height: ui.clip_rect().height(),
+                            following: *follow,
+                        });
+                    }
+                    if probe.len() >= 1_200 {
+                        if let Ok(meta) = std::fs::metadata(SCROLL_LOG_PATH)
+                            && meta.len() > 8 * 1024 * 1024
+                        {
+                            probe.clear();
+                            return;
+                        }
+                        let millis = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or_default();
+                        let dump = probe
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "t={millis} view_top={:.2} content={:.2} viewport={:.2} following={}",
+                                    s.view_top,
+                                    s.content_height,
+                                    s.viewport_height,
+                                    s.following
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        probe.clear();
+                        let _ = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(SCROLL_LOG_PATH)
+                            .and_then(|mut file| {
+                                use std::io::Write as _;
+                                writeln!(file, "--- batch {millis} ---\n{dump}")
+                            });
                     }
                 }
             });
