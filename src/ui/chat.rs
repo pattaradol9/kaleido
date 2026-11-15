@@ -196,6 +196,21 @@ pub struct TurnUsage {
     pub input_tokens: u32,
     #[serde(default)]
     pub output_tokens: u32,
+    /// Prompt tokens served from the provider's cache, when it reports them — the context
+    /// ring's popup turns this into a cache-hit rate. Serde-defaulted: providers that report
+    /// no cache simply carry zero.
+    #[serde(default)]
+    pub cache_read_tokens: u32,
+}
+
+/// An estimated per-section account of what the last request carried, for the context ring's
+/// popup. Providers report only a total, so each section is measured as characters over four —
+/// close enough to rank the sections, never sold as exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    pub system_tokens: u32,
+    pub tools_tokens: u32,
+    pub messages_tokens: u32,
 }
 
 /// The scope of an approval click on a write tool's card.
@@ -348,6 +363,8 @@ pub struct ChatState {
     pub stopped: bool,
     /// The last assistant reply's token usage.
     pub turn_usage: Option<TurnUsage>,
+    /// The last request's per-section estimate, computed when the turn was sent.
+    pub context_breakdown: Option<ContextBreakdown>,
     /// Input tokens of the last completed turn — the best estimate of the next request's size,
     /// and what auto-compaction is measured against.
     pub last_context_tokens: u32,
@@ -430,6 +447,7 @@ impl Default for ChatState {
             streaming: None,
             stopped: false,
             turn_usage: None,
+            context_breakdown: None,
             last_context_tokens: 0,
             todos: Vec::new(),
             exploring: Vec::new(),
@@ -473,6 +491,7 @@ impl ChatState {
         self.streaming = None;
         self.stopped = false;
         self.turn_usage = None;
+        self.context_breakdown = None;
         self.last_context_tokens = 0;
         self.todos.clear();
         self.exploring.clear();
@@ -1527,6 +1546,35 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
 
     let turns = build_turns(&chat.messages);
     let tools = crate::ai::tools::registry();
+    // The context ring's popup: an honest estimate (characters over four) of what the request
+    // carried per section, since providers report only the total. Computed while the parts are
+    // at hand; the real total arrives with the turn's usage.
+    let tools_chars: usize = tools
+        .iter()
+        .map(|def| {
+            def.description.len()
+                + serde_json::to_string(&def.parameters).map(|text| text.len()).unwrap_or(0)
+        })
+        .sum();
+    let messages_chars: usize = turns
+        .iter()
+        .map(|turn| match turn {
+            crate::ai::ChatTurn::User { text, .. } => text.len(),
+            crate::ai::ChatTurn::Assistant { text, tool_calls } => {
+                text.len()
+                    + tool_calls
+                        .iter()
+                        .map(|call| call.arguments.to_string().len())
+                        .sum::<usize>()
+            }
+            crate::ai::ChatTurn::ToolResult { body, .. } => body.len(),
+        })
+        .sum();
+    chat.context_breakdown = Some(ContextBreakdown {
+        system_tokens: (system.len() as f32 / 4.0).ceil() as u32,
+        tools_tokens: (tools_chars as f32 / 4.0).ceil() as u32,
+        messages_tokens: (messages_chars as f32 / 4.0).ceil() as u32,
+    });
     let (provider, endpoint, model) = (inputs.provider, inputs.endpoint.clone(), inputs.model.clone());
     chat.turn_started = Some(Instant::now());
     if inputs.streaming {
@@ -1855,6 +1903,7 @@ fn commit_streamed(
     let usage = usage_raw.map(|usage| TurnUsage {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
     });
     if let Some(usage) = &usage {
         chat.turn_usage = Some(*usage);
@@ -2788,12 +2837,16 @@ pub fn page(
                     }
                     model_select(ui, settings, models, p, actions);
                     // The context ring: the last turn's input tokens against the window's
-                    // budget, so the auto-compaction the loop may run is never a surprise. Only
-                    // with a reported token count, which the streaming providers send with
-                    // every turn.
-                    if view.chat.last_context_tokens > 0 {
-                        context_ring(ui, view.chat.last_context_tokens, settings.ai_context_window, p);
-                    }
+                    // budget, so the auto-compaction the loop may run is never a surprise.
+                    // Always on the toolbar; the sections fill in with the first turn's report.
+                    context_ring(
+                        ui,
+                        view.chat.last_context_tokens,
+                        settings.ai_context_window,
+                        view.chat.context_breakdown,
+                        view.chat.turn_usage.map(|usage| usage.cache_read_tokens).unwrap_or(0),
+                        p,
+                    );
                 });
             });
         });
@@ -3096,11 +3149,19 @@ fn mode_switch(ui: &mut egui::Ui, mode: ChatMode, p: &Palette, actions: &mut Vec
 /// The context meter under the composer's field: a slim bar of the last turn's input tokens
 /// against the window's budget, as a small ring beside the model select. Warns by color once
 /// the auto-compaction threshold is in sight; the exact numbers live on the hover.
-fn context_ring(ui: &mut egui::Ui, used: u32, window: u32, p: &Palette) {
-    if window == 0 {
-        return;
-    }
-    let fraction = (used as f32 / window as f32).min(1.0);
+fn context_ring(
+    ui: &mut egui::Ui,
+    used: u32,
+    window: u32,
+    breakdown: Option<ContextBreakdown>,
+    cache_read_tokens: u32,
+    p: &Palette,
+) {
+    let fraction = if window > 0 {
+        (used as f32 / window as f32).min(1.0)
+    } else {
+        0.0
+    };
     let radius = 7.0;
     let stroke_width = 2.5;
     let size = radius * 2.0 + stroke_width;
@@ -3131,11 +3192,83 @@ fn context_ring(ui: &mut egui::Ui, used: u32, window: u32, p: &Palette) {
         let to = center + radius * egui::vec2(a1.cos(), a1.sin());
         ui.painter().line_segment([from, to], Stroke::new(stroke_width, color));
     }
-    hover.on_hover_text(format!(
-        "{} / {} — Last turn's input tokens against the context window; the transcript is summarized past 85%.",
-        k_tokens(used),
-        k_tokens(window)
-    ));
+    hover.on_hover_ui(|ui| {
+        ui.set_min_width(240.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Context window").size(13.0).semibold().color(p.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {} ({:.1}%)",
+                        k_tokens(used),
+                        k_tokens(window),
+                        fraction * 100.0
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(p.muted),
+                );
+            });
+        });
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), egui::Sense::hover());
+        ui.painter().rect_filled(bar, egui::CornerRadius::same(3), p.tint(p.text, p.card, 0.10));
+        let filled = egui::Rect::from_min_size(
+            bar.min,
+            egui::vec2((bar.width() * fraction).max(1.0), bar.height()),
+        );
+        ui.painter().rect_filled(filled, egui::CornerRadius::same(3), color);
+        ui.add_space(space::XS);
+        match breakdown {
+            Some(breakdown) => {
+                let total = (breakdown.system_tokens + breakdown.tools_tokens + breakdown.messages_tokens)
+                    .max(1);
+                let section = |ui: &mut egui::Ui, label: &str, tokens: u32| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).size(12.0).color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.1}%", tokens as f32 / total as f32 * 100.0))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.muted),
+                            );
+                            ui.label(RichText::new(k_tokens(tokens)).monospace().size(11.0).color(p.muted));
+                        });
+                    });
+                };
+                section(ui, "Messages", breakdown.messages_tokens);
+                section(ui, "System prompt", breakdown.system_tokens);
+                section(ui, "Tools", breakdown.tools_tokens);
+                if used > 0 && cache_read_tokens > 0 {
+                    let hit = (cache_read_tokens as f32 / used as f32 * 100.0).min(100.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cache hit rate").size(12.0).color(p.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.1}%", hit))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.muted),
+                            );
+                        });
+                    });
+                }
+            }
+            None => {
+                ui.label(
+                    RichText::new("The sections fill in once the first turn reports its context size.")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            }
+        }
+        ui.add_space(space::XS);
+        ui.label(
+            RichText::new("The transcript is summarized past 85%.")
+                .size(11.0)
+                .color(p.muted),
+        );
+    });
 }
 
 /// Stages one picked image file: read, capped, decoded, downscaled and encoded.
@@ -5440,7 +5573,8 @@ mod tests {
             chat.messages[0].usage,
             Some(TurnUsage {
                 input_tokens: 1_500,
-                output_tokens: 320
+                output_tokens: 320,
+                cache_read_tokens: 0
             })
         );
         assert_eq!(chat.messages[0].reasoning.as_deref(), Some("checked the pods"));
