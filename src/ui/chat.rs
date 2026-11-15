@@ -93,7 +93,7 @@ const TITLE_CAP: usize = 60;
 const MAX_SHOWN_SESSIONS: usize = 20;
 
 /// One frame's scroll geometry, recorded by [`page`] for the scroll harness tests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScrollProbe {
     /// The viewport's top edge within the content.
     pub view_top: f32,
@@ -103,6 +103,8 @@ pub struct ScrollProbe {
     pub viewport_height: f32,
     /// Whether the transcript pinned itself to the bottom this frame.
     pub following: bool,
+    /// Each message's start offset within the content, in render order.
+    pub message_tops: Vec<f32>,
 }
 
 /// The scroll drift probe: one [`ScrollProbe`] per frame, read by the scroll harness tests. A
@@ -2402,9 +2404,12 @@ pub fn page(
                     clicked: &mut clicked,
                     asked: &mut asked,
                 };
+                let mut message_tops = Vec::with_capacity(messages.len() + 1);
                 for (index, message) in messages.iter().enumerate() {
+                    message_tops.push(ui.cursor().top());
                     render_message(ui, index, message, &mut render);
                 }
+                message_tops.push(ui.cursor().top());
                 // The turn in flight, shown where its answer will land: the streamed text as it
                 // arrives, then the partial tool calls, then the working slot.
                 if let Some(scratch) = streaming.as_mut()
@@ -2419,8 +2424,8 @@ pub fn page(
                             // An unfinished answer's last code fence is still open; closing it
                             // keeps the viewer from swallowing the tail as one raw block.
                             let text = close_fences(&scratch.text);
-                            for (index, block) in split_blocks(&text).into_iter().enumerate() {
-                                match block {
+                            for block in split_blocks(&text) {
+                                render_block_segment(ui, |ui| match block {
                                     // The scratch cache serves the whole preview: the text
                                     // changes every frame, so per-text entries in the
                                     // persistent `caches` would grow without bound and never
@@ -2433,9 +2438,9 @@ pub fn page(
                                         );
                                     }
                                     Block::Table(table) => {
-                                        render_chat_table(ui, &table, egui::Id::new(("ai-chat-table", key, index)), p);
+                                        render_chat_table(ui, &table, p);
                                     }
-                                }
+                                });
                             }
                         });
                     });
@@ -2492,6 +2497,7 @@ pub fn page(
                             content_height: ui.min_rect().height(),
                             viewport_height: ui.clip_rect().height(),
                             following: *follow,
+                            message_tops: message_tops.clone(),
                         });
                     }
                     if probe.len() >= 1_200 {
@@ -3621,9 +3627,33 @@ fn parse_aligns(line: &str) -> Option<Vec<Align>> {
 /// measured from the cells themselves — one line of text per cell, capped at [`TABLE_COLUMN_MAX`]
 /// and scaled down to fit the transcript — so the table hugs its content instead of negotiating
 /// widths through a sizing pass. Rows grow when a capped column wraps its text.
-fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, id: egui::Id, p: &Palette) {
-    use egui_extras::{Column, TableBuilder};
+/// Renders one markdown block in its own full-width vertical segment. egui rounds widget
+/// positions to physical pixels, and at a fractional points-per-point the rounding of a wrap
+/// layout's cursor — which decides how much width the next element gets — moves with the scroll
+/// offset. A block laid out in such a leftover row gets a different width, and with it a
+/// different height, from one frame to the next, and the whole transcript below it jumps by
+/// that block's height. A dedicated full-width segment pins every block's width, so its height
+/// depends only on its content.
+fn render_block_segment(ui: &mut egui::Ui, render: impl FnOnce(&mut egui::Ui)) {
+    let top = ui.cursor().top();
+    let left = ui.cursor().left();
+    let width = ui.available_width();
+    // The child's bounds must reach past the viewport, unbounded below: the content ui's own
+    // max_rect only extends to what the previous frame measured, and it moves with the scroll
+    // offset — a block rendered beyond that moving bound would get a degenerate rect, measure
+    // near-zero, and the transcript's height would collapse and recover frame by frame.
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(left, top),
+        egui::pos2(left + width, f32::INFINITY),
+    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    render(&mut child);
+    // The parent moves on by the block's real height, taken from the child's own bounds, so
+    // the content's measured height always includes every block, every frame.
+    ui.advance_cursor_after_rect(child.min_rect());
+}
 
+fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, p: &Palette) {
     // The ideal one-line width of each column, padding included.
     let measured: Vec<f32> = (0..table.header.len())
         .map(|index| {
@@ -3640,12 +3670,14 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, id: egui::Id, p: 
     // Fit to content, but never wider than the cap: when the measured columns still exceed the
     // room the table has, they give up width evenly and their text wraps.
     let available = ui.available_width().min(TABLE_MAX_WIDTH);
-    let total: f32 = measured.iter().sum();
-    let widths: Vec<f32> = if total > available {
-        let scale = available / total;
-        measured.iter().map(|w| (w * scale).max(48.0)).collect()
-    } else {
-        measured
+    let widths: Vec<f32> = {
+        let total: f32 = measured.iter().sum();
+        if total > available {
+            let scale = available / total;
+            measured.iter().map(|w| (w * scale).max(48.0)).collect()
+        } else {
+            measured
+        }
     };
 
     // Row heights from the wrapped text, so a capped column grows its row instead of clipping.
@@ -3680,38 +3712,55 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, id: egui::Id, p: 
         .inner_margin(margin_xy(space::S, space::XS))
         .show(ui, |ui| {
             ui.set_max_width(available);
-            let mut builder = TableBuilder::new(ui)
-                .id_salt(id)
-                .vscroll(false)
-                .striped(false)
-                .auto_shrink([true, true])
-                .cell_layout(egui::Layout::left_to_right(Align::Center));
+            // The rows are laid out by hand — every cell in an exact-size child of known bounds
+            // — rather than by egui_extras' TableBuilder. That one skips rows outside the
+            // visible clip range even with virtual scrolling off, so a table inside the
+            // transcript's own scroll area would allocate only its visible rows, and the
+            // transcript's measured height would collapse and recover as the table crossed the
+            // viewport edge — which the scroll position then rode like a spring.
+            let spacing_x = ui.spacing().item_spacing.x;
+            let spacing_y = ui.spacing().item_spacing.y;
+            let left = ui.cursor().left();
+            let top = ui.cursor().top();
+            let mut offsets: Vec<f32> = Vec::with_capacity(widths.len());
+            let mut x = 0.0;
             for width in &widths {
-                builder = builder.column(Column::exact(*width));
+                offsets.push(x);
+                x += width + spacing_x;
             }
-            builder
-                .header(24.0, |mut header| {
-                    for (index, cell) in table.header.iter().enumerate() {
-                        let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
-                        header.col(|ui| {
-                            chat_table_cell(ui, cell, align, true, p);
-                            // The hairline under the header, drawn per cell so it spans the
-                            // whole table however wide its columns ended up.
-                            let rect = ui.max_rect();
-                            ui.painter()
-                                .hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, p.border));
-                        });
-                    }
-                })
-                .body(|body| {
-                    body.heterogeneous_rows(row_heights.into_iter(), |mut row| {
-                        let cells = &table.rows[row.index()];
-                        for (index, cell) in cells.iter().enumerate() {
-                            let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
-                            row.col(|ui| chat_table_cell(ui, cell, align, false, p));
-                        }
-                    });
-                });
+            let row_width = (x - spacing_x).max(available);
+
+            let row = |ui: &mut egui::Ui, top: f32, cells: &[String], height: f32, header: bool| {
+                for (index, cell) in cells.iter().enumerate() {
+                    let width = widths.get(index).copied().unwrap_or(120.0);
+                    let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
+                    let cell_rect = egui::Rect::from_min_size(
+                        egui::pos2(left + offsets[index], top),
+                        egui::vec2(width, height),
+                    );
+                    let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
+                    chat_table_cell(&mut cell_ui, cell, align, header, p);
+                }
+                ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+                    egui::pos2(left, top),
+                    egui::vec2(row_width, height),
+                ));
+            };
+
+            row(ui, top, &table.header, 24.0, true);
+            // The hairline under the header, spanning the whole table.
+            ui.painter()
+                .hline(left..=left + row_width, top + 24.0 - 1.0, Stroke::new(1.0, p.border));
+            let mut y = top + 24.0;
+            for (row_index, cells) in table.rows.iter().enumerate() {
+                let height = row_heights[row_index];
+                row(ui, y, cells, height, false);
+                y += height + spacing_y;
+            }
+            ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+                egui::pos2(left, top),
+                egui::vec2(row_width, y - top - spacing_y),
+            ));
         });
     ui.add_space(space::XXS);
 }
@@ -3902,7 +3951,19 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                     // Pipe tables are pulled out of the markdown and rendered by [`render_chat_table`]
                     // in the app's own table style; the viewer gets the prose between them.
                     for (index, block) in split_blocks(&message.text).into_iter().enumerate() {
-                        match block {
+                        if std::env::var("KALEIDO_MSG_DEBUG").as_deref() == Ok("1")
+                            && message.text.contains("busiest")
+                        {
+                            eprintln!(
+                                "A1 block {index} {:?} text_len={}",
+                                std::mem::discriminant(&block),
+                                match &block {
+                                    Block::Text(t) => t.len(),
+                                    Block::Table(t) => t.rows.len(),
+                                }
+                            );
+                        }
+                        render_block_segment(ui, |ui| match block {
                             Block::Text(text) => {
                                 // The cache is keyed by the block, not its index alone, so a
                                 // trimmed or reloaded transcript can never bind a layout to the
@@ -3917,9 +3978,9 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                                 );
                             }
                             Block::Table(table) => {
-                                render_chat_table(ui, &table, egui::Id::new(("ai-chat-table", key, index)), p);
+                                render_chat_table(ui, &table, p);
                             }
-                        }
+                        });
                     }
                 });
                 // The usage footer: what the turn cost, in the smallest type on the page.
