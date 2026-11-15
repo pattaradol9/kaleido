@@ -318,12 +318,29 @@ fn sidebar_click_opens_a_page() {
 }
 
 #[test]
-fn sidebar_click_opens_the_assistant() {
+fn hotbar_button_opens_the_assistant() {
     let mut h = harness(1440.0, 900.0);
-    // The breadcrumb and the page header also say Assistant, so go by the nav row's role.
-    h.get_by_role_and_label(Role::Button, "AI Assistant").click();
+    // The hotbar button labels itself with its shortcut, so the page's plain "AI Assistant"
+    // breadcrumb cannot match it.
+    h.get_by_label_contains("AI Assistant (").click();
     settle(&mut h);
     assert_eq!(page(&h), Page::Chat);
+}
+
+/// The hotbar's assistant button sits right above the command palette.
+#[test]
+fn hotbar_assistant_sits_above_the_command_palette() {
+    let h = harness(1440.0, 900.0);
+    let assistant = h.get_by_label_contains("AI Assistant (").rect();
+    let command = h.get_by_label_contains("Command palette").rect();
+    assert!(
+        assistant.bottom() < command.top(),
+        "the assistant must sit above the command palette"
+    );
+    assert!(
+        (assistant.center().x - command.center().x).abs() < 1.0,
+        "both sit in the hotbar's column"
+    );
 }
 
 /// The header row: the Clear and History buttons sit vertically centered on the title, History
@@ -334,8 +351,8 @@ fn the_chat_header_buttons_sit_centered_beside_the_title() {
     go(&mut h, Page::Chat);
     let clear = h.get_by_label("Clear").rect();
     let history = h.get_by_label("Chat history").rect();
-    // Three nodes carry "AI Assistant": the sidebar's nav button, the page's breadcrumb and the
-    // header's title. The title is the one that sits on the buttons' row.
+    // Two nodes carry "AI Assistant": the page's breadcrumb and the header's title. The title is
+    // the one that sits on the buttons' row.
     let title = h
         .get_all_by_label("AI Assistant")
         .filter(|node| node.accesskit_node().role() != Role::Button)
@@ -395,7 +412,7 @@ fn columns_give_way_in_narrow_windows() {
 #[test]
 fn sidebar_keeps_its_width() {
     let mut h = harness(1440.0, 900.0);
-    let width = |h: &Harness<'_, App>| h.get_by_role_and_label(Role::Button, "AI Assistant").rect().width();
+    let width = |h: &Harness<'_, App>| h.get_by_label("Custom Resources").rect().width();
     let before = width(&h);
     for _ in 0..30 {
         h.step();

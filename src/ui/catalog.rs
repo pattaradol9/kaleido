@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 use super::{margin_xy, radius, space};
 
 use crate::app::{Action, App, ConnState, Screen};
+use crate::k8s::kinds::Page;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::catalog::ClusterEntry;
@@ -92,7 +93,7 @@ pub fn avatar_in(
 }
 
 /// The hotbar on the far left: the logo (to the catalog), pinned and connected clusters, and the
-/// command palette and preferences at the bottom.
+/// assistant, command palette and preferences at the bottom.
 pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let p = app.palette;
     egui::Panel::left("hotbar")
@@ -153,6 +154,20 @@ pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 .clicked()
                 {
                     actions.push(Action::CommandPalette);
+                }
+                let chat_keys = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+J" };
+                let in_chat = matches!(&app.screen, Screen::Cluster(id)
+                    if app.clusters.get(id).is_some_and(|v| v.page == Page::Chat));
+                if super::hotbar_button(
+                    ui,
+                    super::Icon::Sparkle,
+                    in_chat,
+                    &format!("AI Assistant ({chat_keys})"),
+                    &p,
+                )
+                .clicked()
+                {
+                    actions.push(Action::OpenChat);
                 }
             });
         });
