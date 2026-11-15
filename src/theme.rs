@@ -923,6 +923,9 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     // target computed from stale offsets, which reads as the view drifting after the wheel
     // stops — the chat transcript must land exactly where the wheeling left it.
     style.scroll_animation = egui::style::ScrollAnimation::none();
+    // Hover popups open on the first hovered frame: the half-second default reads as the popup
+    // ignoring the pointer, and the context ring is meant to be glanced at.
+    style.interaction.tooltip_delay = 0.0;
     use egui::{FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),

@@ -3061,20 +3061,35 @@ fn model_select(ui: &mut egui::Ui, settings: &Settings, models: &[String], p: &P
         return;
     }
     super::select(ui, &effective, MODEL_SELECT_WIDTH, p, |ui| {
-        if ui
-            .selectable_label(settings.ai_chat_model.is_none(), format!("Default ({default})"))
-            .clicked()
-        {
-            actions.push(Action::SetChatModel(None));
-            ui.close();
-        }
-        for model in models {
-            let chosen = settings.ai_chat_model.as_deref() == Some(model.as_str());
-            if ui.selectable_label(chosen, model).clicked() {
-                actions.push(Action::SetChatModel(Some(model.clone())));
+        // The catalog can run long; the popup scrolls like ZCode's model menu instead of
+        // growing past the screen, and every row stays one truncated line.
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            if ui
+                .add(
+                    egui::Button::selectable(
+                        settings.ai_chat_model.is_none(),
+                        RichText::new(format!("Default ({default})")),
+                    )
+                    .truncate(),
+                )
+                .clicked()
+            {
+                actions.push(Action::SetChatModel(None));
                 ui.close();
             }
-        }
+            for model in models {
+                let chosen = settings.ai_chat_model.as_deref() == Some(model.as_str());
+                if ui
+                    .add(
+                        egui::Button::selectable(chosen, RichText::new(model)).truncate(),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::SetChatModel(Some(model.clone())));
+                    ui.close();
+                }
+            }
+        });
     });
 }
 
@@ -3173,6 +3188,12 @@ fn context_ring(
     } else {
         p.muted
     };
+    // The ring's own hover backing: the pointer is on a button-sized target, and it should say
+    // so before the popup opens.
+    if hover.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(radius::S), p.hover());
+    }
     // The empty track, then the progress arc from 12 o'clock clockwise. egui has no arc
     // primitive, so the sweep is drawn as short chord segments — at this radius they read as
     // one smooth ring.
