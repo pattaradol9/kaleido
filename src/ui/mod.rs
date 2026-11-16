@@ -469,6 +469,22 @@ pub fn tag(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui::
     response
 }
 
+/// The rule under a table cell, drawn in the gap between rows and snapped to a pixel center.
+/// Each cell clips its painting to its own rectangle and `Painter::with_clip_rect` can only
+/// narrow that, so a line on the cell's bottom edge was cut off on rows whose fractional position
+/// put it outside the clip. The line goes through the layer's own painter, bound only by the
+/// table's clip (`clip`), instead.
+fn row_rule(ui: &egui::Ui, clip: egui::Rect, gap: egui::Vec2, stroke: Stroke) {
+    let r = ui.max_rect().expand2(gap);
+    let y = ui
+        .painter()
+        .round_to_pixel_center(r.bottom() + 0.5 * ui.spacing().item_spacing.y);
+    ui.ctx()
+        .layer_painter(ui.layer_id())
+        .with_clip_rect(clip)
+        .hline(r.x_range(), y, stroke);
+}
+
 /// A compact, full-width table for cards and the details drawer: an uppercase header and
 /// hairlines between rows, without a scroll area of its own. Each header pairs a title with a
 /// width; `None` takes the width the others leave. `cell(ui, row, column)` fills one cell.
@@ -495,6 +511,7 @@ pub fn data_table_with_selection(
     use egui_extras::{Column, TableBuilder};
     let gap = egui::vec2(space::XS, 0.0);
     let hairline = Stroke::new(1.0, p.border.gamma_multiply(0.7));
+    let clip = ui.clip_rect();
     ui.scope(|ui| {
         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::NONE;
         // Shrink the fixed columns so the table fits beside a side panel instead of overflowing it.
@@ -522,8 +539,7 @@ pub fn data_table_with_selection(
             .header(28.0, |mut header| {
                 for (index, (title, _)) in headers.iter().enumerate() {
                     header.col(|ui| {
-                        let r = ui.max_rect().expand2(gap);
-                        ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.border));
+                        row_rule(ui, clip, gap, Stroke::new(1.0, p.border));
                         if index == 0
                             && let Some(checked) = select_all.as_deref_mut()
                         {
@@ -546,8 +562,7 @@ pub fn data_table_with_selection(
                     for column in 0..headers.len() {
                         row.col(|ui| {
                             if index + 1 != rows {
-                                let r = ui.max_rect().expand2(gap);
-                                ui.painter().hline(r.x_range(), r.bottom(), hairline);
+                                row_rule(ui, clip, gap, hairline);
                             }
                             cell(ui, index, column);
                         });
