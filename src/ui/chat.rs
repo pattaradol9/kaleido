@@ -58,7 +58,7 @@ const ATTACH_THUMB: f32 = 64.0;
 const MESSAGE_THUMB: f32 = 96.0;
 
 /// Width of the composer's model select.
-const MODEL_SELECT_WIDTH: f32 = 240.0;
+const MODEL_SELECT_WIDTH: f32 = 300.0;
 
 /// Equal hit targets for the history, new-chat and clear actions in the Chat header.
 const HEADER_ACTION_WIDTH: f32 = 56.0;
@@ -2382,17 +2382,10 @@ pub fn page(
         ui.spacing_mut().item_spacing.x = space::S;
         super::glyph::show(ui, super::Icon::Sparkle, 16.0, p.accent);
         ui.label(RichText::new("AI Assistant").size(15.0).semibold().color(p.text));
-        let context_label = format!("Context: {}", view.entry.context);
-        let context_width = (ui.available_width() - 3.0 * (HEADER_ACTION_WIDTH + space::S) - 150.0).clamp(80.0, 300.0);
-        ui.add_sized(
-            egui::vec2(context_width, size::CONTROL),
-            egui::Label::new(RichText::new(context_label).size(11.5).color(p.muted)).truncate(),
-        )
-        .on_hover_text(format!("Connected to Kubernetes context: {}", view.entry.context));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_height(size::CONTROL);
             if ui
-                .add(super::Button::new("Clear", p).small().min_width(HEADER_ACTION_WIDTH))
+                .add(super::Button::new("Clear", p).min_width(HEADER_ACTION_WIDTH))
                 .clicked()
             {
                 view.chat.clear();
@@ -2400,7 +2393,6 @@ pub fn page(
             let new_chat = ui
                 .add(
                     super::Button::new("", p)
-                        .small()
                         .icon(super::Icon::Plus)
                         .name("New chat")
                         .min_width(HEADER_ACTION_WIDTH),
@@ -2410,6 +2402,11 @@ pub fn page(
                 ChatState::new_session(&view.entry.id.clone(), &mut view.chat);
             }
             history_button(ui, view, p);
+            // Which cluster context the assistant is on, as a badge set a little off the buttons
+            // it sits beside. The badge shortens itself when the window is narrow.
+            ui.add_space(space::S);
+            super::pill(ui, &format!("Context: {}", view.entry.context), p.ok, p)
+                .on_hover_text(format!("Connected to Kubernetes context: {}", view.entry.context));
         });
     });
     ui.add_space(space::M);
@@ -2773,11 +2770,11 @@ pub fn page(
                 );
             }
 
-            // The text field, one row tall until it grows to about five rows, then it scrolls.
+            // The text field, two rows tall until it grows to about eight rows, then it scrolls.
             let row = ui.text_style_height(&egui::TextStyle::Body);
             let edit = egui::ScrollArea::vertical()
                 .id_salt(egui::Id::new(("ai-chat-edit-scroll", view.entry.id.as_str())))
-                .max_height(row * 5.0)
+                .max_height(row * 8.0)
                 .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut view.chat.input)
@@ -2785,7 +2782,7 @@ pub fn page(
                             .id(input_id)
                             .frame(egui::Frame::NONE)
                             .desired_width(ui.available_width())
-                            .desired_rows(1),
+                            .desired_rows(2),
                     )
                 })
                 .inner;
@@ -2883,12 +2880,15 @@ pub fn page(
                     // The context ring: the last turn's input tokens against the window's
                     // budget, so the auto-compaction the loop may run is never a surprise.
                     // Always on the toolbar; the sections fill in with the first turn's report.
+                    let can_compact = !busy(&view.chat) && !view.chat.messages.is_empty();
                     context_ring(
                         ui,
                         view.chat.last_context_tokens,
                         settings.ai_context_window,
                         view.chat.context_breakdown,
                         view.chat.turn_usage.map(|usage| usage.cache_read_tokens).unwrap_or(0),
+                        can_compact,
+                        &mut view.chat.want_compact,
                         p,
                     );
                 });
@@ -2931,7 +2931,6 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
     let response = ui
         .add(
             super::Button::new("", p)
-                .small()
                 .icon(super::Icon::History)
                 .name("Chat history")
                 .min_width(HEADER_ACTION_WIDTH),
@@ -2979,13 +2978,6 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             ChatState::new_session(&cluster_id, &mut view.chat);
             ui.close();
             return;
-        }
-        // Manual compaction: summarize the transcript now instead of waiting for the token
-        // ceiling. The loop picks the flag up on the same idle gate as the automatic trigger.
-        ui.add_space(space::XS);
-        if super::small_button(ui, "Compact context", p).clicked() {
-            view.chat.want_compact = true;
-            ui.close();
         }
         ui.add_space(space::XS);
         ui.separator();
@@ -3358,6 +3350,8 @@ fn context_ring(
     window: u32,
     breakdown: Option<ContextBreakdown>,
     cache_read_tokens: u32,
+    can_compact: bool,
+    compact: &mut bool,
     p: &Palette,
 ) {
     let fraction = if window > 0 {
@@ -3367,8 +3361,7 @@ fn context_ring(
     };
     let radius = 7.0;
     let stroke_width = 2.5;
-    let size = radius * 2.0 + stroke_width;
-    let (rect, hover) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let (rect, hover) = ui.allocate_exact_size(egui::vec2(size::CONTROL, size::CONTROL), egui::Sense::hover());
     let center = rect.center();
     let color = if fraction > COMPACT_THRESHOLD {
         p.warning
@@ -3397,10 +3390,23 @@ fn context_ring(
         let to = center + radius * egui::vec2(a1.cos(), a1.sin());
         ui.painter().line_segment([from, to], Stroke::new(stroke_width, color));
     }
-    egui::Tooltip::for_widget(&hover)
+    // The popup holds a button, so it must stay open while the pointer travels from the ring to
+    // it: the ring, the popup and the gap between them count as one hover target. After a click
+    // on the button it stays shut until the pointer has left that target.
+    let ctx = ui.ctx().clone();
+    let rect_id = hover.id.with("popup-rect");
+    let dismissed_id = hover.id.with("popup-dismissed");
+    let last_rect: Option<egui::Rect> = ctx.data(|d| d.get_temp(rect_id));
+    let near = match (ctx.pointer_hover_pos(), last_rect) {
+        (Some(pos), Some(rect)) => hover.rect.union(rect).expand(2.0).contains(pos),
+        _ => false,
+    };
+    let inside = hover.hovered() || near;
+    let mut dismissed = inside && ctx.data(|d| d.get_temp::<bool>(dismissed_id)).unwrap_or(false);
+    let shown = egui::Tooltip::for_widget(&hover)
         .width(POPUP_WIDTH)
         .popup
-        .open(hover.hovered())
+        .open(inside && !dismissed)
         .show(|ui| {
             // The same column as the model menu: this popover and that one open together at
             // [`POPUP_WIDTH`], and both floors keep the frame from shrinking to its text.
@@ -3486,7 +3492,31 @@ fn context_ring(
                     .size(11.0)
                     .color(p.muted),
             );
+            // Summarize the transcript now instead of waiting for the ceiling. The loop picks the
+            // flag up on the same idle gate as the automatic trigger.
+            ui.add_space(space::S);
+            popover_divider(ui, p);
+            ui.add_space(space::S);
+            ui.add_enabled(
+                can_compact,
+                super::Button::new("Compact context", p)
+                    .small()
+                    .min_width(ui.available_width()),
+            )
+            .on_disabled_hover_text("Nothing to compact while the assistant is busy or the chat is empty")
+            .clicked()
         });
+    match shown {
+        Some(popup) => {
+            ctx.data_mut(|d| d.insert_temp(rect_id, popup.response.rect));
+            if popup.inner {
+                *compact = true;
+                dismissed = true;
+            }
+        }
+        None => ctx.data_mut(|d| d.remove::<egui::Rect>(rect_id)),
+    }
+    ctx.data_mut(|d| d.insert_temp(dismissed_id, dismissed));
 }
 
 /// One section of the context detail: a dot whose brightness tracks the section's share, the
