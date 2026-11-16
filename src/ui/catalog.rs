@@ -155,19 +155,23 @@ pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::CommandPalette);
                 }
-                let chat_keys = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+J" };
-                let in_chat = matches!(&app.screen, Screen::Cluster(id)
-                    if app.clusters.get(id).is_some_and(|v| v.page == Page::Chat));
-                if super::hotbar_button(
-                    ui,
-                    super::Icon::Sparkle,
-                    in_chat,
-                    &format!("AI Assistant ({chat_keys})"),
-                    &p,
-                )
-                .clicked()
-                {
-                    actions.push(Action::OpenChat);
+                let active_cluster_ready = matches!(&app.screen, Screen::Cluster(id)
+                    if app.clusters.get(id).and_then(|view| view.conn()).is_some());
+                if active_cluster_ready {
+                    let chat_keys = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+J" };
+                    let in_chat = matches!(&app.screen, Screen::Cluster(id)
+                        if app.clusters.get(id).is_some_and(|v| v.page == Page::Chat));
+                    if super::hotbar_button(
+                        ui,
+                        super::Icon::Sparkle,
+                        in_chat,
+                        &format!("AI Assistant ({chat_keys})"),
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::OpenChat);
+                    }
                 }
             });
         });
@@ -471,6 +475,7 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
     let name = display_name(app, c);
     let status = status_of(app, &c.id, p);
     let connected = app.clusters.contains_key(&c.id);
+    let ready = status.is_some_and(|(_, label)| label == "connected");
     let pinned = app.settings.hotbar.contains(&c.id);
     let path = c.kubeconfig.display().to_string();
 
@@ -504,14 +509,12 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
                                 .truncate()
                                 .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(&name)
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     name.context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
                     if name.clicked() {
                         actions.push(Action::Connect(c.id.clone()));
                     }
-                    ui.add(egui::Label::new(RichText::new(&c.server).size(12.0).color(p.muted)).truncate())
-                        .on_hover_text(&c.server);
+                    ui.add(egui::Label::new(RichText::new(&c.server).size(12.0).color(p.muted)).truncate());
                 });
             });
             let (icon, tip) = if pinned {
@@ -527,35 +530,31 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
                 });
             }
         });
-        ui.add(egui::Label::new(RichText::new(&path).size(11.0).color(p.muted)).truncate())
-            .on_hover_text(&path);
-        // Foot: the status on the left, the connect action on the right.
-        ui.horizontal(|ui| {
-            match status {
-                Some((color, text)) => super::pill(ui, text, color, p),
-                None => super::pill(ui, "disconnected", p.muted, p),
-            };
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Same width for both, so the button doesn't change size when a cluster connects.
-                let open = if connected { "Open" } else { "Connect" };
-                if ui.add(super::Button::new(open, p).small().min_width(96.0)).clicked() {
-                    actions.push(Action::Connect(c.id.clone()));
-                }
-            });
-        });
+        ui.add(egui::Label::new(RichText::new(&path).size(11.0).color(p.muted)).truncate());
+        // Keep the connection state visible; clicking anywhere on the card opens the cluster.
+        match status {
+            Some((color, text)) => super::pill(ui, text, color, p),
+            None => super::pill(ui, "disconnected", p.muted, p),
+        };
     });
     // Lift the card a little under the pointer.
-    if inner.response.hovered() {
-        ui.painter().rect_stroke(
-            inner.response.rect,
-            radius::L,
-            Stroke::new(1.0, p.tint(p.text, p.border, 0.45)),
-            egui::StrokeKind::Inside,
-        );
-    }
-    inner
+    let response = inner
         .response
-        .context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        actions.push(Action::Connect(c.id.clone()));
+    }
+    if ready || response.hovered() {
+        let stroke = if ready {
+            Stroke::new(1.5, p.tint(p.ok, p.card, 0.55))
+        } else {
+            Stroke::new(1.0, p.tint(p.text, p.border, 0.45))
+        };
+        ui.painter()
+            .rect_stroke(inner.response.rect, radius::L, stroke, egui::StrokeKind::Inside);
+    }
+    response.context_menu(|ui| card_menu(ui, c, connected, pinned, actions));
 }
 
 /// Right-click menu on a catalog card.

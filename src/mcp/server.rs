@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eframe::egui;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
-use kube::api::{ListParams, LogParams};
+use kube::api::{DynamicObject, ListParams, LogParams};
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::policy::Policy;
-use crate::{catalog, demo, k8s::conn::Connection, settings::Settings};
+use crate::ai::tools::event_time;
+use crate::k8s::conn::{Connection, Metrics, node_usage, pod_usage};
+use crate::{catalog, demo, settings::Settings};
 
 #[derive(Clone)]
 pub struct Server {
@@ -30,7 +32,15 @@ pub struct Server {
 pub struct ClusterRequest {
     /// Cluster ID returned by kaleido_list_clusters.
     cluster: String,
-    /// Maximum kinds when listing, default 100 and maximum 2000.
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct KindsRequest {
+    /// Cluster ID returned by kaleido_list_clusters.
+    cluster: String,
+    /// Case-insensitive text to match in the kind key or plural, for example "istio" or "ingress".
+    query: Option<String>,
+    /// Maximum kinds, default 500 and maximum 2000.
     limit: Option<u32>,
 }
 
@@ -38,7 +48,7 @@ pub struct ClusterRequest {
 pub struct ResourceRequest {
     /// Cluster ID returned by kaleido_list_clusters.
     cluster: String,
-    /// Kind key, for example Pod or Deployment.apps.
+    /// Kind, plural or key from kaleido_list_kinds, for example Pod, deployments or Deployment.apps.
     kind: String,
     /// Namespace; required for namespaced resources when access is restricted.
     namespace: Option<String>,
@@ -198,10 +208,12 @@ pub struct ReferencesRequest {
 pub struct EventsRequest {
     /// Cluster ID returned by kaleido_list_clusters.
     cluster: String,
-    /// Namespace containing the events.
-    namespace: String,
+    /// Namespace containing the events; omit for all namespaces when access is unrestricted.
+    namespace: Option<String>,
     /// Optional name of the object the events refer to.
     object_name: Option<String>,
+    /// Only return Warning events.
+    warnings_only: Option<bool>,
     /// Maximum events, default 100 and maximum 2000.
     limit: Option<u32>,
 }
@@ -385,6 +397,7 @@ impl Server {
             bail!("the offline demo cannot change a cluster");
         }
         let conn = self.connection(cluster).await?;
+        args["kind"] = json!(conn.resolve_kind(args["kind"].as_str().unwrap_or_default())?);
         super::bridge::validate_mutation(tool, &args, &conn)?;
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         args["token"] = json!(token);
@@ -501,10 +514,54 @@ impl Server {
         Ok(json!({"applied":true,"output":response["result"]["output"]}))
     }
 
+    /// One metrics-server reading for pods or nodes, fetched under the calling tool's policy. The
+    /// MCP process does not keep the app's background poller running.
+    async fn usage(&self, cluster: &str, pods: bool, namespace: Option<&str>, tool: &str) -> Result<Metrics> {
+        let conn = self.connection(cluster).await?;
+        if conn.is_offline() {
+            let metrics = conn
+                .metrics
+                .read()
+                .map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
+            return Ok(Metrics {
+                pods: metrics.pods.clone(),
+                nodes: metrics.nodes.clone(),
+                ..Default::default()
+            });
+        }
+        let kind = if pods {
+            "PodMetrics.metrics.k8s.io"
+        } else {
+            "NodeMetrics.metrics.k8s.io"
+        };
+        let request = ResourceRequest {
+            cluster: cluster.into(),
+            kind: kind.into(),
+            namespace: namespace.map(str::to_owned),
+            name: None,
+            limit: Some(2000),
+            labels: None,
+        };
+        let value = self.resources(request, false, tool).await?;
+        let mut metrics = Metrics::default();
+        for item in value["items"].as_array().into_iter().flatten() {
+            let object: DynamicObject = serde_json::from_value(item.clone())?;
+            let name = object.metadata.name.clone().unwrap_or_default();
+            if pods {
+                let namespace = object.metadata.namespace.clone().unwrap_or_default();
+                metrics.pods.insert((namespace, name), pod_usage(&object));
+            } else {
+                metrics.nodes.insert(name, node_usage(&object));
+            }
+        }
+        Ok(metrics)
+    }
+
     async fn resources(&self, req: ResourceRequest, single: bool, tool: &str) -> Result<Value> {
         let policy = self.authorize(tool, &req.cluster, req.namespace.as_deref())?;
         let conn = self.connection(&req.cluster).await?;
-        let info = conn.resource(&req.kind).context("unknown resource kind")?;
+        let kind = conn.resolve_kind(&req.kind)?;
+        let info = conn.resource(&kind).context("unknown resource kind")?;
         if !info.namespaced && policy.namespaces.contains_key(&req.cluster) {
             bail!("cluster-scoped resources are unavailable under namespace restrictions");
         }
@@ -541,7 +598,7 @@ impl Server {
             None
         };
         let mut objects = if conn.is_offline() {
-            conn.store(&req.kind)
+            conn.store(&kind)
                 .context("unknown resource kind")?
                 .list()
                 .into_iter()
@@ -566,7 +623,7 @@ impl Server {
                 .collect::<Vec<_>>()
         } else {
             let api = conn
-                .api(&req.kind, req.namespace.as_deref())
+                .api(&kind, req.namespace.as_deref())
                 .context("unknown resource kind")?;
             if single {
                 vec![api.get(req.name.as_deref().context("name is required")?).await?]
@@ -603,7 +660,7 @@ impl Server {
         for mut object in objects {
             object.metadata.managed_fields = None;
             let mut value = serde_json::to_value(object)?;
-            if req.kind == "Secret" && !policy.reveal_secrets {
+            if kind == "Secret" && !policy.reveal_secrets {
                 crate::ai::tools::redact_secret(&mut value, "[REDACTED]");
             }
             values.push(value);
@@ -632,7 +689,10 @@ fn result(result: Result<Value>) -> CallToolResult {
 
 #[tool_router]
 impl Server {
-    #[tool(description = "List clusters permitted by Kaleido's MCP policy")]
+    #[tool(
+        description = "List clusters permitted by Kaleido's MCP policy",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_list_clusters(&self) -> CallToolResult {
         let connections = self.connections.lock().await;
         result((|| {
@@ -658,8 +718,11 @@ impl Server {
         })())
     }
 
-    #[tool(description = "List the resource kinds served by a cluster")]
-    async fn kaleido_list_kinds(&self, Parameters(req): Parameters<ClusterRequest>) -> CallToolResult {
+    #[tool(
+        description = "List or search the resource kinds a cluster serves; the key or plural is what other tools take as kind",
+        annotations(read_only_hint = true)
+    )]
+    async fn kaleido_list_kinds(&self, Parameters(req): Parameters<KindsRequest>) -> CallToolResult {
         result(
             async {
                 let policy = self.policy()?;
@@ -669,13 +732,18 @@ impl Server {
                     bail!("access denied");
                 }
                 let conn = self.connection(&req.cluster).await?;
-                let limit = req.limit.unwrap_or(100).clamp(1, 2000) as usize;
-                let truncated = conn.resources.len() > limit;
-                let kinds: Vec<_> = conn
-                    .resources
+                let limit = req.limit.unwrap_or(500).clamp(1, 2000) as usize;
+                let query = req.query.unwrap_or_default().to_lowercase();
+                let resources = conn.resources();
+                let matching: Vec<_> = resources
                     .values()
+                    .filter(|info| info.key().to_lowercase().contains(&query) || info.resource.plural.contains(&query))
+                    .collect();
+                let truncated = matching.len() > limit;
+                let kinds: Vec<_> = matching
+                    .into_iter()
                     .take(limit)
-                    .map(|info| json!({"key":info.key(),"namespaced":info.namespaced}))
+                    .map(|info| json!({"key":info.key(),"plural":info.resource.plural,"namespaced":info.namespaced}))
                     .collect();
                 Ok(json!({"kinds":kinds,"truncated":truncated}))
             }
@@ -683,7 +751,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "List Kubernetes resources, with an optional namespace and label selector")]
+    #[tool(
+        description = "List Kubernetes resources, with an optional namespace and label selector",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_list_resources(&self, Parameters(req): Parameters<ResourceRequest>) -> CallToolResult {
         result(async {
             let cluster = req.cluster.clone();
@@ -691,6 +762,7 @@ impl Server {
             let kind = req.kind.clone();
             let response = self.resources(req, false, "kaleido_list_resources").await?;
             let conn = self.connection(&cluster).await?;
+            let kind = conn.resolve_kind(&kind)?;
             let info = conn.resource(&kind).context("unknown resource kind")?;
             let policy = self.authorize("kaleido_list_resources", &cluster, namespace.as_deref())?;
             let mut crd = None;
@@ -705,7 +777,14 @@ impl Server {
                 if policy.namespaces.contains_key(&cluster) { crd = None; }
             }
             let columns = crate::k8s::columns::columns_for(&kind, info.namespaced, crd.as_ref());
-            let metrics = conn.metrics.read().map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
+            // Usage columns stay empty when metrics-server is absent or slow.
+            let metrics = match kind.as_str() {
+                "Pod" | "Node" => {
+                    let usage = self.usage(&cluster, kind == "Pod", namespace.as_deref(), "kaleido_list_resources");
+                    tokio::time::timeout(std::time::Duration::from_secs(3), usage).await.ok().and_then(Result::ok).unwrap_or_default()
+                }
+                _ => Metrics::default(),
+            };
             let ctx = crate::k8s::columns::Ctx { metrics:&metrics };
             let mut rows = Vec::new();
             for value in response["items"].as_array().context("invalid object list")? {
@@ -717,27 +796,42 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Scale a namespaced workload after explicit confirmation in Kaleido")]
+    #[tool(
+        description = "Scale a namespaced workload after explicit confirmation in Kaleido",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn kaleido_scale_resource(&self, Parameters(req): Parameters<WriteRequest>) -> CallToolResult {
         result(self.write_resource("kaleido_scale_resource", req).await)
     }
 
-    #[tool(description = "Delete a namespaced resource after explicit confirmation in Kaleido")]
+    #[tool(
+        description = "Delete a namespaced resource after explicit confirmation in Kaleido",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn kaleido_delete_resource(&self, Parameters(req): Parameters<WriteRequest>) -> CallToolResult {
         result(self.write_resource("kaleido_delete_resource", req).await)
     }
 
-    #[tool(description = "Apply a JSON merge patch after confirmation in Kaleido")]
+    #[tool(
+        description = "Apply a JSON merge patch after confirmation in Kaleido",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn kaleido_patch_resource(&self, Parameters(req): Parameters<MutationRequest>) -> CallToolResult {
         result(self.request_mutation("kaleido_patch_resource", &req.cluster, json!({"kind":req.kind,"namespace":req.namespace.unwrap_or_default(),"name":req.name,"payload":req.payload})).await)
     }
 
-    #[tool(description = "Server-side apply a resource after confirmation in Kaleido")]
+    #[tool(
+        description = "Server-side apply a resource after confirmation in Kaleido",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn kaleido_apply_resource(&self, Parameters(req): Parameters<MutationRequest>) -> CallToolResult {
         result(self.request_mutation("kaleido_apply_resource", &req.cluster, json!({"kind":req.kind,"namespace":req.namespace.unwrap_or_default(),"name":req.name,"payload":req.payload})).await)
     }
 
-    #[tool(description = "Restart a workload rollout after confirmation in Kaleido")]
+    #[tool(
+        description = "Restart a workload rollout after confirmation in Kaleido",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn kaleido_restart_resource(&self, Parameters(req): Parameters<RestartRequest>) -> CallToolResult {
         result(
             self.request_mutation(
@@ -749,7 +843,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Cordon a node after confirmation in Kaleido; requires full access")]
+    #[tool(
+        description = "Cordon a node after confirmation in Kaleido; requires full access",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
     async fn kaleido_cordon_node(&self, Parameters(req): Parameters<NodeRequest>) -> CallToolResult {
         result(
             self.request_mutation(
@@ -761,7 +858,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Uncordon a node after confirmation in Kaleido; requires full access")]
+    #[tool(
+        description = "Uncordon a node after confirmation in Kaleido; requires full access",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
     async fn kaleido_uncordon_node(&self, Parameters(req): Parameters<NodeRequest>) -> CallToolResult {
         result(
             self.request_mutation(
@@ -773,7 +873,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Drain a node after confirmation in Kaleido; requires full access")]
+    #[tool(
+        description = "Drain a node after confirmation in Kaleido; requires full access",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
     async fn kaleido_drain_node(&self, Parameters(req): Parameters<NodeRequest>) -> CallToolResult {
         result(
             self.request_mutation(
@@ -786,20 +889,25 @@ impl Server {
     }
 
     #[tool(
-        description = "Execute a bounded non-interactive pod command after explicit confirmation; requires full access"
+        description = "Execute a bounded non-interactive pod command after explicit confirmation; requires full access",
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn kaleido_exec_pod(&self, Parameters(req): Parameters<ExecRequest>) -> CallToolResult {
         result(self.request_mutation("kaleido_exec_pod", &req.cluster, json!({"kind":"Pod","namespace":req.namespace,"name":req.pod,"container":req.container,"command":req.command})).await)
     }
 
     #[tool(
-        description = "Start a localhost pod port forward after confirmation; pause or delete it from Kaleido's Port Forwarding page"
+        description = "Start a localhost pod port forward after confirmation; pause or delete it from Kaleido's Port Forwarding page",
+        annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn kaleido_port_forward(&self, Parameters(req): Parameters<ForwardRequest>) -> CallToolResult {
         result(self.request_mutation("kaleido_port_forward", &req.cluster, json!({"kind":"Pod","namespace":req.namespace,"name":req.pod,"remote_port":req.remote_port,"local_port":req.local_port.unwrap_or(0)})).await)
     }
 
-    #[tool(description = "Report the traffic capture status in the open Kaleido app")]
+    #[tool(
+        description = "Report the traffic capture status in the open Kaleido app",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_traffic_status(&self, Parameters(req): Parameters<ClusterRequest>) -> CallToolResult {
         result(
             self.bridge_call("kaleido_traffic_status", &req.cluster, json!({}))
@@ -807,7 +915,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Search the open Kaleido app's active traffic capture")]
+    #[tool(
+        description = "Search the open Kaleido app's active traffic capture",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_query_traffic(&self, Parameters(req): Parameters<TrafficQueryRequest>) -> CallToolResult {
         result(
             self.bridge_call(
@@ -819,7 +930,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Read one exchange from the active traffic capture")]
+    #[tool(
+        description = "Read one exchange from the active traffic capture",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_traffic_exchange(&self, Parameters(req): Parameters<ExchangeRequest>) -> CallToolResult {
         result(
             self.bridge_call("kaleido_get_traffic_exchange", &req.cluster, json!({"id":req.id}))
@@ -827,7 +941,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Summarize request counts, errors and latency between services")]
+    #[tool(
+        description = "Summarize request counts, errors and latency between services",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_service_map(&self, Parameters(req): Parameters<ServiceMapRequest>) -> CallToolResult {
         result(
             self.bridge_call(
@@ -839,7 +956,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Open a Kubernetes object in the Kaleido app")]
+    #[tool(
+        description = "Open a Kubernetes object in the Kaleido app",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
     async fn kaleido_open_in_app(&self, Parameters(req): Parameters<OpenRequest>) -> CallToolResult {
         result(
             self.bridge_call(
@@ -851,7 +971,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Inspect Istio control planes, revision tags, namespaces and proxy versions")]
+    #[tool(
+        description = "Inspect Istio control planes, revision tags, namespaces and proxy versions",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_istio_status(&self, Parameters(req): Parameters<ClusterRequest>) -> CallToolResult {
         result(async {
             let mesh = self.istio_mesh(&req.cluster, "kaleido_istio_status").await?;
@@ -872,7 +995,10 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Create a read-only canary Istio upgrade plan with commands and warnings")]
+    #[tool(
+        description = "Create a read-only canary Istio upgrade plan with commands and warnings",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_plan_istio_upgrade(&self, Parameters(req): Parameters<IstioPlanRequest>) -> CallToolResult {
         result(async {
             let mesh = self.istio_mesh(&req.cluster, "kaleido_plan_istio_upgrade").await?;
@@ -893,7 +1019,10 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "List Helm releases in an allowed namespace or cluster")]
+    #[tool(
+        description = "List Helm releases in an allowed namespace or cluster",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_list_helm_releases(&self, Parameters(req): Parameters<HelmListRequest>) -> CallToolResult {
         result(
             async {
@@ -943,7 +1072,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Read Helm release history, values, manifest or notes; output can contain secrets")]
+    #[tool(
+        description = "Read Helm release history, values, manifest or notes; output can contain secrets",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_helm_release(&self, Parameters(req): Parameters<HelmReleaseRequest>) -> CallToolResult {
         result(async {
             self.authorize("kaleido_get_helm_release", &req.cluster, Some(&req.namespace))?;
@@ -969,48 +1101,49 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Read CPU and memory metrics for pods or nodes")]
+    #[tool(
+        description = "Read CPU (millicores) and memory (bytes) usage for pods or nodes, highest CPU first",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_metrics(&self, Parameters(req): Parameters<MetricsRequest>) -> CallToolResult {
         result(async {
-            let kind = match req.target.as_str() {
-                "pod" => "PodMetrics.metrics.k8s.io",
-                "node" => "NodeMetrics.metrics.k8s.io",
+            let pods = match req.target.as_str() {
+                "pod" => true,
+                "node" => false,
                 _ => bail!("target must be pod or node"),
             };
             let policy = self.authorize("kaleido_get_metrics", &req.cluster, req.namespace.as_deref())?;
-            if req.target == "node" && (req.namespace.is_some() || policy.namespaces.contains_key(&req.cluster)) {
+            if !pods && (req.namespace.is_some() || policy.namespaces.contains_key(&req.cluster)) {
                 bail!("node metrics require unrestricted cluster access");
             }
-            let conn = self.connection(&req.cluster).await?;
-            if conn.is_offline() {
-                let metrics = conn.metrics.read().map_err(|_| anyhow::anyhow!("metrics unavailable"))?;
-                let mut rows: Vec<Value> = if req.target == "pod" {
-                    metrics.pods.iter().filter(|((ns, _), _)| req.namespace.as_ref().is_none_or(|n| n == ns))
-                        .map(|((ns, name), usage)| json!({"namespace":ns,"name":name,"cpu_millicores":usage.cpu,"memory_bytes":usage.memory})).collect()
-                } else {
-                    metrics.nodes.iter().map(|(name, usage)| json!({"name":name,"cpu_millicores":usage.cpu,"memory_bytes":usage.memory})).collect()
-                };
-                rows.sort_by_key(|row| row.to_string());
-                let limit = req.limit.unwrap_or(100).clamp(1, 2000) as usize;
-                let truncated = rows.len() > limit;
-                rows.truncate(limit);
-                return Ok(json!({"items":rows,"truncated":truncated}));
-            }
-            self.resources(ResourceRequest { cluster:req.cluster, kind:kind.into(), namespace:req.namespace,
-                name:None, limit:req.limit, labels:None }, false, "kaleido_get_metrics").await
-                .context("metrics unavailable; ensure metrics-server is installed")
+            let metrics = self.usage(&req.cluster, pods, req.namespace.as_deref(), "kaleido_get_metrics").await
+                .context("metrics unavailable; ensure metrics-server is installed")?;
+            let mut rows: Vec<_> = if pods {
+                metrics.pods.iter().filter(|((ns, _), _)| req.namespace.as_ref().is_none_or(|n| n == ns))
+                    .map(|((ns, name), usage)| (usage.cpu, json!({"namespace":ns,"name":name,"cpu_millicores":usage.cpu.round(),"memory_bytes":usage.memory.round()}))).collect()
+            } else {
+                metrics.nodes.iter().map(|(name, usage)| (usage.cpu, json!({"name":name,"cpu_millicores":usage.cpu.round(),"memory_bytes":usage.memory.round()}))).collect()
+            };
+            rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let limit = req.limit.unwrap_or(100).clamp(1, 2000) as usize;
+            let truncated = rows.len() > limit;
+            let rows: Vec<_> = rows.into_iter().take(limit).map(|(_, row)| row).collect();
+            Ok(json!({"items":rows,"truncated":truncated}))
         }.await)
     }
 
-    #[tool(description = "Find ConfigMaps and Secrets used by a workload, or workloads referencing one")]
+    #[tool(
+        description = "Find ConfigMaps and Secrets used by a workload, or workloads referencing one",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_find_references(&self, Parameters(req): Parameters<ReferencesRequest>) -> CallToolResult {
         result(async {
             if req.namespace.is_empty() || req.name.is_empty() { bail!("namespace and name are required"); }
-            let reverse = req.kind == "Secret" || req.kind == "ConfigMap";
-            let kinds = if reverse { vec!["Pod", "Deployment.apps", "DaemonSet.apps", "StatefulSet.apps", "ReplicaSet.apps", "ReplicationController", "Job.batch", "CronJob.batch"] } else { vec![req.kind.as_str()] };
             self.authorize("kaleido_find_references", &req.cluster, Some(&req.namespace))?;
             let conn = self.connection(&req.cluster).await?;
-            if !reverse && conn.resource(&req.kind).is_none() { bail!("unknown resource kind"); }
+            let target = conn.resolve_kind(&req.kind)?;
+            let reverse = target == "Secret" || target == "ConfigMap";
+            let kinds = if reverse { vec!["Pod", "Deployment.apps", "DaemonSet.apps", "StatefulSet.apps", "ReplicaSet.apps", "ReplicationController", "Job.batch", "CronJob.batch"] } else { vec![target.as_str()] };
             let mut matches = Vec::new();
             let mut truncated = false;
             for kind in kinds {
@@ -1029,7 +1162,7 @@ impl Server {
                     let map = |list: Vec<crate::k8s::refs::Reference>| list.into_iter().map(|r| json!({"name":r.name,"uses":r.uses})).collect::<Vec<_>>();
                     let config_maps = map(refs.config_maps);
                     let secrets = map(refs.secrets);
-                    let found = if req.kind == "Secret" { &secrets } else { &config_maps };
+                    let found = if target == "Secret" { &secrets } else { &config_maps };
                     if !reverse || found.iter().any(|r| r["name"] == req.name) {
                         matches.push(json!({"kind":kind,"name":object.metadata.name,"config_maps":config_maps,"secrets":secrets}));
                     }
@@ -1042,20 +1175,20 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Read recent Kubernetes events in a namespace, with warnings first")]
+    #[tool(
+        description = "Read recent Kubernetes events, warnings first and then newest first; omit namespace for the whole cluster",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_events(&self, Parameters(req): Parameters<EventsRequest>) -> CallToolResult {
         result(
             async {
-                if req.namespace.is_empty() {
-                    bail!("namespace is required");
-                }
                 let limit = req.limit.unwrap_or(100).clamp(1, 2000) as usize;
                 let response = self
                     .resources(
                         ResourceRequest {
                             cluster: req.cluster,
                             kind: "Event".into(),
-                            namespace: Some(req.namespace),
+                            namespace: req.namespace,
                             name: None,
                             limit: Some(2000),
                             labels: None,
@@ -1068,16 +1201,44 @@ impl Server {
                 if let Some(name) = req.object_name {
                     items.retain(|event| event.pointer("/involvedObject/name").and_then(Value::as_str) == Some(&name));
                 }
-                items.sort_by_key(|event| event.get("type").and_then(Value::as_str) != Some("Warning"));
+                if req.warnings_only == Some(true) {
+                    items.retain(|event| event["type"] == "Warning");
+                }
+                items.sort_by(|a, b| {
+                    (a["type"] != "Warning")
+                        .cmp(&(b["type"] != "Warning"))
+                        .then_with(|| event_time(b).cmp(event_time(a)))
+                });
                 let truncated = response["truncated"].as_bool().unwrap_or(false) || items.len() > limit;
                 items.truncate(limit);
+                // Only what explains an event: the full object is mostly bookkeeping.
+                let items: Vec<_> = items
+                    .iter()
+                    .map(|event| {
+                        json!({
+                            "type": event["type"],
+                            "reason": event["reason"],
+                            "message": event["message"],
+                            "object": {
+                                "kind": event["involvedObject"]["kind"],
+                                "name": event["involvedObject"]["name"],
+                                "namespace": event["involvedObject"]["namespace"],
+                            },
+                            "count": event["count"],
+                            "time": event_time(event),
+                        })
+                    })
+                    .collect();
                 Ok(json!({"items":items,"truncated":truncated}))
             }
             .await,
         )
     }
 
-    #[tool(description = "Read a bounded tail of a pod's container logs")]
+    #[tool(
+        description = "Read a bounded tail of a pod's container logs",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_logs(&self, Parameters(req): Parameters<LogRequest>) -> CallToolResult {
         result(
             async {
@@ -1109,7 +1270,10 @@ impl Server {
         )
     }
 
-    #[tool(description = "Read bounded logs from pods selected by label and filtered by time")]
+    #[tool(
+        description = "Read bounded logs from pods selected by label and filtered by time",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_pod_logs(&self, Parameters(req): Parameters<MultiLogRequest>) -> CallToolResult {
         result(async {
             self.authorize("kaleido_get_pod_logs", &req.cluster, Some(&req.namespace))?;
@@ -1143,7 +1307,10 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Check the current Kubernetes identity's permission for a resource")]
+    #[tool(
+        description = "Check the current Kubernetes identity's permission for a resource",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_can_i(&self, Parameters(req): Parameters<CanIRequest>) -> CallToolResult {
         result(async {
             self.authorize("kaleido_can_i", &req.cluster, req.namespace.as_deref())?;
@@ -1158,7 +1325,10 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Watch resource changes with a bounded long poll; repeat using the returned resource version")]
+    #[tool(
+        description = "Watch resource changes with a bounded long poll; repeat using the returned resource version",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_watch_resources(&self, Parameters(req): Parameters<WatchRequest>) -> CallToolResult {
         result(
             async {
@@ -1166,13 +1336,14 @@ impl Server {
                 let policy = self.authorize("kaleido_watch_resources", &req.cluster, req.namespace.as_deref())?;
                 let conn = self.connection(&req.cluster).await?;
                 anyhow::ensure!(!conn.is_offline(), "watch is unavailable in the offline demo");
-                let info = conn.resource(&req.kind).context("unknown resource kind")?;
+                let kind = conn.resolve_kind(&req.kind)?;
+                let info = conn.resource(&kind).context("unknown resource kind")?;
                 anyhow::ensure!(
                     info.namespaced || !policy.namespaces.contains_key(&req.cluster),
                     "cluster-scoped resources are unavailable under namespace restrictions"
                 );
                 let api = conn
-                    .api(&req.kind, req.namespace.as_deref())
+                    .api(&kind, req.namespace.as_deref())
                     .context("unknown resource kind")?;
                 let mut params = kube::api::WatchParams {
                     timeout: Some(req.timeout_seconds.unwrap_or(10).clamp(1, 30)),
@@ -1204,7 +1375,7 @@ impl Server {
                         if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
                             meta.remove("managedFields");
                         }
-                        if req.kind == "Secret"
+                        if kind == "Secret"
                             && !policy.reveal_secrets
                             && let Some(o) = obj.as_object_mut()
                         {
@@ -1231,7 +1402,8 @@ impl Server {
     }
 
     #[tool(
-        description = "Read node disk, network and pod volume usage from kubelet summary; requires nodes/proxy RBAC"
+        description = "Read node disk, network and pod volume usage from kubelet summary; requires nodes/proxy RBAC",
+        annotations(read_only_hint = true)
     )]
     async fn kaleido_get_node_usage(&self, Parameters(req): Parameters<NodeMetricsRequest>) -> CallToolResult {
         result(async {
@@ -1251,7 +1423,10 @@ impl Server {
         }.await)
     }
 
-    #[tool(description = "Read one Kubernetes resource; Secret values are redacted by default")]
+    #[tool(
+        description = "Read one Kubernetes resource; Secret values are redacted by default",
+        annotations(read_only_hint = true)
+    )]
     async fn kaleido_get_resource(&self, Parameters(req): Parameters<ResourceRequest>) -> CallToolResult {
         match self
             .resources(req, true, "kaleido_get_resource")
@@ -1316,7 +1491,15 @@ impl ServerHandler for Server {
     }
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Kaleido Kubernetes read-only access. Cluster and namespace permissions are set in Kaleido preferences.",
+            "Kaleido gives access to the user's Kubernetes clusters. Start with kaleido_list_clusters and pass its id as \
+             cluster. A kind may be written as Pod, deployments or Deployment.apps; kaleido_list_kinds searches the \
+             cluster's kinds, including CRDs. Prefer kaleido_list_resources for overviews: it returns compact table rows \
+             with status, restarts and usage, while kaleido_get_resource returns one full object. To investigate a \
+             problem, combine kaleido_get_events (warnings first), kaleido_get_logs with previous=true for crashed \
+             containers, and kaleido_get_metrics. truncated=true means more results exist; narrow by namespace or labels. \
+             Which clusters, namespaces and tools are available, and whether changes are allowed, is set by the user in \
+             Kaleido's Preferences → MCP; the default is read-only. Every change opens a confirmation dialog in the \
+             Kaleido app and waits for the user, so explain the change before requesting it.",
         )
     }
 }

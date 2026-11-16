@@ -258,7 +258,7 @@ pub fn cluster(
     let Some(s) = view.overview.as_ref() else { return };
 
     super::scroll_to_edge(ui, space::XL, |ui| {
-        ui.columns(4, |cols| {
+        super::card_columns(ui, 4, |cols| {
             let ok_or = |good: bool| if good { p.ok } else { p.warning };
             let ready = s.node_squares.iter().filter(|(ready, _)| *ready).count();
             stat(
@@ -319,18 +319,18 @@ pub fn cluster(
                 |_| {},
             );
         });
-        ui.add_space(space::M);
-        ui.columns(2, |cols| {
+        super::card_gap(ui);
+        super::card_columns(ui, 2, |cols| {
             resource_card(&mut cols[0], &s.cpu, p);
             resource_card(&mut cols[1], &s.memory, p);
         });
         if s.have_usage {
-            ui.add_space(space::M);
+            super::card_gap(ui);
             node_card(ui, &s.node_usage, p, actions);
-            ui.add_space(space::M);
+            super::card_gap(ui);
             busiest_pods_card(ui, &s.top_cpu, &s.top_memory, p, actions);
         }
-        ui.add_space(space::M);
+        super::card_gap(ui);
         warnings(ui, &s.warnings, p, actions);
     });
 }
@@ -338,7 +338,7 @@ pub fn cluster(
 /// A stat tile: a status dot with a small caption, a big value, a note, and `extra` underneath.
 /// The dot carries the colour, so the tile itself stays as calm as the other cards.
 #[allow(clippy::too_many_arguments)]
-fn stat(
+pub(super) fn stat(
     ui: &mut egui::Ui,
     label: &str,
     value: &str,

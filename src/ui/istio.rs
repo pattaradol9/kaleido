@@ -97,6 +97,16 @@ impl IstioState {
         }
     }
 
+    /// Whether the page is a first-install setup: the cluster runs no control plane and no upgrade is
+    /// under way, so upgrade actions have nothing to act on.
+    pub fn setup(&self, conn: &Connection) -> bool {
+        istio::installed(conn) == Some(false) && !self.upgrade_unfinished()
+    }
+
+    fn upgrade_unfinished(&self) -> bool {
+        self.wizard.as_ref().is_some_and(|w| !w.terminal())
+    }
+
     /// Opens the upgrade wizard on the current mesh.
     pub fn open_wizard(&mut self) {
         self.wizard = Some(Wizard::new(&self.mesh));
@@ -427,6 +437,12 @@ pub fn show(
     if !releases_available {
         state.wizard_open = false;
     }
+    // With nothing installed the page is only the first-install guide: no upgrade or its history.
+    let setup = state.mesh.planes.is_empty() && !state.upgrade_unfinished();
+    if setup {
+        state.wizard_open = false;
+        state.history_open = false;
+    }
 
     let IstioState {
         mesh,
@@ -482,6 +498,9 @@ pub fn show(
             .clicked()
         {
             *releases = Loadable::default();
+        }
+        if setup {
+            return;
         }
         let active_unfinished = wizard.as_ref().is_some_and(|w| !w.terminal());
         // With no run on screen, the newest unfinished one saved for this cluster is picked up.
@@ -539,18 +558,12 @@ pub fn show(
 
     if let Some(Err(e)) = &releases.value {
         release_error(ui, e, p);
-    } else if !releases_available {
+    } else if !releases_available && !setup {
         ui.label(RichText::new("Loading Helm releases before upgrades can start…").color(p.muted));
     }
 
     if mesh.planes.is_empty() && !*history_open {
-        super::empty_with_icon(
-            ui,
-            "No Istio control plane",
-            "No istiod Deployment was found in this cluster.",
-            super::Icon::Istio,
-            p,
-        );
+        istio_install_guide(ui, p);
         return;
     }
 
@@ -624,6 +637,34 @@ pub fn show(
         *wizard_open = true;
     }
     sync_history(&mut state.history, state.wizard.as_ref(), &cluster, !state.pinned);
+}
+
+/// A useful landing page for clusters where the always-visible Istio section has no control plane.
+pub(super) fn istio_install_guide(ui: &mut egui::Ui, p: &Palette) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.18).clamp(space::XXL, 120.0));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
+        super::Icon::Istio.paint(ui.painter(), rect.center(), 25.0, p.accent);
+        ui.add_space(space::M);
+        ui.label(RichText::new("Istio is not installed").size(20.0).semibold());
+        ui.add_space(space::XS);
+        ui.label(
+            RichText::new("Install an Istio control plane to get started. Upgrades and Istio resources are managed here once it runs.")
+                .color(p.muted),
+        );
+        ui.add_space(space::L);
+        ui.label(RichText::new("Quick start").semibold());
+        ui.add_space(space::XS);
+        ui.allocate_ui(egui::vec2(ui.available_width().min(560.0), 0.0), |ui| {
+            super::command_block(ui, "istioctl install --set profile=default -y", p);
+        });
+        ui.add_space(space::M);
+        ui.hyperlink_to(
+            "Read the Istio installation guide",
+            "https://istio.io/latest/docs/setup/getting-started/",
+        );
+    });
 }
 
 fn first_line(text: &str) -> &str {
@@ -1619,7 +1660,7 @@ fn review_yaml(ui: &mut egui::Ui, title: &str, text: &str, expanded: bool, p: &P
         .default_open(expanded)
         .show(ui, |ui| {
             if super::small_button(ui, "Copy YAML", p).clicked() {
-                ui.ctx().copy_text(text.to_string());
+                super::copy(ui.ctx(), text, "YAML");
             }
             ui.add_space(space::XS);
             let height = (ui.ctx().viewport_rect().height() * 0.5).clamp(space::XXL * 10.0, space::XXL * 15.0);
@@ -1744,11 +1785,7 @@ fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offl
                 }
                 _ => {}
             }
-            ui.add(
-                egui::Label::new(RichText::new(step.action.full_command()).monospace().size(12.0))
-                    .wrap()
-                    .selectable(true),
-            );
+            super::command_block(ui, &step.action.full_command(), p);
             ui.add_space(space::S);
         }
         for issue in &plan.issues {
@@ -2636,7 +2673,7 @@ fn step_body(
                 .on_hover_text("Copy the command")
                 .clicked()
             {
-                ui.ctx().copy_text(step.action.full_command());
+                super::copy(ui.ctx(), step.action.full_command(), "command");
             }
         });
     });

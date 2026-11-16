@@ -175,8 +175,8 @@ fn the_buffer_holds_the_text_the_way_harfbuzz_shapes_it() {
 /// Typing one character at a time leaves the buffer in the same shape as typing it all at once.
 #[test]
 fn typing_one_character_at_a_time_gives_the_same_text() {
-    use egui::text::CharIndex;
     use egui::TextBuffer as _;
+    use egui::text::CharIndex;
 
     let mut buffer = kaleido::thai::ThaiBuffer::default();
     for piece in ["ท", "ำ", "ง", "า", "น"] {
@@ -190,8 +190,8 @@ fn typing_one_character_at_a_time_gives_the_same_text() {
 /// A `ำ` is one thing on screen, so one backspace removes it.
 #[test]
 fn a_backspace_removes_the_whole_sara_am() {
-    use egui::text::CCursor;
     use egui::TextBuffer as _;
+    use egui::text::CCursor;
 
     let mut buffer = kaleido::thai::ThaiBuffer::new("ทำ");
     let end = CCursor::new(buffer.as_str().chars().count());

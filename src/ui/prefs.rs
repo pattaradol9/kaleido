@@ -16,8 +16,8 @@ enum Section {
     Appearance,
     Terminal,
     Logs,
-    ClusterMenus,
     Helm,
+    Istio,
     Traffic,
     AI,
     Mcp,
@@ -32,24 +32,42 @@ impl Section {
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
-        Section::ClusterMenus,
+        Section::Kubeconfig,
+        Section::Clusters,
         Section::Helm,
+        Section::Istio,
         Section::Traffic,
         Section::AI,
         Section::Mcp,
-        Section::Kubeconfig,
-        Section::Clusters,
         Section::Resources,
         Section::About,
     ];
+
+    fn icon(self) -> super::Icon {
+        use super::Icon;
+        match self {
+            Section::Appearance => Icon::Contrast,
+            Section::Terminal => Icon::Terminal,
+            Section::Logs => Icon::Lines,
+            Section::Helm => Icon::Helm,
+            Section::Istio => Icon::Istio,
+            Section::Traffic => Icon::Network,
+            Section::AI => Icon::Sparkle,
+            Section::Mcp => Icon::Shield,
+            Section::Kubeconfig => Icon::Kubernetes,
+            Section::Clusters => Icon::Cluster,
+            Section::Resources => Icon::Pulse,
+            Section::About => Icon::Info,
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
             Section::Terminal => "Terminal",
             Section::Logs => "Logs",
-            Section::ClusterMenus => "Cluster menus",
             Section::Helm => "Helm",
+            Section::Istio => "Istio",
             Section::Traffic => "Traffic",
             Section::AI => "AI",
             Section::Mcp => "MCP",
@@ -67,9 +85,9 @@ impl Section {
             }
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
-            Section::ClusterMenus => "Choose which Kubernetes add-on menus appear in each cluster's sidebar.",
-            Section::Helm => {
-                "The helm and istioctl programs Kaleido runs for chart, release and Istio upgrade actions. Kaleido finds istioctl by itself, and can install it."
+            Section::Helm => "The Helm program Kaleido runs for chart and release actions.",
+            Section::Istio => {
+                "The istioctl program Kaleido uses for Istio actions. Kaleido finds a compatible version automatically and can install it."
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::AI => {
@@ -89,6 +107,11 @@ impl Section {
 /// Opens Preferences on the Resource usage page, as the tray menu's item does.
 pub fn open_resources(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("prefs-section"), Section::Resources));
+}
+
+/// Opens Preferences directly on the AI provider and model settings.
+pub fn open_ai(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("prefs-section"), Section::AI));
 }
 
 pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
@@ -113,7 +136,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
             ui.add_space(space::M);
             ui.spacing_mut().item_spacing.y = space::XXS;
             for item in Section::ALL {
-                if nav_item(ui, item.title(), item == section, &p).clicked() {
+                if nav_item(ui, item.icon(), item.title(), item == section, &p).clicked() {
                     section = item;
                 }
             }
@@ -143,8 +166,8 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::Appearance => changed |= appearance(ui, app, actions, &p),
                     Section::Terminal => changed |= terminal(ui, app, &p),
                     Section::Logs => changed |= logs(ui, app, &p),
-                    Section::ClusterMenus => changed |= cluster_menus(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
+                    Section::Istio => changed |= istio(ui, app, &p),
                     Section::Traffic => changed |= traffic(ui, app, &p),
                     Section::AI => changed |= ai_settings(ui, app, &p),
                     Section::Mcp => mcp(ui, app, &p, actions),
@@ -165,11 +188,14 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
 /// Width of the list of sections.
 const NAV_WIDTH: f32 = 208.0;
 
-/// Width given to the control on the right of a setting.
-const CONTROL_WIDTH: f32 = 280.0;
+/// Width reserved for the control group on the right of every setting row.
+const CONTROL_WIDTH: f32 = 320.0;
+/// Shared width of text fields and selectors; adjacent icons and buttons use the remaining space.
+const FIELD_WIDTH: f32 = 264.0;
 
-/// One entry in the list of sections: a full-width row that fills with the accent when chosen.
-fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
+/// One entry in the list of sections: an icon and a label in a full-width row that fills with the
+/// accent when chosen, like the cluster sidebar's pages.
+fn nav_item(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p: &Palette) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
@@ -190,8 +216,14 @@ fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui
     };
     let painter = ui.painter();
     painter.rect_filled(rect, radius::M, fill);
+    icon.paint(
+        painter,
+        rect.left_center() + egui::vec2(space::L + 2.0, 0.0),
+        super::glyph::SIZE,
+        if selected { p.accent } else { p.muted },
+    );
     painter.text(
-        egui::pos2(rect.left() + space::M, rect.center().y),
+        egui::pos2(rect.left() + 36.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::new(13.5, family),
@@ -284,26 +316,6 @@ fn fact(ui: &mut egui::Ui, p: &Palette, label: &str, hint: &str, value: impl Int
     });
 }
 
-fn cluster_menus(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
-    let mut changed = false;
-    group(ui, p, "Kubernetes add-ons", |ui| {
-        changed |= setting(ui, p, "Helm", "Charts and releases", |ui| {
-            super::checkbox(ui, &mut app.settings.show_helm_menu, "", p).changed()
-        });
-        changed |= setting(ui, p, "Istio", "Upgrade tools and Istio resources", |ui| {
-            super::checkbox(ui, &mut app.settings.show_istio_menu, "", p).changed()
-        });
-        changed |= setting(
-            ui,
-            p,
-            "Cert Manager",
-            "Certificates, issuers and ACME resources",
-            |ui| super::checkbox(ui, &mut app.settings.show_cert_manager_menu, "", p).changed(),
-        );
-    });
-    changed
-}
-
 fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "Interface", |ui| {
@@ -368,7 +380,7 @@ fn terminal(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "", |ui| {
         changed |= setting(ui, p, "Shell", "Program started in new terminals", |ui| {
-            super::text_field(ui, &mut app.settings.shell, &shell_hint, CONTROL_WIDTH).changed()
+            super::text_field(ui, &mut app.settings.shell, &shell_hint, FIELD_WIDTH).changed()
         });
         changed |= setting(ui, p, "Font size", "In points", |ui| {
             font_size(
@@ -432,9 +444,6 @@ pub struct AiSetupState {
     models_source: Option<(crate::ai::Provider, String)>,
     /// Whether the running fetch was requested with the reload button, which reports its outcome.
     models_forced: bool,
-    /// Provider endpoint whose cached model list is known to be unfetchable, so the automatic
-    /// refresh doesn't retry it every frame until something changes.
-    models_failed_for: Option<(crate::ai::Provider, String)>,
     pub models: Vec<String>,
 }
 
@@ -446,9 +455,6 @@ impl AiSetupState {
         self.test_outcome = None;
     }
 }
-
-/// How long the cached provider model list stays valid: a day.
-const MODEL_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// Current time as unix seconds, for the model list cache timestamps.
 fn now_secs() -> u64 {
@@ -462,23 +468,22 @@ fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "", |ui| {
         changed |= setting(ui, p, "Helm binary", "A name on PATH, or a full path", |ui| {
-            super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", CONTROL_WIDTH).changed()
+            super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", FIELD_WIDTH).changed()
         });
+    });
+    changed
+}
+
+fn istio(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let mut changed = false;
+    group(ui, p, "", |ui| {
         changed |= setting(
             ui,
             p,
             "Istioctl binary",
             "Leave empty and Kaleido picks the istioctl that matches the Istio version an upgrade moves to, \
              from PATH and the usual folders. Or give a full path.",
-            |ui| {
-                super::text_field(
-                    ui,
-                    &mut app.settings.istioctl_path,
-                    "found automatically",
-                    CONTROL_WIDTH,
-                )
-                .changed()
-            },
+            |ui| super::text_field(ui, &mut app.settings.istioctl_path, "found automatically", FIELD_WIDTH).changed(),
         );
     });
     istioctl_install(ui, app, p);
@@ -548,7 +553,7 @@ fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
                 if installing {
                     ui.add(egui::Spinner::new());
                 }
-                super::text_field(ui, &mut setup.version, "newest", 130.0);
+                super::text_field(ui, &mut setup.version, "newest", FIELD_WIDTH);
                 if go {
                     let version = setup.version.clone();
                     setup.install.start(&ctx, async move {
@@ -584,7 +589,7 @@ fn traffic(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             "Where clusters pull the agent from. Leave empty for the image that matches this version of Kaleido, or point it at your own registry for clusters without internet access.",
             |ui| {
                 let hint = kaleido_observe_proto::default_image();
-                super::text_field(ui, &mut app.settings.observe_image, &hint, CONTROL_WIDTH).changed()
+                super::text_field(ui, &mut app.settings.observe_image, &hint, FIELD_WIDTH).changed()
             },
         );
     });
@@ -660,14 +665,12 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 app.settings.ai_models_at = Some(now_secs());
                 app.settings.ai_models_for = source;
                 app.ai_setup.models = app.settings.ai_models.clone();
-                app.ai_setup.models_failed_for = None;
                 changed = true;
                 if forced || !had_models {
                     app.toast(format!("Loaded {count} models"), false);
                 }
             }
             Err(error) => {
-                app.ai_setup.models_failed_for = source;
                 if forced || app.settings.ai_models.is_empty() {
                     app.toast(format!("Couldn't load models: {error:#}"), true);
                 }
@@ -681,11 +684,7 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 if app.ai_setup.test_persist {
                     app.ai_setup.test_persist = false;
                     let key_id = egui::Id::new("ai-key-entry").with(draft.provider.icon());
-                    let present_id = egui::Id::new("ai-key-present").with(draft.provider.icon());
-                    ctx.data_mut(|d| {
-                        d.insert_temp(key_id, String::new());
-                        d.insert_temp(present_id, true);
-                    });
+                    ctx.data_mut(|d| d.insert_temp(key_id, String::new()));
                 }
                 app.ai_setup.test_outcome = Some((model, None));
             }
@@ -721,11 +720,10 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut selected_provider = draft.provider;
     group(ui, p, "Provider", |ui| {
         setting(ui, p, "Provider", "Who hosts your AI API", |ui| {
-            ui.horizontal(|ui| {
-                super::glyph::provider(ui, selected_provider, 18.0, p.text);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("ai-provider")
                     .selected_text(selected_provider.name())
-                    .width(CONTROL_WIDTH - 32.0)
+                    .width(FIELD_WIDTH)
                     .show_ui(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                             for provider in crate::ai::Provider::ALL {
@@ -736,11 +734,13 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                             }
                         });
                     });
+                ui.add_space(space::S);
+                super::glyph::provider(ui, selected_provider, 18.0, p.text);
             });
             false
         });
         setting(ui, p, "API base URL", selected_provider.endpoint_hint(), |ui| {
-            super::text_field(ui, &mut draft.endpoint, selected_provider.endpoint(), CONTROL_WIDTH).changed()
+            super::text_field(ui, &mut draft.endpoint, selected_provider.endpoint(), FIELD_WIDTH).changed()
         });
     });
     if selected_provider != draft.provider {
@@ -750,13 +750,6 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         app.ai_setup.reset();
     }
     let provider = draft.provider;
-    let present_id = egui::Id::new("ai-key-present").with(provider.icon());
-    let present = ctx
-        .data(|d| d.get_temp::<bool>(present_id))
-        .unwrap_or_else(|| crate::ai::read_key(provider).ok().flatten().is_some());
-    if ctx.data(|d| d.get_temp::<bool>(present_id)).is_none() {
-        ctx.data_mut(|d| d.insert_temp(present_id, present));
-    }
     let key_id = egui::Id::new("ai-key-entry").with(provider.icon());
     let mut key = ctx.data(|d| d.get_temp::<String>(key_id)).unwrap_or_default();
     let show_id = egui::Id::new("ai-key-show").with(provider.icon());
@@ -764,69 +757,24 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut start_test = false;
     let mut start_fetch = false;
 
-    // The model catalog refreshes itself when the page opens with the cache stale or missing, and
-    // the reload button beside the list forces it. Only the saved setup refreshes itself, so a
-    // half-typed edit doesn't fire requests; fetching needs the provider's key.
-    if app.ai_setup.models_task.is_none() && !dirty {
-        let now = now_secs();
-        let source = (provider, draft.endpoint.clone());
-        let cache_fresh = !app.settings.ai_models.is_empty()
-            && app.settings.ai_models_at.is_some_and(|at| now.saturating_sub(at) < MODEL_TTL_SECS)
-            && app.settings.ai_models_for.as_ref() == Some(&source);
-        let failed = app.ai_setup.models_failed_for.as_ref() == Some(&source);
-        if !cache_fresh && !failed {
-            let fetch_key = if key.trim().is_empty() {
-                crate::ai::read_key(provider)
-            } else {
-                Ok(Some(key.trim().to_string()))
-            };
-            if let Ok(Some(fetch_key)) = fetch_key {
-                app.ai_setup.models_forced = false;
-                app.ai_setup.models_source = Some(source);
-                let endpoint = draft.endpoint.clone();
-                app.ai_setup.models_task = Some(crate::task::Task::spawn(&ctx, async move {
-                    crate::ai::fetch_models(provider, endpoint, fetch_key).await
-                }));
-            }
-        }
-    }
-
-    // The key. The pill states plainly whether one is already saved for this provider.
+    // Don't inspect the OS credential store just to render Preferences. Reading the key is deferred
+    // to explicit actions such as Test connection or Reload models.
     group(ui, p, "API key", |ui| {
         row(
             ui,
             p,
             |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("API key").semibold());
-                    if present {
-                        super::pill(ui, "Configured", p.ok, p);
-                    } else {
-                        super::pill(ui, "Not configured", p.warning, p);
-                    }
-                });
+                ui.label(RichText::new("API key").semibold());
                 ui.label(
-                    RichText::new(if present {
-                        "Saved in the OS credential store for this provider. Only paste a key here to replace it."
-                    } else {
-                        "Paste the provider's API key, then press Save key — Test connection saves it too."
-                    })
+                    RichText::new("Opening this page does not access the Keychain. A saved key is read only when you test a connection or reload models.")
                     .size(12.0)
                     .color(p.muted),
                 );
             },
             |ui| {
-                let edit = super::text_edit(
-                    &mut key,
-                    if present {
-                        "Enter a new key to replace the saved one"
-                    } else {
-                        "Paste API key"
-                    },
-                    CONTROL_WIDTH - 52.0,
-                )
-                .password(!show_key)
-                .font(egui::TextStyle::Monospace);
+                let edit = super::text_edit(&mut key, "Enter an API key to add or replace it", FIELD_WIDTH)
+                    .password(!show_key)
+                    .font(egui::TextStyle::Monospace);
                 ui.add(edit);
                 if super::small_button(ui, if show_key { "Hide" } else { "Show" }, p).clicked() {
                     show_key = !show_key;
@@ -838,21 +786,14 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             ui,
             p,
             "Key actions",
-            if present {
-                "Save the key typed above, or remove the saved one"
-            } else {
-                "Save the key typed above"
-            },
+            "Save the key typed above, or remove the saved one",
             |ui| {
                 let mut action = false;
                 if !key.trim().is_empty() && super::small_button(ui, "Save key", p).clicked() {
                     match crate::ai::save_key(provider, &key) {
                         Ok(()) => {
                             key.clear();
-                            ctx.data_mut(|d| {
-                                d.insert_temp(key_id, String::new());
-                                d.insert_temp(present_id, true);
-                            });
+                            ctx.data_mut(|d| d.insert_temp(key_id, String::new()));
                             app.ai_setup.reset();
                             app.toast("API key saved in OS credential store", false);
                         }
@@ -860,14 +801,11 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                     }
                     action = true;
                 }
-                if present && super::small_button(ui, "Remove key", p).clicked() {
+                if super::small_button(ui, "Remove key", p).clicked() {
                     match crate::ai::delete_key(provider) {
                         Ok(()) => {
                             key.clear();
-                            ctx.data_mut(|d| {
-                                d.insert_temp(key_id, String::new());
-                                d.insert_temp(present_id, false);
-                            });
+                            ctx.data_mut(|d| d.insert_temp(key_id, String::new()));
                             app.ai_setup.reset();
                             app.toast("API key removed", false);
                         }
@@ -910,18 +848,15 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                 let mut picked = false;
                 ui.horizontal(|ui| {
                     if app.settings.ai_models.is_empty() && app.ai_setup.models_task.is_none() {
-                        picked =
-                            super::text_field(ui, &mut draft.model, provider.model(), CONTROL_WIDTH - 26.0).changed();
+                        picked = super::text_field(ui, &mut draft.model, provider.model(), FIELD_WIDTH).changed();
                     } else {
                         egui::ComboBox::from_id_salt(("ai-model-list", provider.icon()))
                             .selected_text(&draft.model)
-                            .width(CONTROL_WIDTH - 26.0)
+                            .width(FIELD_WIDTH)
                             .show_ui(ui, |ui| {
                                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                                     for model in &app.settings.ai_models {
-                                        picked |= ui
-                                            .selectable_value(&mut draft.model, model.clone(), model)
-                                            .changed();
+                                        picked |= ui.selectable_value(&mut draft.model, model.clone(), model).changed();
                                     }
                                 });
                             });
@@ -945,7 +880,7 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             |ui| {
                 let mut chat_model = draft.chat_model.clone().unwrap_or_default();
                 let response =
-                    super::text_field(ui, &mut chat_model, "Leave empty to use the model above", CONTROL_WIDTH);
+                    super::text_field(ui, &mut chat_model, "Leave empty to use the model above", FIELD_WIDTH);
                 if response.changed() {
                     draft.chat_model = if chat_model.trim().is_empty() {
                         None
@@ -975,30 +910,24 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             p,
             "Context window",
             "Tokens the chat may use before auto-compaction summarizes the transcript",
-            |ui| super::text_field(ui, &mut draft.context_window, "128000", CONTROL_WIDTH).changed(),
+            |ui| super::text_field(ui, &mut draft.context_window, "128000", FIELD_WIDTH).changed(),
         );
-        setting(
-            ui,
-            p,
-            "Permission mode",
-            draft.chat_mode.hint(),
-            |ui| {
-                // The default mode only; the chat composer switches the live mode per session.
-                egui::ComboBox::from_id_salt("ai-chat-mode")
-                    .selected_text(draft.chat_mode.label())
-                    .width(CONTROL_WIDTH)
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            crate::settings::ChatMode::Plan,
-                            crate::settings::ChatMode::Build,
-                            crate::settings::ChatMode::Yolo,
-                        ] {
-                            ui.selectable_value(&mut draft.chat_mode, mode, mode.label());
-                        }
-                    });
-                false
-            },
-        );
+        setting(ui, p, "Permission mode", draft.chat_mode.hint(), |ui| {
+            // The default mode only; the chat composer switches the live mode per session.
+            egui::ComboBox::from_id_salt("ai-chat-mode")
+                .selected_text(draft.chat_mode.label())
+                .width(FIELD_WIDTH)
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        crate::settings::ChatMode::Plan,
+                        crate::settings::ChatMode::Build,
+                        crate::settings::ChatMode::Yolo,
+                    ] {
+                        ui.selectable_value(&mut draft.chat_mode, mode, mode.label());
+                    }
+                });
+            false
+        });
         setting(
             ui,
             p,
@@ -1241,7 +1170,7 @@ fn mcp(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>)
 
     let changed = match tab {
         McpTab::Access => {
-            mcp_access(ui, app, p);
+            mcp_access(ui, app, p, actions);
             false
         }
         McpTab::Permissions => mcp_permissions(ui, app, p, &mut policy),
@@ -1259,7 +1188,7 @@ fn mcp(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>)
     }
 }
 
-fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
+fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>) {
     let binary = std::env::var("APPIMAGE")
         .ok()
         .filter(|path| !path.is_empty())
@@ -1279,7 +1208,7 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
         if let Some(binary) = &binary {
             setting(ui, p, "Executable", binary, |ui| {
                 if super::tool_button(ui, "Copy path", p).clicked() {
-                    ui.ctx().copy_text(binary.clone());
+                    super::copy(ui.ctx(), binary.clone(), "path");
                 }
                 false
             });
@@ -1296,56 +1225,99 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
         );
     });
     if let Some(binary) = binary {
-        let id = egui::Id::new("mcp-client-filter");
-        let mut filter = ui
-            .ctx()
-            .data_mut(|data| data.get_temp::<String>(id))
-            .unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Find a client").color(p.muted));
-            ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Search clients"));
-        });
-        ui.ctx().data_mut(|data| data.insert_temp(id, filter.clone()));
         group(ui, p, "Client configuration", |ui| {
-            for &agent in crate::mcp::install::Client::ALL {
-                let client = agent.name();
-                if !client.to_lowercase().contains(&filter.to_lowercase()) {
-                    continue;
-                }
-                setting(ui, p, client, agent.hint(), |ui| {
-                    if agent.can_install() {
-                        let install = ui.add_enabled(
-                            !app.settings.read_only && app.mcp_install.is_none(),
-                            egui::Button::new("Install"),
+            let id = egui::Id::new("mcp-client-config-tab");
+            let mut selected = ui
+                .ctx()
+                .data_mut(|data| data.get_temp(id))
+                .unwrap_or(app.settings.ai_provider);
+            let tabs_width = ui.available_width();
+            ui.add_space(-space::XS);
+            ui.allocate_ui_with_layout(
+                egui::vec2(tabs_width, PROVIDER_TAB_BAR_HEIGHT),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.spacing_mut().scroll.floating = false;
+                    egui::ScrollArea::horizontal()
+                        .id_salt("mcp-provider-tabs-scroll")
+                        .max_height(PROVIDER_TAB_BAR_HEIGHT)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.horizontal(|ui| {
+                                    for provider in crate::ai::Provider::ALL {
+                                        if provider_config_tab(ui, provider, selected == provider, p).clicked() {
+                                            selected = provider;
+                                        }
+                                    }
+                                });
+                                ui.add_space(PROVIDER_TAB_SCROLLBAR_GAP);
+                            });
+                        });
+                },
+            );
+            ui.ctx().data_mut(|data| data.insert_temp(id, selected));
+            ui.add_space(space::XS * 2.0);
+            let code_width = ui.available_width();
+            let config = provider_mcp_configuration(selected, &binary);
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(radius::M)
+                .inner_margin(margin(space::M))
+                .show(ui, |ui| {
+                    ui.set_width((code_width - space::M * 2.0).max(0.0));
+                    let top = ui.cursor().top();
+                    ui.add(egui::Label::new(RichText::new(&config).monospace().color(p.text)).wrap());
+                    // The actions share the configuration's first line, pinned to the top right.
+                    let actions_rect = egui::Rect::from_min_max(
+                        egui::pos2(ui.max_rect().right() - 180.0, top),
+                        egui::pos2(ui.max_rect().right(), top + 22.0),
+                    );
+                    let mut row = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(actions_rect)
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    let copy = super::icon_button(&mut row, super::Icon::Copy, "Copy configuration", p);
+                    copy.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("Copy {} configuration", selected.name()),
+                        )
+                    });
+                    if copy.clicked() {
+                        row.ctx().copy_text(config.clone());
+                        actions.push(Action::Toast(
+                            format!("Copied {} configuration", selected.name()),
+                            false,
+                        ));
+                    }
+                    if let Some(client) = provider_client(selected) {
+                        let busy = app.mcp_install.is_some();
+                        let install = row.add_enabled(
+                            !busy && !app.settings.read_only,
+                            super::Button::new(if busy { "Installing…" } else { "Install" }, p),
                         );
                         install.widget_info(|| {
                             egui::WidgetInfo::labeled(
                                 egui::WidgetType::Button,
-                                install.enabled(),
-                                format!("Install {client}"),
+                                true,
+                                format!("Install into {}", client.name()),
                             )
                         });
                         if install.clicked() {
-                            let executable = binary.clone();
-                            app.mcp_install = Some(crate::task::Task::spawn(ui.ctx(), async move {
-                                crate::mcp::install::install(agent, executable).await
-                            }));
+                            let ctx = row.ctx().clone();
+                            app.mcp_install = Some(crate::task::Task::spawn(
+                                &ctx,
+                                crate::mcp::install::install(client, binary.clone()),
+                            ));
                         }
                     }
-                    let response = super::tool_button(ui, "Copy configuration", p);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            format!("Copy {client} configuration"),
-                        )
-                    });
-                    if response.clicked() {
-                        ui.ctx().copy_text(agent.configuration(&binary));
-                    }
-                    false
                 });
-            }
         });
     }
     group(ui, p, "HTTP access", |ui| {
@@ -1364,18 +1336,99 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
         {
             setting(ui, p, "Last reported URL", url, |ui| {
                 if super::tool_button(ui, "Copy URL", p).clicked() {
-                    ui.ctx().copy_text(url.to_owned());
+                    super::copy(ui.ctx(), url, "URL");
                 }
                 false
             });
             setting(ui, p, "Bearer token", "Keep this token private.", |ui| {
                 if super::tool_button(ui, "Copy token", p).clicked() {
-                    ui.ctx().copy_text(token.to_owned());
+                    super::copy(ui.ctx(), token, "token");
                 }
                 false
             });
         }
     });
+}
+
+/// Height of each provider tab in the client configuration picker.
+const PROVIDER_TAB_HEIGHT: f32 = 40.0;
+/// Gap between the bottom of a provider tab and the horizontal scrollbar under the row.
+const PROVIDER_TAB_SCROLLBAR_GAP: f32 = 6.0;
+/// Tab row height: the tabs, the gap, and room for the scrollbar itself.
+const PROVIDER_TAB_BAR_HEIGHT: f32 = PROVIDER_TAB_HEIGHT + PROVIDER_TAB_SCROLLBAR_GAP + 12.0;
+
+fn provider_config_tab(
+    ui: &mut egui::Ui,
+    provider: crate::ai::Provider,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let label = provider.name();
+    let color = if selected { p.text } else { p.muted };
+    let font = egui::FontId::new(
+        13.5,
+        if selected {
+            crate::theme::medium()
+        } else {
+            egui::FontFamily::Proportional
+        },
+    );
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
+    let size = egui::vec2(galley.size().x + 49.0, PROVIDER_TAB_HEIGHT);
+    // The whole item is one click target; the glyph and label are only painted into it.
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if selected || response.hovered() {
+        ui.painter()
+            .rect_filled(rect, radius::S, if response.hovered() { p.hover() } else { p.panel });
+    }
+    let glyph_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 10.0, rect.center().y - 11.0),
+        egui::vec2(16.0, 22.0),
+    );
+    // `new_child` paints into the item without moving the row's cursor, so tabs stay in line.
+    // `glyph::provider` nudges the Anthropic mark down for other compact rows; undo that here
+    // so it sits level with the label.
+    let glyph_offset = if provider == crate::ai::Provider::Anthropic {
+        -4.0
+    } else {
+        0.0
+    };
+    let mut glyph = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(glyph_rect.translate(egui::vec2(0.0, glyph_offset)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    super::glyph::provider(&mut glyph, provider, 16.0, color);
+    let text_pos = egui::pos2(glyph_rect.right() + space::XS, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text_pos, galley, color);
+    if selected {
+        ui.painter().hline(
+            rect.x_range().shrink(7.0),
+            rect.top() + 1.0,
+            egui::Stroke::new(2.0, p.accent),
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The agent whose settings file a provider tab configures, if the tab names one.
+fn provider_client(provider: crate::ai::Provider) -> Option<crate::mcp::install::Client> {
+    use crate::ai::Provider;
+    use crate::mcp::install::Client;
+    match provider {
+        Provider::OpenAi => Some(Client::Codex),
+        Provider::Anthropic => Some(Client::Claude),
+        Provider::Gemini => Some(Client::Gemini),
+        Provider::GitHub => Some(Client::Copilot),
+        _ => None,
+    }
+}
+
+fn provider_mcp_configuration(provider: crate::ai::Provider, binary: &str) -> String {
+    provider_client(provider)
+        .unwrap_or(crate::mcp::install::Client::Claude)
+        .configuration(binary)
 }
 
 fn mcp_checkbox(ui: &mut egui::Ui, value: &mut bool, visible: &str, label: &str, p: &Palette) -> bool {
@@ -1400,7 +1453,7 @@ fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate
         };
         changed |= setting(ui, p, "Allowed actions", hint, |ui| {
             let mut selected = false;
-            super::select(ui, label, CONTROL_WIDTH, p, |ui| {
+            super::select(ui, label, FIELD_WIDTH, p, |ui| {
                 for (mode, title) in [
                     (Mode::ReadOnly, "Read only"),
                     (Mode::ReadWrite, "Read and change"),
@@ -1507,7 +1560,7 @@ fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate
                     "Separate names with commas. An empty list denies all namespaces.",
                     |ui| {
                         let apply = super::tool_button(ui, "Apply", p).clicked();
-                        super::text_field(ui, &mut draft, "shop, payments", 175.0);
+                        super::text_field(ui, &mut draft, "shop, payments", FIELD_WIDTH);
                         if apply {
                             *namespaces = draft
                                 .split(',')
@@ -1681,7 +1734,7 @@ fn clusters(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         for c in &app.catalog.clusters {
             let mut name = app.settings.cluster_names.get(&c.id).cloned().unwrap_or_default();
             changed |= setting(ui, p, &c.context, &c.server, |ui| {
-                let edited = super::text_field(ui, &mut name, &c.context, CONTROL_WIDTH).changed();
+                let edited = super::text_field(ui, &mut name, &c.context, FIELD_WIDTH).changed();
                 if edited {
                     if name.trim().is_empty() {
                         app.settings.cluster_names.remove(&c.id);
@@ -2076,7 +2129,7 @@ fn display_scale(ui: &mut egui::Ui, value: &mut Option<f32>, auto: f32, p: &Pale
         Some(scale) => percent(scale),
     };
     ui.push_id("prefs-display-scale", |ui| {
-        super::select(ui, &shown, 120.0, p, |ui| {
+        super::select(ui, &shown, FIELD_WIDTH, p, |ui| {
             if ui
                 .selectable_label(value.is_none(), format!("Auto ({})", percent(auto)))
                 .clicked()
@@ -2101,7 +2154,7 @@ fn display_scale(ui: &mut egui::Ui, value: &mut Option<f32>, auto: f32, p: &Pale
 fn font_size(ui: &mut egui::Ui, value: &mut f32, id: &str, sizes: &[f32], p: &Palette) -> bool {
     let mut changed = false;
     ui.push_id(id, |ui| {
-        super::select(ui, &format!("{value} pt"), 120.0, p, |ui| {
+        super::select(ui, &format!("{value} pt"), FIELD_WIDTH, p, |ui| {
             for &size in sizes {
                 if ui.selectable_label(*value == size, format!("{size} pt")).clicked() {
                     *value = size;

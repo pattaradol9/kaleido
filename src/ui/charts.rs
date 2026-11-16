@@ -167,15 +167,69 @@ pub fn area(
     height: f32,
     p: &Palette,
 ) {
+    let top = [0.2, 0.4, 0.6, 0.8, 1.0]
+        .into_iter()
+        .find(|t| samples.iter().all(|&s| s <= t * 0.96))
+        .unwrap_or(1.0);
+    let percent = |v: f32| format!("{:.0}%", v * 100.0);
+    let hover = |v: f32| format!("{:.1}%", v * 100.0);
+    let empty = format!("Collecting samples, one every {step_secs} s…");
+    plot(
+        ui, samples, step_secs, top, &percent, &hover, level, &empty, color, height, p,
+    );
+}
+
+/// An area chart like [`area`] for amounts rather than shares, such as requests per second. The
+/// scale is the next round number above the largest sample; `format` writes an amount.
+#[allow(clippy::too_many_arguments)]
+pub fn values(
+    ui: &mut egui::Ui,
+    samples: &[f32],
+    step_secs: u64,
+    format: &dyn Fn(f32) -> String,
+    empty: &str,
+    color: Color32,
+    height: f32,
+    p: &Palette,
+) {
+    let top = nice_top(samples.iter().copied().fold(0.0, f32::max));
+    plot(
+        ui, samples, step_secs, top, format, format, None, empty, color, height, p,
+    );
+}
+
+/// The smallest of 1, 2, 2.5 and 5 times a power of ten that holds `max` with a little room.
+fn nice_top(max: f32) -> f32 {
+    if max <= 0.0 || !max.is_finite() {
+        return 1.0;
+    }
+    let magnitude = 10f32.powf(max.log10().floor());
+    [1.0, 2.0, 2.5, 5.0, 10.0]
+        .into_iter()
+        .map(|f| f * magnitude)
+        .find(|t| max <= t * 0.96)
+        .unwrap_or(10.0 * magnitude)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plot(
+    ui: &mut egui::Ui,
+    samples: &[f32],
+    step_secs: u64,
+    top: f32,
+    axis: &dyn Fn(f32) -> String,
+    hover: &dyn Fn(f32) -> String,
+    level: Option<(f32, &str)>,
+    empty: &str,
+    color: Color32,
+    height: f32,
+    p: &Palette,
+) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plot = Rect::from_min_max(
         pos2(rect.left() + 38.0, rect.top() + 6.0),
         pos2(rect.right() - 4.0, rect.bottom() - 18.0),
     );
-    let top = [0.2, 0.4, 0.6, 0.8, 1.0]
-        .into_iter()
-        .find(|t| samples.iter().all(|&s| s <= t * 0.96))
-        .unwrap_or(1.0);
     let grid = Stroke::new(1.0, p.border.gamma_multiply(0.8));
     for g in [0.0, 0.5, 1.0] {
         let y = (plot.bottom() - plot.height() * g).round() + 0.5;
@@ -184,7 +238,7 @@ pub fn area(
         painter.text(
             pos2(rect.left(), y),
             Align2::LEFT_CENTER,
-            format!("{:.0}%", top * g * 100.0),
+            axis(top * g),
             FontId::proportional(11.0),
             p.muted,
         );
@@ -193,7 +247,7 @@ pub fn area(
         ui.painter().text(
             plot.center(),
             Align2::CENTER_CENTER,
-            format!("Collecting samples, one every {step_secs} s…"),
+            empty,
             FontId::proportional(12.5),
             p.muted,
         );
@@ -282,7 +336,7 @@ pub fn area(
         } else {
             format!("{age} s ago")
         };
-        response.on_hover_text(format!("{:.1}%  ·  {when}", samples[i] * 100.0));
+        response.on_hover_text(format!("{}  ·  {when}", hover(samples[i])));
     }
 }
 
@@ -350,6 +404,18 @@ mod shorten_tests {
         // The regression: a label wider than its slot used to spin forever on resize.
         assert_eq!(shorten("Overview", |_| false), "O…");
         assert_eq!(shorten("ab", |_| false), "a…");
+    }
+
+    #[test]
+    fn scales_round_up_to_a_tidy_number() {
+        use super::nice_top;
+        assert_eq!(nice_top(0.0), 1.0);
+        assert_eq!(nice_top(0.9), 1.0);
+        assert_eq!(nice_top(1.5), 2.0);
+        assert_eq!(nice_top(2.3), 2.5);
+        assert_eq!(nice_top(37.0), 50.0);
+        assert_eq!(nice_top(480.0), 500.0);
+        assert_eq!(nice_top(990.0), 1000.0);
     }
 
     #[test]

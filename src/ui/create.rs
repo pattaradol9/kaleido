@@ -1116,7 +1116,7 @@ fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
                     .on_hover_text("Copy the YAML")
                     .clicked()
                 {
-                    ui.ctx().copy_text(yaml.to_string());
+                    super::copy(ui.ctx(), yaml, "YAML");
                 }
             });
         },

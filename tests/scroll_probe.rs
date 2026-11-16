@@ -209,7 +209,11 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
         h.step();
     };
     let view_top = |_h: &mut Harness<'_, App>| {
-        kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|s| s.view_top)
+        kaleido::ui::chat::SCROLL_PROBE
+            .lock()
+            .unwrap()
+            .last()
+            .map(|s| s.view_top)
     };
 
     // Wheel down to the bottom, so following attaches.
@@ -232,8 +236,12 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
     }
     let parked_up = view_top(&mut h);
     eprintln!("after up ticks: {after_up:?}, after parking: {parked_up:?}");
-    let Some(after_up) = after_up else { panic!("no probe samples") };
-    let Some(parked_up) = parked_up else { panic!("no probe samples") };
+    let Some(after_up) = after_up else {
+        panic!("no probe samples")
+    };
+    let Some(parked_up) = parked_up else {
+        panic!("no probe samples")
+    };
     assert!(
         (after_up - parked_up).abs() < 0.001,
         "the view snapped or drifted after small upward scrolls: {after_up} -> {parked_up}"
@@ -245,8 +253,12 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
     wheel_tick(&mut h, -15.0);
     let after_down = view_top(&mut h);
     eprintln!("before down tick: {before_down:?}, after: {after_down:?}");
-    let Some(before_down) = before_down else { panic!("no probe samples") };
-    let Some(after_down) = after_down else { panic!("no probe samples") };
+    let Some(before_down) = before_down else {
+        panic!("no probe samples")
+    };
+    let Some(after_down) = after_down else {
+        panic!("no probe samples")
+    };
     assert!(
         (before_down - after_down).abs() < 40.0,
         "one small downward tick teleported the view: {before_down} -> {after_down}"
@@ -257,14 +269,22 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
         wheel_tick(&mut h, -70.0);
     }
     let bottom = view_top(&mut h);
-    let height = kaleido::ui::chat::SCROLL_PROBE.lock().unwrap().last().map(|s| s.content_height);
+    let height = kaleido::ui::chat::SCROLL_PROBE
+        .lock()
+        .unwrap()
+        .last()
+        .map(|s| s.content_height);
     eprintln!("after hard wheeling down: {bottom:?}, content height {height:?}");
     for _ in 0..30 {
         h.step();
     }
     let parked_bottom = view_top(&mut h);
-    let Some(bottom) = bottom else { panic!("no probe samples") };
-    let Some(parked_bottom) = parked_bottom else { panic!("no probe samples") };
+    let Some(bottom) = bottom else {
+        panic!("no probe samples")
+    };
+    let Some(parked_bottom) = parked_bottom else {
+        panic!("no probe samples")
+    };
     assert!(
         (bottom - parked_bottom).abs() < 0.001,
         "the view drifted at the bottom after re-attaching: {bottom} -> {parked_bottom}"
@@ -447,28 +467,49 @@ fn bisect_which_content_oscillates_at_fractional_scale() {
         let mut heights: Vec<f32> = samples.iter().map(|s| s.content_height).collect();
         heights.sort_by(|a, b| a.partial_cmp(b).unwrap());
         heights.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-        eprintln!("{label}: unique content heights {heights:?} over {} frames", samples.len());
+        eprintln!(
+            "{label}: unique content heights {heights:?} over {} frames",
+            samples.len()
+        );
     };
 
     probe_heights("plain text", vec![message(kaleido::ui::chat::Role::Assistant, plain)]);
-    probe_heights("markdown no table", vec![message(kaleido::ui::chat::Role::Assistant, markdown_no_table)]);
-    probe_heights("markdown with table", vec![message(kaleido::ui::chat::Role::Assistant, markdown_table)]);
-    probe_heights("two plain", vec![
-        message(kaleido::ui::chat::Role::User, "Which nodes use the most CPU?"),
-        message(kaleido::ui::chat::Role::Assistant, plain),
-    ]);
-    probe_heights("two markdown", vec![
-        message(kaleido::ui::chat::Role::Assistant, markdown_no_table),
-        message(kaleido::ui::chat::Role::Assistant, markdown_table),
-    ]);
-    probe_heights("user then assistant", vec![
-        message(kaleido::ui::chat::Role::User, "Which nodes use the most CPU?"),
-        message(kaleido::ui::chat::Role::Assistant, markdown_table),
-    ]);
-    probe_heights("assistant then assistant", vec![
-        message(kaleido::ui::chat::Role::Assistant, markdown_no_table),
-        message(kaleido::ui::chat::Role::Assistant, markdown_table),
-    ]);
+    probe_heights(
+        "markdown no table",
+        vec![message(kaleido::ui::chat::Role::Assistant, markdown_no_table)],
+    );
+    probe_heights(
+        "markdown with table",
+        vec![message(kaleido::ui::chat::Role::Assistant, markdown_table)],
+    );
+    probe_heights(
+        "two plain",
+        vec![
+            message(kaleido::ui::chat::Role::User, "Which nodes use the most CPU?"),
+            message(kaleido::ui::chat::Role::Assistant, plain),
+        ],
+    );
+    probe_heights(
+        "two markdown",
+        vec![
+            message(kaleido::ui::chat::Role::Assistant, markdown_no_table),
+            message(kaleido::ui::chat::Role::Assistant, markdown_table),
+        ],
+    );
+    probe_heights(
+        "user then assistant",
+        vec![
+            message(kaleido::ui::chat::Role::User, "Which nodes use the most CPU?"),
+            message(kaleido::ui::chat::Role::Assistant, markdown_table),
+        ],
+    );
+    probe_heights(
+        "assistant then assistant",
+        vec![
+            message(kaleido::ui::chat::Role::Assistant, markdown_no_table),
+            message(kaleido::ui::chat::Role::Assistant, markdown_table),
+        ],
+    );
     probe_heights("full session", session.messages.clone());
 }
 
@@ -648,9 +689,7 @@ fn find_the_vanishing_block_at(width: f32, height: f32, ppp: f32) {
             .last()
             .map(|s| s.content_height)
             .unwrap_or_default();
-        let present = |needle: &str| -> bool {
-            h.query_all_by_label_contains(needle).next().is_some()
-        };
+        let present = |needle: &str| -> bool { h.query_all_by_label_contains(needle).next().is_some() };
         let sample = (
             content,
             present("Which nodes use the most CPU"),

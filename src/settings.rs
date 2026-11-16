@@ -47,13 +47,6 @@ pub struct Settings {
     /// Path to the istioctl binary; empty means `istioctl` from `PATH`. Upgrades need the istioctl
     /// of the version being installed, so this is the one to change before an upgrade.
     pub istioctl_path: String,
-    /// Whether add-on sections are shown in each cluster's sidebar.
-    #[serde(default = "enabled_by_default")]
-    pub show_helm_menu: bool,
-    #[serde(default = "enabled_by_default")]
-    pub show_istio_menu: bool,
-    #[serde(default = "enabled_by_default")]
-    pub show_cert_manager_menu: bool,
     /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
     pub observe_image: String,
     /// API base URL for the selected BYOK Traffic query provider.
@@ -199,9 +192,6 @@ impl Default for Settings {
             shell: String::new(),
             helm_path: String::new(),
             istioctl_path: String::new(),
-            show_helm_menu: true,
-            show_istio_menu: true,
-            show_cert_manager_menu: true,
             observe_image: String::new(),
             ai_provider: crate::ai::Provider::default(),
             ai_endpoint: "https://api.openai.com/v1".into(),

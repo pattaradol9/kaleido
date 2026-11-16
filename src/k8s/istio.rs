@@ -1846,6 +1846,17 @@ pub fn discover_in(conn: &Connection) -> Mesh {
     )
 }
 
+/// Whether an `istiod` runs in the cluster, from the Deployment watch; `None` until that watch has
+/// loaded, or when it cannot be read.
+pub fn installed(conn: &Connection) -> Option<bool> {
+    let store = conn.store(WATCHED[0])?;
+    let snapshot = store.read();
+    if snapshot.state != super::store::StoreState::Ready {
+        return None;
+    }
+    Some(snapshot.items.values().any(|d| control_plane(d).is_some()))
+}
+
 /// The IstioOperator that reinstalls a mesh with its own settings, rebuilt from the
 /// `original-values` of the `values-<revision>` ConfigMap, which holds what was passed at install.
 ///

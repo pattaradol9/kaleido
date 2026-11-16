@@ -58,7 +58,10 @@ const ATTACH_THUMB: f32 = 64.0;
 const MESSAGE_THUMB: f32 = 96.0;
 
 /// Width of the composer's model select.
-const MODEL_SELECT_WIDTH: f32 = 180.0;
+const MODEL_SELECT_WIDTH: f32 = 240.0;
+
+/// Equal hit targets for the history, new-chat and clear actions in the Chat header.
+const HEADER_ACTION_WIDTH: f32 = 56.0;
 
 /// The width of the composer's popovers — the model menu and the context detail — shared so the
 /// two panels read as one column, ZCode's shape for both.
@@ -1442,10 +1445,11 @@ fn dispatch_choices(
                     Some(conn) => {
                         let name = call.name.clone();
                         let arguments = call.arguments.clone();
-                        let precheck = Task::spawn(
-                            ctx,
-                            async move { crate::ai::tools::check(&conn, &name, &arguments).await },
-                        );
+                        let precheck =
+                            Task::spawn(
+                                ctx,
+                                async move { crate::ai::tools::check(&conn, &name, &arguments).await },
+                            );
                         chat.prechecks.push((call, precheck, true));
                     }
                     None => {
@@ -1518,7 +1522,11 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         }
     };
 
-    let mut kinds: Vec<String> = conn.resources.values().map(|info| info.resource.kind.clone()).collect();
+    let mut kinds: Vec<String> = conn
+        .resources()
+        .values()
+        .map(|info| info.resource.kind.clone())
+        .collect();
     kinds.sort();
     kinds.dedup();
     let truncated = kinds.len() > PROMPT_KINDS;
@@ -1573,7 +1581,9 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         .iter()
         .map(|def| {
             def.description.len()
-                + serde_json::to_string(&def.parameters).map(|text| text.len()).unwrap_or(0)
+                + serde_json::to_string(&def.parameters)
+                    .map(|text| text.len())
+                    .unwrap_or(0)
         })
         .sum();
     let messages_chars: usize = turns
@@ -1633,6 +1643,7 @@ fn page_label(page: &Page) -> String {
         Page::Traffic => "Traffic".into(),
         Page::HelmCharts => "Helm charts".into(),
         Page::HelmReleases => "Helm releases".into(),
+        Page::IstioDashboard => "Istio dashboard".into(),
         Page::IstioUpgrade => "Istio upgrade".into(),
         Page::Chat => "AI assistant chat".into(),
     }
@@ -2331,11 +2342,15 @@ fn cap(text: &str, limit: usize) -> String {
 }
 
 /// Suggestions offered while the transcript is empty, each with the glyph its pill carries.
-const SUGGESTIONS: [(super::Icon, &str); 4] = [
+const SUGGESTIONS: [(super::Icon, &str); 8] = [
     (super::Icon::Search, "Why are pods crashing in namespace X?"),
-    (super::Icon::Scale, "Scale a deployment"),
+    (super::Icon::Scale, "Which deployments have unavailable replicas?"),
     (super::Icon::Pulse, "Show recent warning events"),
-    (super::Icon::Server, "Which nodes use the most CPU?"),
+    (super::Icon::Server, "Which nodes have the most CPU pressure?"),
+    (super::Icon::Network, "Find services without ready endpoints"),
+    (super::Icon::Network, "Summarize traffic to service X"),
+    (super::Icon::Istio, "Check Istio health and control plane versions"),
+    (super::Icon::Search, "What changed in the cluster recently?"),
 ];
 
 /// The Assistant page: the conversation with this cluster, filling the central panel, with the
@@ -2360,9 +2375,19 @@ pub fn page(
         ui.spacing_mut().item_spacing.x = space::S;
         super::glyph::show(ui, super::Icon::Sparkle, 16.0, p.accent);
         ui.label(RichText::new("AI Assistant").size(15.0).semibold().color(p.text));
+        let context_label = format!("Context: {}", view.entry.context);
+        let context_width = (ui.available_width() - 3.0 * (HEADER_ACTION_WIDTH + space::S) - 150.0).clamp(80.0, 300.0);
+        ui.add_sized(
+            egui::vec2(context_width, size::CONTROL),
+            egui::Label::new(RichText::new(context_label).size(11.5).color(p.muted)).truncate(),
+        )
+        .on_hover_text(format!("Connected to Kubernetes context: {}", view.entry.context));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_height(size::CONTROL);
-            if super::small_button(ui, "Clear", p).clicked() {
+            if ui
+                .add(super::Button::new("Clear", p).small().min_width(HEADER_ACTION_WIDTH))
+                .clicked()
+            {
                 view.chat.clear();
             }
             let new_chat = ui
@@ -2370,7 +2395,8 @@ pub fn page(
                     super::Button::new("", p)
                         .small()
                         .icon(super::Icon::Plus)
-                        .name("New chat"),
+                        .name("New chat")
+                        .min_width(HEADER_ACTION_WIDTH),
                 )
                 .on_hover_text("New chat");
             if new_chat.clicked() {
@@ -2404,10 +2430,10 @@ pub fn page(
         let mut transcript = ui.new_child(
             egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(own.min, own.max + egui::vec2(reach, 0.0))),
         );
-                egui::ScrollArea::vertical()
-                    .id_salt(transcript_id)
-                    .auto_shrink([false, false])
-                    .max_height(height)
+        egui::ScrollArea::vertical()
+            .id_salt(transcript_id)
+            .auto_shrink([false, false])
+            .max_height(height)
             .content_margin(egui::Margin {
                 right: reach as i8,
                 ..egui::Margin::ZERO
@@ -2489,11 +2515,7 @@ pub fn page(
                                     // persistent `caches` would grow without bound and never
                                     // be reused — the committed message gets its entries then.
                                     Block::Text(text) => {
-                                        egui_commonmark::CommonMarkViewer::new().show(
-                                            ui,
-                                            &mut scratch.cache,
-                                            &text,
-                                        );
+                                        egui_commonmark::CommonMarkViewer::new().show(ui, &mut scratch.cache, &text);
                                     }
                                     Block::Table(table) => {
                                         render_chat_table(ui, &table, p);
@@ -2525,11 +2547,8 @@ pub fn page(
                 // the clamped bottom. Judging by position alone re-attached on the smallest
                 // downward tick while reading near the tail, and the pin then yanked the view
                 // back down — a snap trap that fought every small scroll around the end.
-                let in_transcript = ui.input(|i| {
-                    i.pointer
-                        .interact_pos()
-                        .is_some_and(|pos| ui.clip_rect().contains(pos))
-                });
+                let in_transcript =
+                    ui.input(|i| i.pointer.interact_pos().is_some_and(|pos| ui.clip_rect().contains(pos)));
                 let wheel_y = ui.input(|i| i.smooth_scroll_delta.y);
                 if in_transcript && wheel_y > 0.0 {
                     *follow = false;
@@ -2574,10 +2593,7 @@ pub fn page(
                             .map(|s| {
                                 format!(
                                     "t={millis} view_top={:.2} content={:.2} viewport={:.2} following={}",
-                                    s.view_top,
-                                    s.content_height,
-                                    s.viewport_height,
-                                    s.following
+                                    s.view_top, s.content_height, s.viewport_height, s.following
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -2809,9 +2825,8 @@ pub fn page(
                     // One request at a time: the assistant's turn, any tool run and any approval
                     // card have to settle before the next question goes out. Images go out alone
                     // too, when the user attached some without writing anything.
-                    let can_send = (!view.chat.input.is_empty() || !view.chat.attachments.is_empty())
-                        && !running
-                        && !pending;
+                    let can_send =
+                        (!view.chat.input.is_empty() || !view.chat.attachments.is_empty()) && !running && !pending;
                     if running {
                         // The turn is in flight: this slot stops it instead of sending.
                         if ui
@@ -2911,7 +2926,8 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             super::Button::new("", p)
                 .small()
                 .icon(super::Icon::History)
-                .name("Chat history"),
+                .name("Chat history")
+                .min_width(HEADER_ACTION_WIDTH),
         )
         .on_hover_text("Chat history");
     egui::Popup::menu(&response).width(HISTORY_WIDTH).show(|ui| {
@@ -3090,7 +3106,7 @@ fn model_select(ui: &mut egui::Ui, settings: &Settings, models: &[String], p: &P
         ui.spacing_mut().item_spacing.y = 0.0;
         // Where the catalog came from, and the way to change it, like ZCode's model menu header.
         if popover_header(ui, settings.ai_provider, p) {
-            actions.push(Action::ShowPreferences);
+            actions.push(Action::ShowAiPreferences);
             ui.close();
         }
         popover_divider(ui, p);
@@ -3120,6 +3136,7 @@ fn model_select(ui: &mut egui::Ui, settings: &Settings, models: &[String], p: &P
 }
 /// A hairline across a composer popover, drawn as the one-point row it occupies.
 fn popover_divider(ui: &mut egui::Ui, p: &Palette) {
+    ui.add_space(space::XS);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().hline(
         rect.x_range(),
@@ -3131,7 +3148,7 @@ fn popover_divider(ui: &mut egui::Ui, p: &Palette) {
 /// The provider header of the model menu: its brand mark, name and a small "API" tag, with the
 /// chevron that says it leads somewhere. True when clicked.
 fn popover_header(ui: &mut egui::Ui, provider: Provider, p: &Palette) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     if response.hovered() {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(radius::M), p.hover());
@@ -3147,6 +3164,9 @@ fn popover_header(ui: &mut egui::Ui, provider: Provider, p: &Palette) -> bool {
     ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
         glyph::provider(ui, provider, icon, p.text);
     });
+    // The icon's nested UI occupies the same row; restore the outer vertical cursor to the end
+    // of the header so the divider below always lands between this row and the Models heading.
+    ui.advance_cursor_after_rect(rect);
     let painter = ui.painter();
     let name = painter.layout_no_wrap(provider.name().to_owned(), egui::FontId::proportional(13.5), p.text);
     let name_x = icon_rect.right() + space::S;
@@ -3370,91 +3390,96 @@ fn context_ring(
         let to = center + radius * egui::vec2(a1.cos(), a1.sin());
         ui.painter().line_segment([from, to], Stroke::new(stroke_width, color));
     }
-    egui::Tooltip::for_enabled(&hover).width(POPUP_WIDTH).show(|ui| {
-        // The same column as the model menu: this popover and that one open together at
-        // [`POPUP_WIDTH`], and both floors keep the frame from shrinking to its text.
-        ui.set_min_width(POPUP_CONTENT);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Context window").size(13.0).semibold().color(p.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {} ({:.1}%)",
-                        k_tokens(used),
-                        k_tokens(window),
-                        fraction * 100.0
-                    ))
-                    .monospace()
+    egui::Tooltip::for_widget(&hover)
+        .width(POPUP_WIDTH)
+        .popup
+        .open(hover.hovered())
+        .show(|ui| {
+            // The same column as the model menu: this popover and that one open together at
+            // [`POPUP_WIDTH`], and both floors keep the frame from shrinking to its text.
+            ui.set_min_width(POPUP_CONTENT);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Context window").size(13.0).semibold().color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {} ({:.1}%)",
+                            k_tokens(used),
+                            k_tokens(window),
+                            fraction * 100.0
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(p.muted),
+                    );
+                });
+            });
+            ui.add_space(space::S);
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(bar, egui::CornerRadius::same(3), p.tint(p.text, p.card, 0.10));
+            let filled =
+                egui::Rect::from_min_size(bar.min, egui::vec2((bar.width() * fraction).max(3.0), bar.height()));
+            // The bar is the accent while all is well and the warning colour once compaction is
+            // in sight, matching the ring's own colour.
+            ui.painter().rect_filled(
+                filled,
+                egui::CornerRadius::same(3),
+                if fraction > COMPACT_THRESHOLD {
+                    p.warning
+                } else {
+                    p.accent
+                },
+            );
+            ui.add_space(space::S);
+            match breakdown {
+                Some(breakdown) => {
+                    let total = (breakdown.system_tokens + breakdown.tools_tokens + breakdown.messages_tokens).max(1);
+                    // Largest first, like ZCode's list: the section that costs the most is the one
+                    // worth acting on.
+                    let mut sections = [
+                        ("Messages", breakdown.messages_tokens),
+                        ("System prompt", breakdown.system_tokens),
+                        ("Tools", breakdown.tools_tokens),
+                    ];
+                    sections.sort_by_key(|&(_, tokens)| std::cmp::Reverse(tokens));
+                    for (label, tokens) in sections {
+                        context_section(ui, label, tokens as f32 / total as f32, p);
+                    }
+                    if used > 0 && cache_read_tokens > 0 {
+                        let hit = (cache_read_tokens as f32 / used as f32 * 100.0).min(100.0);
+                        ui.add_space(space::XS);
+                        popover_divider(ui, p);
+                        ui.add_space(space::XS);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Average cache hit rate").size(12.5).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.1}%", hit))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(p.text),
+                                );
+                            });
+                        });
+                    }
+                }
+                None => {
+                    ui.label(
+                        RichText::new("The sections fill in once the first turn reports its context size.")
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                }
+            }
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new("The transcript is summarized past 85%.")
                     .size(11.0)
                     .color(p.muted),
-                );
-            });
+            );
         });
-        ui.add_space(space::S);
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(bar, egui::CornerRadius::same(3), p.tint(p.text, p.card, 0.10));
-        let filled = egui::Rect::from_min_size(bar.min, egui::vec2((bar.width() * fraction).max(3.0), bar.height()));
-        // The bar is the accent while all is well and the warning colour once compaction is
-        // in sight, matching the ring's own colour.
-        ui.painter().rect_filled(
-            filled,
-            egui::CornerRadius::same(3),
-            if fraction > COMPACT_THRESHOLD {
-                p.warning
-            } else {
-                p.accent
-            },
-        );
-        ui.add_space(space::S);
-        match breakdown {
-            Some(breakdown) => {
-                let total = (breakdown.system_tokens + breakdown.tools_tokens + breakdown.messages_tokens).max(1);
-                // Largest first, like ZCode's list: the section that costs the most is the one
-                // worth acting on.
-                let mut sections = [
-                    ("Messages", breakdown.messages_tokens),
-                    ("System prompt", breakdown.system_tokens),
-                    ("Tools", breakdown.tools_tokens),
-                ];
-                sections.sort_by_key(|&(_, tokens)| std::cmp::Reverse(tokens));
-                for (label, tokens) in sections {
-                    context_section(ui, label, tokens as f32 / total as f32, p);
-                }
-                if used > 0 && cache_read_tokens > 0 {
-                    let hit = (cache_read_tokens as f32 / used as f32 * 100.0).min(100.0);
-                    ui.add_space(space::XS);
-                    popover_divider(ui, p);
-                    ui.add_space(space::XS);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Average cache hit rate").size(12.5).color(p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.1}%", hit))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(p.text),
-                            );
-                        });
-                    });
-                }
-            }
-            None => {
-                ui.label(
-                    RichText::new("The sections fill in once the first turn reports its context size.")
-                        .size(11.5)
-                        .color(p.muted),
-                );
-            }
-        }
-        ui.add_space(space::XS);
-        ui.label(
-            RichText::new("The transcript is summarized past 85%.")
-                .size(11.0)
-                .color(p.muted),
-        );
-    });
 }
 
 /// One section of the context detail: a dot whose brightness tracks the section's share, the
@@ -3695,55 +3720,88 @@ fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             .wrap(),
         );
         ui.add_space(space::M);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(space::S, space::XS);
-            for (icon, suggestion) in SUGGESTIONS {
-                if suggestion_pill(ui, icon, suggestion, p).clicked() {
-                    view.chat.input = crate::thai::ThaiBuffer::new(suggestion);
-                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
-                }
+        let available = ui.available_width();
+        let gap = space::S;
+        let chip_widths: Vec<f32> = SUGGESTIONS
+            .iter()
+            .map(|(_, label)| suggestion_width(ui, label))
+            .collect();
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut row = Vec::new();
+        let mut row_width = 0.0;
+        for (index, width) in chip_widths.iter().copied().enumerate() {
+            let next_width = if row.is_empty() { width } else { row_width + gap + width };
+            if !row.is_empty() && next_width > available {
+                rows.push(std::mem::take(&mut row));
+                row_width = width;
+            } else {
+                row_width = next_width;
             }
-        });
+            row.push(index);
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+
+        for row in rows {
+            ui.allocate_ui_with_layout(
+                egui::vec2(available, 30.0),
+                Layout::left_to_right(Align::Center).with_main_align(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for index in row {
+                        let (icon, suggestion) = SUGGESTIONS[index];
+                        if suggestion_pill(ui, icon, suggestion, p).clicked() {
+                            view.chat.input = crate::thai::ThaiBuffer::new(suggestion);
+                            ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
+                        }
+                    }
+                },
+            );
+            ui.add_space(space::XS);
+        }
     });
 }
 
 /// One suggestion as an outline pill: a hairline border, the tool's glyph beside the caption,
 /// brightening under the pointer. Drawn by hand so the hover fill spans icon and text as one.
 fn suggestion_pill(ui: &mut egui::Ui, icon: super::Icon, label: &str, p: &Palette) -> egui::Response {
-    let font = egui::FontId::proportional(12.0);
     let text = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font, egui::Color32::WHITE);
+        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), egui::Color32::WHITE);
     let pad_x = space::M;
     let size = egui::vec2(text.size().x + pad_x * 2.0 + glyph::SIZE_S + space::S, 30.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if response.hovered() {
-        p.hover()
+        p.tint(p.accent, p.bg, 0.24)
     } else {
-        egui::Color32::TRANSPARENT
+        p.sidebar
     };
-    if fill != egui::Color32::TRANSPARENT {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(radius::M), fill);
-    }
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(15), fill);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(radius::M),
-        Stroke::new(1.0, p.border),
+        egui::CornerRadius::same(15),
+        Stroke::new(1.0, if response.hovered() { p.accent } else { p.border }),
         egui::StrokeKind::Inside,
     );
-    let color = if response.hovered() { p.text } else { p.muted };
     let icon_center = egui::pos2(rect.left() + pad_x + glyph::SIZE_S / 2.0, rect.center().y);
-    icon.paint(ui.painter(), icon_center, glyph::SIZE_S, color);
+    icon.paint(ui.painter(), icon_center, glyph::SIZE_S, p.accent);
     ui.painter().galley(
         egui::pos2(
             rect.left() + pad_x + glyph::SIZE_S + space::S,
             rect.center().y - text.size().y / 2.0,
         ),
         text,
-        color,
+        p.text,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn suggestion_width(ui: &egui::Ui, label: &str) -> f32 {
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), egui::Color32::WHITE);
+    text.size().x + space::M * 2.0 + glyph::SIZE_S + space::S
 }
 
 /// What rendering one transcript line needs from the chat state, bundled to keep
@@ -3807,6 +3865,8 @@ fn markdown_theme(ui: &mut egui::Ui, p: &Palette) {
     // the muted color.
     style.visuals.hyperlink_color = p.accent;
     style.visuals.weak_text_color = Some(p.muted);
+    // Long resource names, hashes and inline code should stay inside the transcript width.
+    style.wrap_mode = Some(egui::TextWrapMode::Wrap);
 }
 
 /// One block of an assistant message: markdown prose the viewer renders, or a pipe table the
@@ -3989,10 +4049,7 @@ fn render_block_segment(ui: &mut egui::Ui, render: impl FnOnce(&mut egui::Ui)) {
     // max_rect only extends to what the previous frame measured, and it moves with the scroll
     // offset — a block rendered beyond that moving bound would get a degenerate rect, measure
     // near-zero, and the transcript's height would collapse and recover frame by frame.
-    let rect = egui::Rect::from_min_max(
-        egui::pos2(left, top),
-        egui::pos2(left + width, f32::INFINITY),
-    );
+    let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + width, f32::INFINITY));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     render(&mut child);
     // The parent moves on by the block's real height, taken from the child's own bounds, so
@@ -4081,10 +4138,8 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, p: &Palette) {
                 for (index, cell) in cells.iter().enumerate() {
                     let width = widths.get(index).copied().unwrap_or(120.0);
                     let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
-                    let cell_rect = egui::Rect::from_min_size(
-                        egui::pos2(left + offsets[index], top),
-                        egui::vec2(width, height),
-                    );
+                    let cell_rect =
+                        egui::Rect::from_min_size(egui::pos2(left + offsets[index], top), egui::vec2(width, height));
                     let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
                     chat_table_cell(&mut cell_ui, cell, align, header, p);
                 }
@@ -4178,12 +4233,15 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
     };
     ui.with_layout(layout, |ui| {
         if header {
-            ui.label(
-                RichText::new(text.to_uppercase())
-                    .semibold()
-                    .size(11.0)
-                    .extra_letter_spacing(0.4)
-                    .color(p.muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text.to_uppercase())
+                        .semibold()
+                        .size(11.0)
+                        .extra_letter_spacing(0.4)
+                        .color(p.muted),
+                )
+                .wrap(),
             );
         } else if code {
             egui::Frame::new()
@@ -4191,12 +4249,11 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
                 .corner_radius(radius::S)
                 .inner_margin(margin_xy(4.0, 2.0))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(
-                        RichText::new(text).monospace().size(12.0).color(p.text),
-                    ));
+                    ui.set_max_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.text)).wrap());
                 });
         } else {
-            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)));
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.text)).wrap());
         }
     });
 }
@@ -4259,18 +4316,11 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             // pays for its row — so the gap between a question and its answer stays tight.
             let band = message_band(ui, top);
             let last = *last_user == Some(index);
-            hover_action_row(
-                ui,
-                band,
-                last && *idle,
-                false,
-                Align::Max,
-                |ui| {
-                    if super::small_button(ui, "Edit", p).clicked() {
-                        asked.push(TranscriptAction::Edit(index));
-                    }
-                },
-            );
+            hover_action_row(ui, band, last && *idle, false, Align::Max, |ui| {
+                if super::small_button(ui, "Edit", p).clicked() {
+                    asked.push(TranscriptAction::Edit(index));
+                }
+            });
         }
         Role::Assistant => {
             // The assistant's answer stays on the regular transcript surface — no card, no
@@ -4298,8 +4348,7 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                     // Pipe tables are pulled out of the markdown and rendered by [`render_chat_table`]
                     // in the app's own table style; the viewer gets the prose between them.
                     for (index, block) in split_blocks(&message.text).into_iter().enumerate() {
-                        if std::env::var("KALEIDO_MSG_DEBUG").as_deref() == Ok("1")
-                            && message.text.contains("busiest")
+                        if std::env::var("KALEIDO_MSG_DEBUG").as_deref() == Ok("1") && message.text.contains("busiest")
                         {
                             eprintln!(
                                 "A1 block {index} {:?} text_len={}",
@@ -4349,23 +4398,16 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             // untouched.
             let band = message_band(ui, top);
             let last = *last_assistant == Some(index);
-            hover_action_row(
-                ui,
-                band,
-                last && *idle,
-                last,
-                Align::Min,
-                |ui| {
-                    if super::small_button(ui, "Copy", p).clicked() {
-                        ui.ctx().copy_text(message.text.clone());
-                    }
-                    if super::small_button(ui, "Retry", p).clicked()
-                        && let Some(user_index) = *last_user
-                    {
-                        asked.push(TranscriptAction::Retry(user_index));
-                    }
-                },
-            );
+            hover_action_row(ui, band, last && *idle, last, Align::Min, |ui| {
+                if super::small_button(ui, "Copy", p).clicked() {
+                    super::copy(ui.ctx(), message.text.clone(), "answer");
+                }
+                if super::small_button(ui, "Retry", p).clicked()
+                    && let Some(user_index) = *last_user
+                {
+                    asked.push(TranscriptAction::Retry(user_index));
+                }
+            });
         }
         Role::Tool => {
             let Some(call) = &message.call else { return };
@@ -4695,7 +4737,7 @@ fn reasoning_block(ui: &mut egui::Ui, reasoning: &str, key: u64, expanded: &mut 
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add_space(14.0);
-                ui.label(RichText::new(reasoning).size(12.0).color(p.muted));
+                ui.add(egui::Label::new(RichText::new(reasoning).size(12.0).color(p.muted)).wrap());
             });
         let bottom = ui.cursor().top();
         ui.painter()
@@ -4724,9 +4766,9 @@ fn approval_card(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = space::XS;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
-                ui.label(RichText::new(&message.summary).size(12.5).semibold().color(p.text));
+                ui.add(egui::Label::new(RichText::new(&message.summary).size(12.5).semibold().color(p.text)).wrap());
                 // The registry's risk rides the card, so the decision is made with the
                 // severity in view rather than by the tool name alone; Low shows no chip,
                 // which is itself the signal that nothing beyond an ordinary write is asked.
@@ -4746,7 +4788,7 @@ fn approval_card(
                 .id_salt(egui::Id::new(("ai-chat-args", &call.id)))
                 .max_height(96.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(preview).monospace().size(10.5).color(p.muted));
+                    ui.add(egui::Label::new(RichText::new(preview).monospace().size(10.5).color(p.muted)).wrap());
                 });
             if def.as_ref().is_some_and(|def| def.destructive) {
                 ui.label(
@@ -4803,7 +4845,7 @@ fn todo_checklist(ui: &mut egui::Ui, todos: &[Todo], p: &Palette) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = space::XXS;
             for todo in todos {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
                     match todo.status {
                         TodoStatus::InProgress => {
@@ -4821,7 +4863,7 @@ fn todo_checklist(ui: &mut egui::Ui, todos: &[Todo], p: &Palette) {
                     } else {
                         p.text
                     };
-                    ui.add(egui::Label::new(RichText::new(&todo.content).size(12.0).color(color)));
+                    ui.add(egui::Label::new(RichText::new(&todo.content).size(12.0).color(color)).wrap());
                     if todo.priority == crate::ai::agent::TodoPriority::High {
                         ui.label(RichText::new("high").size(10.0).color(p.warning));
                     } else if todo.priority == crate::ai::agent::TodoPriority::Low {
@@ -4907,7 +4949,7 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
                         .on_hover_text("Copy result")
                         .clicked()
                     {
-                        ui.ctx().copy_text(message.text.clone());
+                        super::copy(ui.ctx(), message.text.clone(), "result");
                     }
                 });
             });
@@ -4917,7 +4959,7 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
                 .show(ui, |ui| {
                     if is_diff_tool(call) {
                         for (mark, line) in diff_lines(&diff_text(call)) {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = space::XXS;
                                 let (glyph, color) = match mark {
                                     '+' => ("+", p.ok),
@@ -4925,11 +4967,15 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
                                     _ => (" ", p.muted),
                                 };
                                 ui.label(RichText::new(glyph).monospace().size(11.5).color(color));
-                                ui.label(RichText::new(line).monospace().size(11.5).color(p.text));
+                                ui.add(
+                                    egui::Label::new(RichText::new(line).monospace().size(11.5).color(p.text)).wrap(),
+                                );
                             });
                         }
                     } else {
-                        ui.label(RichText::new(&message.text).monospace().size(11.5).color(p.text));
+                        ui.add(
+                            egui::Label::new(RichText::new(&message.text).monospace().size(11.5).color(p.text)).wrap(),
+                        );
                     }
                 });
         });
@@ -4979,7 +5025,7 @@ fn working_slot(ui: &mut egui::Ui, p: &Palette, started: Option<Instant>, reason
         });
         if let Some(reasoning) = reasoning {
             for line in reasoning.lines() {
-                ui.add(egui::Label::new(RichText::new(line).size(11.5).color(p.muted)).truncate());
+                ui.add(egui::Label::new(RichText::new(line).size(11.5).color(p.muted)).wrap());
             }
         }
     });

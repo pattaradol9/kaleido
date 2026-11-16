@@ -1154,7 +1154,7 @@ pub fn object_actions(conn: &Connection, key: &str, obj: &DynamicObject) -> Vec<
     let name = util::name(obj).to_string();
     let obj_ref = ObjRef::new(key, &ns, &name);
     let info = conn.resource(key);
-    let can = |verb: &str| info.is_some_and(|i| i.can(verb));
+    let can = |verb: &str| info.as_ref().is_some_and(|i| i.can(verb));
     let mut out = Vec::new();
 
     if key == "Pod" {

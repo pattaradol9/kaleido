@@ -16,10 +16,9 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::{
-    AGENT_MAX_TOKENS, AGENT_TIMEOUT, ERROR_BODY_LIMIT, RETRY_ATTEMPTS, RETRY_BACKOFF, Api,
-    ChatTurn, Provider, ToolCall, ToolDef, anthropic_messages, anthropic_tools, bounded_body,
-    error_message, openai_messages, openai_tools, parse_arguments, provider_error, transient,
-    transient_status,
+    AGENT_MAX_TOKENS, AGENT_TIMEOUT, Api, ChatTurn, ERROR_BODY_LIMIT, Provider, RETRY_ATTEMPTS, RETRY_BACKOFF,
+    ToolCall, ToolDef, anthropic_messages, anthropic_tools, bounded_body, error_message, openai_messages, openai_tools,
+    parse_arguments, provider_error, transient, transient_status,
 };
 
 /// Total body budget for one streamed reply. `timeout_recv_body` is not restarted per read, so
@@ -44,11 +43,23 @@ pub struct Usage {
 /// follows once a call is complete, so the UI never has to assemble arguments itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
-    TextDelta { delta: String },
-    ReasoningDelta { delta: String },
-    ToolInputStart { id: String, name: String },
-    ToolInputDelta { id: String, delta: String },
-    ToolInputEnd { id: String },
+    TextDelta {
+        delta: String,
+    },
+    ReasoningDelta {
+        delta: String,
+    },
+    ToolInputStart {
+        id: String,
+        name: String,
+    },
+    ToolInputDelta {
+        id: String,
+        delta: String,
+    },
+    ToolInputEnd {
+        id: String,
+    },
     /// A complete call, committed at most once per id even if the provider re-delivers it.
     ToolCall(ToolCall),
     /// Emitted once at the natural end of a stream; never after a cancel or a failure.
@@ -163,8 +174,7 @@ fn agent_turn_stream_sync(
                     .read_to_string()
                     .unwrap_or_default();
                 (
-                    anyhow::anyhow!(provider_error(status, &reason))
-                        .context("stream agent turn from AI provider"),
+                    anyhow::anyhow!(provider_error(status, &reason)).context("stream agent turn from AI provider"),
                     transient_status(status),
                 )
             }
@@ -419,19 +429,12 @@ fn dispatch(
 
 /// Forwards one event to the UI and folds it into the returned turn summary. A closed channel
 /// means the chat page is gone; the turn stops instead of streaming on for nobody.
-fn emit(
-    events: &Sender<StreamEvent>,
-    turn: &mut StreamedTurn,
-    event: StreamEvent,
-) -> anyhow::Result<()> {
+fn emit(events: &Sender<StreamEvent>, turn: &mut StreamedTurn, event: StreamEvent) -> anyhow::Result<()> {
     match &event {
         StreamEvent::TextDelta { delta } => turn.text.push_str(delta),
         StreamEvent::ReasoningDelta { delta } => turn.reasoning.push_str(delta),
         StreamEvent::ToolCall(call) => turn.calls.push(call.clone()),
-        StreamEvent::Finish {
-            usage,
-            stop_reason,
-        } => {
+        StreamEvent::Finish { usage, stop_reason } => {
             turn.usage = *usage;
             turn.stop_reason = stop_reason.clone();
         }
@@ -538,7 +541,10 @@ fn openai_chunk(state: &mut StreamState, value: &Value) -> Vec<StreamEvent> {
         }
         state.usage = Some(current);
     }
-    if let Some(reason) = value["choices"][0]["finish_reason"].as_str().filter(|reason| !reason.is_empty()) {
+    if let Some(reason) = value["choices"][0]["finish_reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+    {
         state.stop_reason = Some(reason.to_string());
     }
     events
@@ -626,7 +632,10 @@ fn anthropic_event(state: &mut StreamState, value: &Value) -> Vec<StreamEvent> {
             }
         }
         "message_delta" => {
-            if let Some(reason) = value["delta"]["stop_reason"].as_str().filter(|reason| !reason.is_empty()) {
+            if let Some(reason) = value["delta"]["stop_reason"]
+                .as_str()
+                .filter(|reason| !reason.is_empty())
+            {
                 state.stop_reason = Some(reason.to_string());
             }
             let mut current = state.usage.unwrap_or_default();
@@ -826,10 +835,7 @@ mod tests {
     /// error ended the stream first). `Value::Null` payloads stand in for OpenAI's bare
     /// `data: [DONE]` sentinel. Returns the state, the assembled turn and every event the
     /// receiver collected.
-    fn run(
-        api: Api,
-        payloads: &[Value],
-    ) -> (StreamState, StreamedTurn, Vec<StreamEvent>, Option<String>) {
+    fn run(api: Api, payloads: &[Value]) -> (StreamState, StreamedTurn, Vec<StreamEvent>, Option<String>) {
         let (sender, receiver) = mpsc::channel();
         let mut state = StreamState::default();
         let mut turn = StreamedTurn::default();
@@ -881,12 +887,25 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                StreamEvent::TextDelta { delta: "Let me ".into() },
-                StreamEvent::ReasoningDelta { delta: "checking pods".into() },
+                StreamEvent::TextDelta {
+                    delta: "Let me ".into()
+                },
+                StreamEvent::ReasoningDelta {
+                    delta: "checking pods".into()
+                },
                 StreamEvent::TextDelta { delta: "look.".into() },
-                StreamEvent::ToolInputStart { id: "call_1".into(), name: "get_pod_logs".into() },
-                StreamEvent::ToolInputDelta { id: "call_1".into(), delta: "{\"name\":".into() },
-                StreamEvent::ToolInputDelta { id: "call_1".into(), delta: "\"checkout\"}".into() },
+                StreamEvent::ToolInputStart {
+                    id: "call_1".into(),
+                    name: "get_pod_logs".into()
+                },
+                StreamEvent::ToolInputDelta {
+                    id: "call_1".into(),
+                    delta: "{\"name\":".into()
+                },
+                StreamEvent::ToolInputDelta {
+                    id: "call_1".into(),
+                    delta: "\"checkout\"}".into()
+                },
                 StreamEvent::ToolInputEnd { id: "call_1".into() },
                 StreamEvent::ToolCall(ToolCall {
                     id: "call_1".into(),
@@ -925,7 +944,9 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                StreamEvent::TextDelta { delta: "partial".into() },
+                StreamEvent::TextDelta {
+                    delta: "partial".into()
+                },
                 StreamEvent::Error("model overloaded".into()),
             ]
         );
@@ -956,11 +977,24 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                StreamEvent::TextDelta { delta: "Scaling ".into() },
-                StreamEvent::ReasoningDelta { delta: "checking replicas".into() },
-                StreamEvent::ToolInputStart { id: "toolu_1".into(), name: "scale".into() },
-                StreamEvent::ToolInputDelta { id: "toolu_1".into(), delta: "{\"replicas\"".into() },
-                StreamEvent::ToolInputDelta { id: "toolu_1".into(), delta: ":2}".into() },
+                StreamEvent::TextDelta {
+                    delta: "Scaling ".into()
+                },
+                StreamEvent::ReasoningDelta {
+                    delta: "checking replicas".into()
+                },
+                StreamEvent::ToolInputStart {
+                    id: "toolu_1".into(),
+                    name: "scale".into()
+                },
+                StreamEvent::ToolInputDelta {
+                    id: "toolu_1".into(),
+                    delta: "{\"replicas\"".into()
+                },
+                StreamEvent::ToolInputDelta {
+                    id: "toolu_1".into(),
+                    delta: ":2}".into()
+                },
                 StreamEvent::ToolInputEnd { id: "toolu_1".into() },
                 StreamEvent::ToolCall(ToolCall {
                     id: "toolu_1".into(),
@@ -1013,10 +1047,19 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                StreamEvent::TextDelta { delta: "Checking ".into() },
-                StreamEvent::TextDelta { delta: "the pod".into() },
-                StreamEvent::ReasoningDelta { delta: "private reasoning".into() },
-                StreamEvent::ToolInputStart { id: "f1".into(), name: "get_pod_logs".into() },
+                StreamEvent::TextDelta {
+                    delta: "Checking ".into()
+                },
+                StreamEvent::TextDelta {
+                    delta: "the pod".into()
+                },
+                StreamEvent::ReasoningDelta {
+                    delta: "private reasoning".into()
+                },
+                StreamEvent::ToolInputStart {
+                    id: "f1".into(),
+                    name: "get_pod_logs".into()
+                },
                 StreamEvent::ToolCall(ToolCall {
                     id: "f1".into(),
                     name: "get_pod_logs".into(),
@@ -1040,10 +1083,7 @@ mod tests {
 
     #[test]
     fn a_gemini_error_frame_reports_the_providers_message() {
-        let (_, _, events, error) = run(
-            Api::Gemini,
-            &[json!({"error":{"code":429,"message":"quota exceeded"}})],
-        );
+        let (_, _, events, error) = run(Api::Gemini, &[json!({"error":{"code":429,"message":"quota exceeded"}})]);
         assert_eq!(error.as_deref(), Some("quota exceeded"));
         assert_eq!(events, vec![StreamEvent::Error("quota exceeded".into())]);
     }
@@ -1077,10 +1117,7 @@ mod tests {
         // stay uncommitted while the partial text is kept for the transcript.
         assert_eq!(turn.text, "partial ans");
         assert!(turn.calls.is_empty());
-        assert_eq!(
-            state.calls.open_ids(),
-            vec!["call_1".to_string(), "call_2".to_string()]
-        );
+        assert_eq!(state.calls.open_ids(), vec!["call_1".to_string(), "call_2".to_string()]);
         // What the driver did commit before the cancel stays on the wire for the UI.
         let call = state.calls.end("call_2").unwrap();
         emit(&sender, &mut turn, StreamEvent::ToolCall(call)).unwrap();
@@ -1095,34 +1132,40 @@ mod tests {
         let mut turn = StreamedTurn::default();
         let mut stream_error = None;
         // Ordinary frames keep the stream going.
-        assert!(dispatch(
-            Api::OpenAiCompatible,
-            &mut state,
-            &mut turn,
-            &sender,
-            "{}",
-            &mut stream_error
-        )
-        .unwrap());
+        assert!(
+            dispatch(
+                Api::OpenAiCompatible,
+                &mut state,
+                &mut turn,
+                &sender,
+                "{}",
+                &mut stream_error
+            )
+            .unwrap()
+        );
         // A malformed frame is skipped rather than ending the turn.
-        assert!(dispatch(
-            Api::OpenAiCompatible,
-            &mut state,
-            &mut turn,
-            &sender,
-            "{oops",
-            &mut stream_error
-        )
-        .unwrap());
-        assert!(!dispatch(
-            Api::OpenAiCompatible,
-            &mut state,
-            &mut turn,
-            &sender,
-            "[DONE]",
-            &mut stream_error
-        )
-        .unwrap());
+        assert!(
+            dispatch(
+                Api::OpenAiCompatible,
+                &mut state,
+                &mut turn,
+                &sender,
+                "{oops",
+                &mut stream_error
+            )
+            .unwrap()
+        );
+        assert!(
+            !dispatch(
+                Api::OpenAiCompatible,
+                &mut state,
+                &mut turn,
+                &sender,
+                "[DONE]",
+                &mut stream_error
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -1150,7 +1193,9 @@ mod tests {
             Some("b".into())
         );
         assert_eq!(
-            calls.commit_final("c", "delete", json!({"kind":"Pod"})).map(|call| call.id),
+            calls
+                .commit_final("c", "delete", json!({"kind":"Pod"}))
+                .map(|call| call.id),
             Some("c".into())
         );
         assert!(calls.open_ids().is_empty());
@@ -1173,8 +1218,14 @@ mod tests {
     fn stream_requests_carry_each_providers_sse_switch() {
         let turns = Vec::new();
         let tools = Vec::new();
-        let (url, body) =
-            stream_request(Provider::OpenAi, "https://api.openai.com/v1", "gpt", "be brief", &turns, &tools);
+        let (url, body) = stream_request(
+            Provider::OpenAi,
+            "https://api.openai.com/v1",
+            "gpt",
+            "be brief",
+            &turns,
+            &tools,
+        );
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
@@ -1214,11 +1265,23 @@ mod tests {
             destructive: false,
             concurrent_safe: true,
         }];
-        let (_, body) =
-            stream_request(Provider::OpenAi, "https://api.openai.com/v1", "gpt", "s", &turns, &tools);
+        let (_, body) = stream_request(
+            Provider::OpenAi,
+            "https://api.openai.com/v1",
+            "gpt",
+            "s",
+            &turns,
+            &tools,
+        );
         assert_eq!(body["tools"][0]["function"]["name"], json!("scale"));
-        let (_, body) =
-            stream_request(Provider::Anthropic, "https://api.anthropic.com", "claude", "s", &turns, &tools);
+        let (_, body) = stream_request(
+            Provider::Anthropic,
+            "https://api.anthropic.com",
+            "claude",
+            "s",
+            &turns,
+            &tools,
+        );
         assert_eq!(body["tools"][0]["name"], json!("scale"));
         let (_, body) = stream_request(
             Provider::Gemini,

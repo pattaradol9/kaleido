@@ -309,7 +309,7 @@ fn contents(
                     Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
                     Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
                     Tab::Yaml => {
-                        let yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| &i.resource));
+                        let yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| i.resource).as_ref());
                         super::yaml::view(ui, &yaml, p);
                     }
                 });
@@ -369,8 +369,7 @@ fn header(
                         .on_hover_text(&target.name);
                 });
                 if super::icon_button(ui, super::Icon::Copy, "Copy name", p).clicked() {
-                    ui.ctx().copy_text(target.name.clone());
-                    actions.push(Action::Toast(format!("Copied {}", target.name), false));
+                    super::copy(ui.ctx(), target.name.clone(), &target.name);
                 }
             });
             let Some(obj) = obj else { return };
@@ -725,7 +724,7 @@ fn annotation(ui: &mut egui::Ui, item: &str, p: &Palette) {
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("{item}\n\nClick to copy"));
     if response.clicked() {
-        ui.ctx().copy_text(item.to_string());
+        super::copy(ui.ctx(), item, key);
     }
 }
 
@@ -1171,7 +1170,7 @@ fn container(
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Click to copy");
                     if r.clicked() {
-                        ui.ctx().copy_text(image.to_string());
+                        super::copy(ui.ctx(), image, "image");
                     }
                 });
             ui.add_space(space::S);

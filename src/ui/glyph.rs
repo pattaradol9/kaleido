@@ -61,6 +61,10 @@ pub enum Icon {
     Sparkle,
     /// A clock with a hand, for the AI assistant's chat history.
     History,
+    /// A half-filled circle, for the colour theme.
+    Contrast,
+    /// An "i" in a circle, for About.
+    Info,
     // Brand logos from Simple Icons (assets/brands), drawn as filled shapes rather than lines.
     Kubernetes,
     Helm,
@@ -352,6 +356,22 @@ impl Icon {
                 dot(0.0, 0.0);
                 line(&[(3.0, 1.8), (0.0, 0.0), (0.0, -3.6)]);
             }
+            Icon::Contrast => {
+                // A circle with its right half filled: light and dark side by side.
+                circle(0.0, 0.0, 6.0);
+                let half: Vec<Pos2> = (0..=16)
+                    .map(|i| {
+                        let a = -TAU / 4.0 + TAU / 2.0 * i as f32 / 16.0;
+                        p(6.0 * a.cos(), 6.0 * a.sin())
+                    })
+                    .collect();
+                painter.add(Shape::convex_polygon(half, color, Stroke::NONE));
+            }
+            Icon::Info => {
+                circle(0.0, 0.0, 6.0);
+                dot(0.0, -3.0);
+                line(&[(0.0, -0.5), (0.0, 3.5)]);
+            }
         }
     }
 }
@@ -509,7 +529,36 @@ pub fn provider(ui: &mut egui::Ui, provider: crate::ai::Provider, size: f32, col
     };
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
     let uv = egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
-    ui.painter()
-        .image(texture.id(), rect, uv, if multicolor { Color32::WHITE } else { color });
+    // This wordmark has more visual weight at the top of its SVG viewBox than the other
+    // bundled provider marks, so lower it slightly to align optically in compact tab rows.
+    let image_rect = if provider == Provider::Anthropic {
+        rect.translate(egui::vec2(0.0, 4.0))
+    } else {
+        rect
+    };
+    ui.painter().image(
+        texture.id(),
+        image_rect,
+        uv,
+        if multicolor { Color32::WHITE } else { color },
+    );
     response
+}
+
+/// Paint the AI provider mark associated with an MCP client, falling back to a terminal glyph
+/// for clients whose branding is not part of the bundled provider icon set.
+pub fn client(ui: &mut egui::Ui, client: crate::mcp::install::Client, size: f32, color: Color32) -> egui::Response {
+    use crate::ai::Provider;
+    use crate::mcp::install::Client;
+    let provider = match client {
+        Client::Claude | Client::ClaudeDesktop => Some(Provider::Anthropic),
+        Client::Codex => Some(Provider::OpenAi),
+        Client::Gemini | Client::Antigravity => Some(Provider::Gemini),
+        Client::Copilot => Some(Provider::GitHub),
+        _ => None,
+    };
+    match provider {
+        Some(provider) => self::provider(ui, provider, size, color),
+        None => show(ui, Icon::Terminal, size, color),
+    }
 }

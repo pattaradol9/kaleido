@@ -202,6 +202,8 @@ pub enum Action {
     Disconnect(String),
     ShowCatalog,
     ShowPreferences,
+    /// Opens Preferences on the AI provider settings.
+    ShowAiPreferences,
     /// Opens the AI assistant page: the active cluster's, or the first ready cluster's.
     OpenChat,
     /// Opens the About dialog.
@@ -283,6 +285,7 @@ pub struct ClusterView {
     pub collapsed: BTreeSet<String>,
     pub helm: ui::helm::HelmState,
     pub istio: ui::istio::IstioState,
+    pub istio_dashboard: ui::istio_dashboard::DashboardState,
     pub network: ui::network::NetworkState,
     /// The cluster overview's figures, rebuilt only when the cluster's data changes.
     pub overview: Option<ui::overview::Summary>,
@@ -315,6 +318,7 @@ impl ClusterView {
             collapsed: BTreeSet::new(),
             helm: Default::default(),
             istio: Default::default(),
+            istio_dashboard: Default::default(),
             network: Default::default(),
             overview: None,
             smart_form: None,
@@ -1036,32 +1040,14 @@ impl App {
         });
     }
 
-    /// Opens the AI assistant page: the active cluster's, or the first ready cluster's when
-    /// starting from the catalog or preferences. Returns the cluster whose page opened.
+    /// Opens the AI assistant page for the active, connected cluster only.
     fn open_chat_page(&mut self) -> Option<String> {
         let target = match &self.screen {
-            Screen::Cluster(id) => Some(id.clone()),
-            _ => {
-                let mut ready: Vec<(String, String)> = self
-                    .clusters
-                    .iter()
-                    .filter(|(_, view)| matches!(view.state, ConnState::Ready(_)))
-                    .map(|(id, view)| {
-                        let label = self
-                            .settings
-                            .cluster_names
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_else(|| view.entry.context.clone());
-                        (id.clone(), label)
-                    })
-                    .collect();
-                ready.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
-                ready.first().map(|(id, _)| id.clone())
-            }
+            Screen::Cluster(id) if self.clusters.get(id).and_then(|view| view.conn()).is_some() => Some(id.clone()),
+            _ => None,
         };
         let Some(id) = target else {
-            self.toast("Connect to a cluster to chat with the assistant", true);
+            self.toast("Open a connected cluster to chat with its assistant", true);
             return None;
         };
         self.screen = Screen::Cluster(id.clone());
@@ -1353,6 +1339,10 @@ impl App {
             }
             Action::ShowCatalog => self.screen = Screen::Catalog,
             Action::ShowPreferences => self.screen = Screen::Preferences,
+            Action::ShowAiPreferences => {
+                ui::prefs::open_ai(ctx);
+                self.screen = Screen::Preferences;
+            }
             Action::OpenChat => {
                 self.open_chat_page();
             }
@@ -2587,7 +2577,10 @@ impl App {
         if palette {
             actions.push(Action::CommandPalette);
         }
-        if chat {
+        if chat
+            && matches!(&self.screen, Screen::Cluster(id)
+                if self.clusters.get(id).and_then(|view| view.conn()).is_some())
+        {
             actions.push(Action::OpenChat);
         }
         if back {
@@ -2611,7 +2604,7 @@ struct Startup {
 
 /// `kaleido [CONTEXT] [--page PAGE] [--select [NAMESPACE/]NAME]`, where PAGE is a kind key such as
 /// `Pod` or `Deployment.apps`, or one of `overview`, `workloads`, `port-forwards`, `traffic`, `helm-charts`,
-/// `helm-releases`, `istio-upgrade`. `--select` opens that object's details on the page's kind.
+/// `helm-releases`, `istio-dashboard`, `istio-upgrade`. `--select` opens that object's details on the page's kind.
 fn startup_args() -> Option<Startup> {
     let mut args = std::env::args().skip(1);
     let (mut context, mut page, mut select) = (None, None, None);
@@ -2628,6 +2621,7 @@ fn startup_args() -> Option<Startup> {
                 "traffic" => Page::Traffic,
                 "helm-charts" => Page::HelmCharts,
                 "helm-releases" => Page::HelmReleases,
+                "istio-dashboard" => Page::IstioDashboard,
                 "istio-upgrade" => Page::IstioUpgrade,
                 _ => Page::Kind(p),
             });
@@ -2967,6 +2961,7 @@ impl App {
                             .ok_or_else(|| anyhow::anyhow!("name is required"))?;
                         let namespace = message.arguments["namespace"].as_str().unwrap_or_default();
                         let conn = view.conn().ok_or_else(|| anyhow::anyhow!("cluster is not connected"))?;
+                        let kind = &conn.resolve_kind(kind)?;
                         let resource = conn
                             .resource(kind)
                             .ok_or_else(|| anyhow::anyhow!("unknown resource kind"))?;
@@ -3181,6 +3176,9 @@ impl App {
         self.dialogs(&ctx, &mut actions);
         for action in actions {
             self.apply(&ctx, action);
+        }
+        for text in ui::take_copied(&ctx) {
+            self.toast(text, false);
         }
         self.toasts(&ctx);
         ui::titlebar::finish(&ctx, &self.palette);

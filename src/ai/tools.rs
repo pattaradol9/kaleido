@@ -703,20 +703,7 @@ fn shell_split(line: &str) -> Vec<String> {
 
 /// The discovery key for a kind, accepting both `Deployment` and `Deployment.apps`.
 fn resolve_key(conn: &Connection, kind: &str) -> Result<String> {
-    if conn.resource(kind).is_some() {
-        return Ok(kind.to_string());
-    }
-    let same_kind: Vec<_> = conn
-        .resources
-        .values()
-        .filter(|info| info.resource.kind == kind)
-        .map(|info| info.key())
-        .collect();
-    match same_kind.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => bail!("the cluster does not serve {kind}"),
-        _ => bail!("{kind} is ambiguous; use Kind.group, e.g. {}", same_kind[0]),
-    }
+    conn.resolve_kind(kind)
 }
 
 /// (group, plural resource, namespaced) for SSAR attributes: from the cluster's discovery when
@@ -729,11 +716,8 @@ fn resource_ref(conn: &Connection, kind: &str) -> Result<(String, String, bool)>
             info.namespaced,
         ));
     }
-    let same_kind: Vec<_> = conn
-        .resources
-        .values()
-        .filter(|info| info.resource.kind == kind)
-        .collect();
+    let resources = conn.resources();
+    let same_kind: Vec<_> = resources.values().filter(|info| info.resource.kind == kind).collect();
     if let [one] = same_kind.as_slice() {
         return Ok((one.resource.group.clone(), one.resource.plural.clone(), one.namespaced));
     }
@@ -883,7 +867,7 @@ pub fn redact_secret(value: &mut Value, mark: &str) {
 
 /// When an event last happened, for sorting: `lastTimestamp`, else the `eventTime` that newer
 /// components (the scheduler among them) set instead, else when the object was created.
-fn event_time(event: &Value) -> &str {
+pub(crate) fn event_time(event: &Value) -> &str {
     ["/lastTimestamp", "/eventTime", "/metadata/creationTimestamp"]
         .iter()
         .find_map(|path| event.pointer(path).and_then(Value::as_str))
@@ -927,9 +911,9 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
         "list_clusters" => Ok(json!({"clusters": opts.clusters})),
         "list_kinds" => {
             const KIND_CAP: usize = 300;
-            let truncated = conn.resources.len() > KIND_CAP;
+            let truncated = conn.resources().len() > KIND_CAP;
             let kinds: Vec<_> = conn
-                .resources
+                .resources()
                 .values()
                 .take(KIND_CAP)
                 .map(|info| {
@@ -1309,9 +1293,7 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
         ),
         // Same for the explorer dispatch: the chat UI runs it through run_explore, where the
         // provider credentials and the progress reporting are available.
-        "explore" => bail!(
-            "explore is dispatched by the Kaleido interface through run_explore; nothing runs here"
-        ),
+        "explore" => bail!("explore is dispatched by the Kaleido interface through run_explore; nothing runs here"),
         "open_port_forward" => bail!(
             "open_port_forward is executed by the Kaleido interface: it opens the port-forwarding \
              dialog instead of running here"
@@ -1390,7 +1372,10 @@ pub async fn run_explore(
     // The audit summary records the user's brief, so it is capped before the breadth line is
     // prepended and the summary stays about the request, not our instruction.
     let summary: String = prompt.chars().take(EXPLORE_SUMMARY_CAP).collect();
-    let brief = format!("{}\n{prompt}", breadth_prompt(args["breadth"].as_str().unwrap_or("medium")));
+    let brief = format!(
+        "{}\n{prompt}",
+        breadth_prompt(args["breadth"].as_str().unwrap_or("medium"))
+    );
     let result = run_explore_inner(provider, endpoint, model, key, conn, opts, brief, progress).await;
     // One audit entry per dispatch, not per read the explorer made: its reads record their own
     // entries by going through `execute`.
@@ -1425,7 +1410,7 @@ async fn run_explore_inner(
         selection: None,
         namespaces: conn.default_namespace.clone(),
         kinds: conn
-            .resources
+            .resources()
             .values()
             .take(12)
             .map(|info| info.key())
@@ -1434,7 +1419,10 @@ async fn run_explore_inner(
         connected: conn.entry.context.clone(),
     };
     let tools = explorer_catalogue();
-    let mut turns = vec![ChatTurn::User { text: prompt, images: Vec::new() }];
+    let mut turns = vec![ChatTurn::User {
+        text: prompt,
+        images: Vec::new(),
+    }];
     for round in 0..EXPLORE_MAX_ITERATIONS {
         progress.store(round, std::sync::atomic::Ordering::Relaxed);
         let output = super::agent_turn(
@@ -1455,13 +1443,15 @@ async fn run_explore_inner(
                     // With nothing left to call, whatever the model wrote is the report.
                     return Ok(text);
                 }
-                turns.push(ChatTurn::Assistant { text, tool_calls: calls.clone() });
+                turns.push(ChatTurn::Assistant {
+                    text,
+                    tool_calls: calls.clone(),
+                });
                 for call in calls {
                     // A refused call is still fed back as a failed tool result, so the
                     // sub-model sees the refusal instead of losing its call into silence.
                     let (ok, body) = if explorer_may_run(&call.name, &tools) {
-                        let result =
-                            execute(conn.clone(), opts.clone(), &call.name, call.arguments.clone()).await;
+                        let result = execute(conn.clone(), opts.clone(), &call.name, call.arguments.clone()).await;
                         match result {
                             Ok(value) => (true, value.to_string()),
                             Err(error) => (false, format!("{error:#}")),
@@ -1720,7 +1710,10 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), count, "tool names must be unique");
-        assert_eq!(count, 28, "the catalogue changed; check the chat UI's interception list");
+        assert_eq!(
+            count, 28,
+            "the catalogue changed; check the chat UI's interception list"
+        );
         // Every read tool comes before every write tool.
         let first_write = registry.iter().position(|def| def.write).unwrap();
         assert!(registry[..first_write].iter().all(|def| !def.write));
@@ -1786,7 +1779,11 @@ mod tests {
         let catalogue = explorer_catalogue();
         // The catalogue itself stays read-only and free of the interface-owned dispatchers.
         assert!(catalogue.iter().all(|def| !def.write));
-        assert!(catalogue.iter().all(|def| def.name != "explore" && def.name != "todo_write"));
+        assert!(
+            catalogue
+                .iter()
+                .all(|def| def.name != "explore" && def.name != "todo_write")
+        );
         // Reads the sub-model was offered pass the gate.
         assert!(explorer_may_run("get_resource", &catalogue));
         assert!(explorer_may_run("get_pod_logs", &catalogue));
@@ -1826,13 +1823,31 @@ mod tests {
         assert_eq!(decide(ChatMode::Plan, &write, &session, &always), Decision::Deny);
         // The persistent allow-list outranks the session's, and both outrank Build's default.
         assert_eq!(decide(ChatMode::Build, &write, &session, &always), Decision::Allow);
-        assert_eq!(decide(ChatMode::Build, &tool("scale").unwrap(), &session, &always), Decision::Allow);
-        assert_eq!(decide(ChatMode::Build, &unlisted_write, &session, &always), Decision::Ask);
+        assert_eq!(
+            decide(ChatMode::Build, &tool("scale").unwrap(), &session, &always),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(ChatMode::Build, &unlisted_write, &session, &always),
+            Decision::Ask
+        );
         // Reads never ask, and Yolo approves everything; RBAC is checked separately either way.
-        assert_eq!(decide(ChatMode::Build, &read, &HashSet::new(), &HashSet::new()), Decision::Allow);
-        assert_eq!(decide(ChatMode::Yolo, &read, &HashSet::new(), &HashSet::new()), Decision::Allow);
-        assert_eq!(decide(ChatMode::Yolo, &unlisted_write, &HashSet::new(), &HashSet::new()), Decision::Allow);
-        assert_eq!(decide(ChatMode::Yolo, &write, &HashSet::new(), &HashSet::new()), Decision::Allow);
+        assert_eq!(
+            decide(ChatMode::Build, &read, &HashSet::new(), &HashSet::new()),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(ChatMode::Yolo, &read, &HashSet::new(), &HashSet::new()),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(ChatMode::Yolo, &unlisted_write, &HashSet::new(), &HashSet::new()),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(ChatMode::Yolo, &write, &HashSet::new(), &HashSet::new()),
+            Decision::Allow
+        );
     }
 
     #[test]

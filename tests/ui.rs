@@ -1744,7 +1744,7 @@ fn istio_upgrade_page_says_so_when_the_cluster_has_no_istio() {
         .istio = IstioState::pinned(Default::default());
     go(&mut h, Page::IstioUpgrade);
     assert_eq!(page(&h), Page::IstioUpgrade);
-    assert!(h.query_by_label("No Istio control plane").is_some());
+    assert!(h.query_by_label("Istio is not installed").is_some());
 }
 
 #[test]
@@ -2444,14 +2444,31 @@ fn istio_history_is_accessible_and_cancelling_before_changes_keeps_a_record() {
 }
 
 #[test]
-fn istio_history_has_an_empty_state_even_when_the_control_plane_is_gone() {
+fn istio_dashboard_without_a_control_plane_shows_the_setup_instead() {
+    let mut h = harness(1280.0, 800.0);
+    go(&mut h, Page::IstioDashboard);
+    assert_eq!(page(&h), Page::IstioDashboard);
+    assert!(h.query_by_label("Istio is not installed").is_some());
+    assert!(h.query_by_label("Setup").is_some());
+    assert!(
+        h.query_all_by_role_and_label(Role::Button, "Dashboard").count() == 0,
+        "the sidebar offers a dashboard for a mesh that is not installed"
+    );
+}
+
+#[test]
+fn istio_without_a_control_plane_offers_only_the_first_install() {
     use kaleido::ui::istio::IstioState;
     let mut h = harness(1280.0, 800.0);
     h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap().istio = IstioState::pinned(Default::default());
     go(&mut h, Page::IstioUpgrade);
-    h.get_by_label("Upgrade history").click();
-    settle(&mut h);
-    assert!(h.query_by_label("No upgrade history yet").is_some());
+    assert!(h.query_by_label("Istio is not installed").is_some());
+    for label in ["Upgrade", "Resume upgrade", "Upgrade history"] {
+        assert!(
+            h.query_all_by_role_and_label(Role::Button, label).count() == 0,
+            "an uninstalled mesh offers {label:?}"
+        );
+    }
 }
 
 #[test]
@@ -2643,4 +2660,33 @@ fn mcp_permissions_save_cluster_and_access_mode() {
             .disabled_tools
             .contains("kaleido_get_logs")
     );
+}
+
+/// Marks the demo cluster's connection as lost, as the background check does once every retry
+/// has failed.
+fn lose_connection(h: &mut Harness<'_, App>) {
+    let view = &h.state().clusters[kaleido::demo::CLUSTER_ID];
+    let conn = view.conn().expect("demo connection").clone();
+    *conn.link.write().unwrap() =
+        kaleido::k8s::conn::Link::Lost("reaching the API server: tcp connect error: Connection refused".into());
+    settle(h);
+}
+
+#[test]
+fn a_lost_connection_covers_the_cluster_until_disconnected() {
+    let mut h = harness(1440.0, 900.0);
+    lose_connection(&mut h);
+    h.get_by_label("CONNECTION LOST");
+    h.get_by_label("The cluster isn't running");
+    // The page under the overlay takes no clicks.
+    let before = page(&h);
+    for node in h.get_all_by_label("Nodes") {
+        node.click();
+    }
+    settle(&mut h);
+    assert_eq!(page(&h), before, "the page under the overlay must take no clicks");
+    h.get_by_label("Disconnect").click();
+    settle(&mut h);
+    assert!(!screen_is_cluster(&h), "Disconnect must leave the cluster");
+    assert!(h.state().clusters.is_empty());
 }

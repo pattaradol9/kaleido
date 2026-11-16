@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
         entry.context,
         conn.server_version,
         started.elapsed(),
-        conn.resources.len()
+        conn.resources().len()
     );
 
     for key in [
@@ -204,7 +204,7 @@ apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: {NS}\nspec:\
         .labels
         .get_or_insert_with(Default::default)
         .insert("edited-by".into(), "kaleido".into());
-    let edited = util::to_yaml(&changed, conn.resource("Deployment.apps").map(|i| &i.resource));
+    let edited = util::to_yaml(&changed, conn.resource("Deployment.apps").map(|i| i.resource).as_ref());
     let after = ops::replace_yaml(conn.clone(), edited).await?;
     let label = after.metadata.labels.as_ref().and_then(|l| l.get("edited-by")).cloned();
     anyhow::ensure!(label.as_deref() == Some("kaleido"), "edit did not apply: {label:?}");

@@ -13,6 +13,7 @@ pub mod dock;
 pub mod glyph;
 pub mod helm;
 pub mod istio;
+pub mod istio_dashboard;
 pub mod list;
 pub mod network;
 pub mod overview;
@@ -156,6 +157,56 @@ pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
     texture
 }
 
+fn copied_id() -> egui::Id {
+    egui::Id::new("kaleido-copied-toasts")
+}
+
+/// Puts `text` on the clipboard and says so in a toast, "Copied {what}". Any widget can call it: the
+/// toast is queued on the context and picked up by [`take_copied`].
+pub fn copy(ctx: &egui::Context, text: impl Into<String>, what: &str) {
+    ctx.copy_text(text.into());
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<String>>(copied_id())
+            .push(format!("Copied {what}"))
+    });
+}
+
+/// The toasts queued by [`copy`] since the last call.
+pub fn take_copied(ctx: &egui::Context) -> Vec<String> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<String>>(copied_id()))
+        .unwrap_or_default()
+}
+
+/// A shell command in a dark box, selectable, with a button that copies it.
+pub fn command_block(ui: &mut egui::Ui, command: &str, p: &Palette) {
+    egui::Frame::new()
+        .fill(p.terminal_bg)
+        .corner_radius(6)
+        .inner_margin(margin_xy(space::M, space::S))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let copy_width = size::CONTROL_S + space::S;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width() - copy_width, size::CONTROL_S),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(command).monospace().color(p.text))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, Icon::Copy, "Copy command", p).clicked() {
+                        copy(ui.ctx(), command, "command");
+                    }
+                });
+            });
+        });
+}
+
 /// A small filled circle used for status, like Lens' status dots.
 pub fn dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
@@ -202,7 +253,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         response.on_hover_text("Click to copy")
     };
     if response.clicked() {
-        ui.ctx().copy_text(text.to_string());
+        copy(ui.ctx(), text, "to clipboard");
     }
     response
 }
@@ -344,6 +395,30 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
         .corner_radius(CARD_RADIUS)
         .inner_margin(margin(space::L))
         .shadow(p.card_shadow())
+}
+
+/// The gap between cards laid out on a page, the same across a row and between rows.
+pub const CARD_GAP: f32 = space::M;
+
+/// `n` cards side by side, [`CARD_GAP`] apart. What is inside each column keeps the usual spacing.
+pub fn card_columns<R>(ui: &mut egui::Ui, n: usize, add: impl FnOnce(&mut [egui::Ui]) -> R) -> R {
+    let inner = ui.spacing().item_spacing.x;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = CARD_GAP;
+        ui.columns(n, |cols| {
+            for col in cols.iter_mut() {
+                col.spacing_mut().item_spacing.x = inner;
+            }
+            add(cols)
+        })
+    })
+    .inner
+}
+
+/// The space between one row of cards and the next: [`CARD_GAP`] in all, counting the item spacing
+/// the layout adds by itself.
+pub fn card_gap(ui: &mut egui::Ui) {
+    ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.0));
 }
 
 /// A status pill: tinted background, coloured dot and text.

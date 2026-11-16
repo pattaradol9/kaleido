@@ -21,12 +21,15 @@ pub struct Item {
 pub fn items(app: &App) -> Vec<Item> {
     let mut items = Vec::new();
     if let Screen::Cluster(id) = &app.screen
-        && let Some(conn) = app.clusters.get(id).and_then(|v| v.conn())
+        && let Some(view) = app.clusters.get(id)
+        && let Some(conn) = view.conn()
     {
+        let istio_setup = view.istio.setup(conn);
         for section in kinds::sidebar() {
             for entry in section.entries {
                 let (title, page) = match entry {
-                    Entry::Page(t, page) => (t.to_string(), page),
+                    Entry::Page(_, Page::IstioDashboard) if istio_setup => continue,
+                    Entry::Page(t, page) => (super::cluster::page_title(&page, t, istio_setup).to_string(), page),
                     Entry::Kind(t, key) if conn.resource(key).is_some() => (t.to_string(), Page::Kind(key.into())),
                     Entry::Kind(..) => continue,
                 };
@@ -53,6 +56,11 @@ pub fn items(app: &App) -> Vec<Item> {
             label: "Create resource from YAML".into(),
             action: Action::Create,
         });
+        let chat_keys = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+J" };
+        items.push(Item {
+            label: format!("AI assistant ({chat_keys})"),
+            action: Action::OpenChat,
+        });
         items.push(Item {
             label: "Disconnect from this cluster".into(),
             action: Action::Disconnect(id.clone()),
@@ -77,11 +85,6 @@ pub fn items(app: &App) -> Vec<Item> {
     items.push(Item {
         label: "Preferences".into(),
         action: Action::ShowPreferences,
-    });
-    let chat_keys = if cfg!(target_os = "macos") { "⌘J" } else { "Ctrl+J" };
-    items.push(Item {
-        label: format!("AI assistant ({chat_keys})"),
-        action: Action::OpenChat,
     });
     items.push(Item {
         label: "Add clusters from kubeconfig".into(),

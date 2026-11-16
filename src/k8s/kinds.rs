@@ -13,6 +13,8 @@ pub enum Page {
     Traffic,
     HelmCharts,
     HelmReleases,
+    /// The mesh at a glance: control plane, proxies and gateway traffic.
+    IstioDashboard,
     /// Guided in-place and canary upgrades of Istio.
     IstioUpgrade,
     /// The AI assistant's conversation about this cluster.
@@ -127,6 +129,7 @@ pub fn sidebar() -> Vec<Section> {
             title: "Istio",
             icon: Icon::Istio,
             entries: vec![
+                P("Dashboard", Page::IstioDashboard),
                 P("Upgrade", Page::IstioUpgrade),
                 Kind("Virtual Services", "VirtualService.networking.istio.io"),
                 Kind("Destination Rules", "DestinationRule.networking.istio.io"),
@@ -141,18 +144,6 @@ pub fn sidebar() -> Vec<Section> {
                 Kind("Request Authentications", "RequestAuthentication.security.istio.io"),
                 Kind("Telemetries", "Telemetry.telemetry.istio.io"),
                 Kind("Wasm Plugins", "WasmPlugin.extensions.istio.io"),
-            ],
-        },
-        Section {
-            title: "Cert Manager",
-            icon: Icon::CertManager,
-            entries: vec![
-                Kind("Certificates", "Certificate.cert-manager.io"),
-                Kind("Certificate Requests", "CertificateRequest.cert-manager.io"),
-                Kind("Issuers", "Issuer.cert-manager.io"),
-                Kind("Cluster Issuers", "ClusterIssuer.cert-manager.io"),
-                Kind("Orders", "Order.acme.cert-manager.io"),
-                Kind("Challenges", "Challenge.acme.cert-manager.io"),
             ],
         },
         Section {

@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
 
 use super::{margin_xy, size, space};
 use crate::app::{Action, ClusterView, ConnState};
-use crate::k8s::conn::{Connection, kind_key};
+use crate::k8s::conn::{Connection, LINK_RETRIES, Link, kind_key};
 use crate::k8s::kinds::{self, CRD_KEY, CUSTOM, Entry, Page};
 use crate::k8s::portforward::Forward;
 use crate::k8s::util;
@@ -27,6 +27,8 @@ pub fn show(
     ai_models: &[String],
     actions: &mut Vec<Action>,
 ) {
+    // The whole cluster frame, which the lost-connection overlay covers.
+    let frame = root.available_rect_before_wrap();
     status_bar(root, view, p, forwards);
 
     let conn = match &view.state {
@@ -47,35 +49,17 @@ pub fn show(
         }
         ConnState::Failed(err) => {
             let err = err.clone();
-            centered_card(root, p, |ui| {
-                ui.label(RichText::new("Couldn't connect").size(18.0).semibold().color(p.error));
-                ui.add_space(space::XS);
-                ui.label(RichText::new(&view.entry.context).color(p.muted));
-                ui.add_space(space::M);
-                egui::Frame::new()
-                    .fill(p.terminal_bg)
-                    .corner_radius(6)
-                    .inner_margin(margin(space::M))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(RichText::new(&err).monospace().color(p.text)).wrap());
-                    });
-                ui.add_space(space::L);
-                ui.horizontal(|ui| {
-                    if super::primary_button(ui, "Reconnect", p).clicked() {
-                        actions.push(Action::Connect(view.entry.id.clone()));
-                    }
-                    if super::tool_button(ui, "Close", p).clicked() {
-                        actions.push(Action::Disconnect(view.entry.id.clone()));
-                    }
-                });
-            });
+            centered_card(root, p, |ui| failure_card(ui, view, &err, false, p, actions));
             return;
         }
     };
 
     sidebar(root, view, &conn, settings, textures, p, actions);
-    top_bar(root, view, &conn, p, update, actions);
+    // Chat is a focused workspace; its own composer and history controls replace the cluster
+    // page bar while that page is active.
+    if view.page != Page::Chat {
+        top_bar(root, view, &conn, p, update, actions);
+    }
     // The details drawer floats over the page instead of taking width from it. It is measured before
     // the dock so it runs down to the status bar and stays above the dock, even when the dock is maximized.
     let content = root.available_rect_before_wrap();
@@ -103,6 +87,7 @@ pub fn show(
             Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
+            Page::IstioDashboard => super::istio_dashboard::show(ui, view, &conn, p, actions),
             Page::IstioUpgrade => super::istio::show(ui, view, &conn, settings, p, actions),
             Page::Chat => super::chat::page(ui, view, &conn, settings, ai_models, p, actions),
         });
@@ -110,21 +95,360 @@ pub fn show(
         super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
     }
     super::create::show(root.ctx(), view, &conn, p, actions);
+    let link = conn.link.read().unwrap().clone();
+    if let Link::Lost(err) = link {
+        lost_overlay(root.ctx(), frame, view, &err, p, actions);
+    }
+}
+
+/// Covers the cluster frame once the connection is lost and every retry failed. The page under it
+/// is stale and can't be used, so the only ways out are to disconnect or connect again from scratch.
+fn lost_overlay(
+    ctx: &egui::Context,
+    frame: egui::Rect,
+    view: &ClusterView,
+    err: &str,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let id = egui::Id::new("connection-lost").with(&view.entry.id);
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(frame.min)
+        .show(ctx, |ui| {
+            // The backdrop takes every click and scroll meant for the page under it.
+            ui.allocate_rect(frame, egui::Sense::click_and_drag());
+            ui.painter()
+                .rect_filled(frame, 0.0, egui::Color32::from_black_alpha(150));
+            // Centred by the card's height on the previous frame.
+            let height_id = id.with("height");
+            let height = ui.data(|d| d.get_temp::<f32>(height_id));
+            if height.is_none() {
+                ui.ctx().request_repaint();
+            }
+            let width = (500.0 + 2.0 * space::XXL).min(frame.width() - 2.0 * space::L);
+            let card = egui::Rect::from_center_size(frame.center(), egui::vec2(width, height.unwrap_or(0.0)));
+            let builder = egui::UiBuilder::new()
+                .max_rect(card)
+                .layout(Layout::top_down(Align::Center));
+            let shown = ui.scope_builder(builder, |ui| {
+                super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
+                    ui.set_width(width - 2.0 * space::XXL);
+                    ui.vertical_centered(|ui| failure_card(ui, view, err, true, p, actions));
+                })
+            });
+            let height = shown.inner.response.rect.height();
+            ui.data_mut(|d| d.insert_temp(height_id, height));
+        });
+    ctx.move_to_top(area.response.layer_id);
 }
 
 fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.bg))
         .show(root, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.28).max(40.0));
-                ui.set_max_width(560.0);
-                super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
-                    ui.set_width(500.0);
-                    ui.vertical_centered(add);
+            // The card sits a little above the middle, by its height on the previous frame; a card
+            // taller than the window scrolls instead.
+            let height_id = ui.id().with("centered-card-height");
+            let height = ui.data(|d| d.get_temp::<f32>(height_id));
+            let room = ui.available_height();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    match height {
+                        Some(height) => ui.add_space(((room - height) * 0.42).max(space::XL)),
+                        None => {
+                            ui.add_space(room);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    ui.set_max_width(560.0);
+                    let card = super::card_frame(p).inner_margin(margin(space::XXL)).show(ui, |ui| {
+                        ui.set_width(500.0);
+                        ui.vertical_centered(add);
+                    });
+                    let height = card.response.rect.height();
+                    ui.data_mut(|d| d.insert_temp(height_id, height));
+                    ui.add_space(space::XL);
                 });
             });
         });
+}
+
+/// Why a cluster failed to connect, in words, with an icon tile like the other pages' empty states,
+/// what to try, and the error itself underneath.
+///
+/// `lost` is for a connection that was working and then dropped: the card says so, and its way out
+/// is to disconnect.
+fn failure_card(ui: &mut egui::Ui, view: &ClusterView, err: &str, lost: bool, p: &Palette, actions: &mut Vec<Action>) {
+    let failure = diagnose(err, &view.entry.server);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 16.0, p.tint(p.error, p.card, 0.14));
+    failure.icon.paint(ui.painter(), rect.center(), 25.0, p.error);
+    ui.add_space(space::M);
+    if lost {
+        ui.label(RichText::new("CONNECTION LOST").size(11.0).medium().color(p.error));
+        ui.add_space(space::XXS);
+    }
+    ui.label(RichText::new(failure.title).size(18.0).semibold().color(p.text));
+    ui.add_space(space::XS);
+    ui.add(egui::Label::new(RichText::new(&view.entry.context).color(p.muted)).truncate());
+    if !view.entry.server.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&view.entry.server).monospace().size(11.5).color(p.muted)).truncate());
+    }
+    ui.add_space(space::M);
+    ui.add(egui::Label::new(RichText::new(&failure.hint).color(p.text)).wrap());
+    if lost {
+        ui.add_space(space::XS);
+        let retried = format!(
+            "Kaleido retried {LINK_RETRIES} times without an answer. Disconnect, or connect again from scratch."
+        );
+        ui.add(egui::Label::new(RichText::new(retried).color(p.muted)).wrap());
+    }
+    ui.add_space(space::L);
+
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Details").size(12.0).medium().color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if super::icon_button(ui, super::Icon::Copy, "Copy error", p).clicked() {
+                    super::copy(ui.ctx(), err, "error");
+                }
+            });
+        });
+        egui::Frame::new()
+            .fill(p.terminal_bg)
+            .corner_radius(super::radius::M)
+            .inner_margin(margin(space::M))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(readable(err)).monospace().size(12.0).color(p.muted)).wrap(),
+                        );
+                    });
+            });
+    });
+    ui.add_space(space::L);
+
+    // A horizontal row can't centre itself, so it is pushed in by half the room its buttons left
+    // on the previous frame.
+    let width_id = ui.id().with("failure-actions");
+    let width = ui.data(|d| d.get_temp::<f32>(width_id));
+    ui.horizontal(|ui| {
+        match width {
+            Some(width) => ui.add_space(((ui.available_width() - width) / 2.0).max(0.0)),
+            None => ui.ctx().request_repaint(),
+        }
+        let left = ui.cursor().left();
+        let id = &view.entry.id;
+        if lost {
+            if super::primary_button(ui, "Disconnect", p).clicked() {
+                actions.push(Action::Disconnect(id.clone()));
+            }
+            // Connecting again needs the dead connection gone first.
+            if ui
+                .add(super::Button::new("Reconnect", p).icon(super::Icon::Reload))
+                .clicked()
+            {
+                actions.push(Action::Disconnect(id.clone()));
+                actions.push(Action::Connect(id.clone()));
+            }
+        } else {
+            let reconnect = super::Button::new("Reconnect", p).primary().icon(super::Icon::Reload);
+            if ui.add(reconnect).clicked() {
+                actions.push(Action::Connect(id.clone()));
+            }
+            if super::tool_button(ui, "Close", p).clicked() {
+                actions.push(Action::Disconnect(id.clone()));
+            }
+        }
+        let used = ui.min_rect().right() - left;
+        ui.data_mut(|d| d.insert_temp(width_id, used));
+    });
+}
+
+/// A failed connection as the user should read it.
+struct Failure {
+    icon: super::Icon,
+    title: &'static str,
+    hint: String,
+}
+
+/// Reads what went wrong from the error chain, most specific cause first.
+fn diagnose(err: &str, server: &str) -> Failure {
+    use super::Icon;
+    let e = err.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
+    let failure = |icon, title, hint: &str| Failure {
+        icon,
+        title,
+        hint: hint.to_string(),
+    };
+    let at = if server.is_empty() { "the API server" } else { server };
+
+    if has(&["timed out reaching the api server"]) {
+        return failure(
+            Icon::History,
+            "The API server didn't answer",
+            "It stopped responding. Check your VPN or network, and that the cluster is running.",
+        );
+    }
+    if has(&["timed out reading which kinds"]) {
+        return failure(
+            Icon::Pulse,
+            "The API server is too slow",
+            "It answered, but listing the kinds it serves took too long. The control plane may be overloaded; try again in a moment.",
+        );
+    }
+    if has(&["auth exec", "exec auth", "auth plugin", "gke-gcloud-auth-plugin"]) {
+        return failure(
+            Icon::Terminal,
+            "The sign-in helper failed",
+            "This context gets its credentials from a command in your kubeconfig, and it failed or isn't installed. Run it in a terminal to see why, or sign in again with your cloud CLI.",
+        );
+    }
+    if has(&["code: 401", "unauthorized"]) {
+        return failure(
+            Icon::Shield,
+            "Not signed in",
+            "The API server didn't accept your credentials (401). They may have expired: sign in again with your cloud CLI (gcloud, aws, az) and reconnect.",
+        );
+    }
+    if has(&["code: 403", "403 forbidden", "error 403", "forbidden"]) {
+        return failure(
+            Icon::Ban,
+            "Access denied",
+            "The API server refused the request (403). Your account may lack access to this cluster, or it only accepts connections from allowed networks: check authorized networks, VPN or IP allowlists.",
+        );
+    }
+    if has(&["certificate", "tls handshake", "ssl"]) {
+        return failure(
+            Icon::Shield,
+            "Untrusted certificate",
+            "The API server's TLS certificate couldn't be verified. The CA data in your kubeconfig may be out of date, or something is intercepting the connection.",
+        );
+    }
+    if has(&[
+        "dns error",
+        "failed to lookup address",
+        "nodename nor servname",
+        "name or service not known",
+        "no such host",
+    ]) {
+        return Failure {
+            icon: Icon::Network,
+            title: "Can't find the server",
+            hint: format!(
+                "{at} doesn't resolve to an address. Check your VPN or network, or whether the cluster still exists."
+            ),
+        };
+    }
+    if has(&["connection refused"]) {
+        let local = [
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            ".orb.",
+            "orb.local",
+            "docker.internal",
+        ]
+        .iter()
+        .any(|host| server.to_lowercase().contains(host));
+        let hint = if local {
+            format!(
+                "Nothing is listening at {at}. The local cluster looks stopped: start it (OrbStack, Docker Desktop, kind, minikube…) and reconnect."
+            )
+        } else {
+            format!(
+                "Nothing is listening at {at}. The cluster may be stopped, or the address in your kubeconfig is out of date."
+            )
+        };
+        return Failure {
+            icon: Icon::Server,
+            title: "The cluster isn't running",
+            hint,
+        };
+    }
+    if has(&[
+        "network is unreachable",
+        "no route to host",
+        "host is down",
+        "connection reset",
+        "timed out",
+    ]) {
+        return Failure {
+            icon: Icon::Network,
+            title: "Can't reach the server",
+            hint: format!("The network couldn't get to {at}. Check your VPN or network connection."),
+        };
+    }
+    if has(&["kubeconfig", "context"]) {
+        return failure(
+            Icon::Gear,
+            "The kubeconfig has a problem",
+            "This context couldn't be loaded from your kubeconfig. Check that the file and its cluster and user entries are valid.",
+        );
+    }
+    failure(
+        Icon::Cluster,
+        "Couldn't connect",
+        "Something went wrong talking to the cluster. The details below say what.",
+    )
+}
+
+/// The error as text worth reading: an HTML error page becomes its words, whitespace is folded, and
+/// a cause the chain repeats is shown once.
+fn readable(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    let text = if lower.contains("<html") || lower.contains("<!doctype") {
+        strip_html(err)
+    } else {
+        err.to_string()
+    };
+    let text = text.replace("\\n", " ").replace("\\\"", "\"");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text.split(": ") {
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join(": ")
+}
+
+/// The text of an HTML page, without its tags, styles or scripts.
+fn strip_html(html: &str) -> String {
+    // ASCII lowercasing keeps byte offsets, so `lower` indexes the same as `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < html.len() {
+        let rest = &lower[i..];
+        if let Some(close) = ["style", "script"]
+            .iter()
+            .find(|tag| rest.starts_with(&format!("<{tag}")))
+            .map(|tag| format!("</{tag}>"))
+        {
+            i += rest.find(&close).map_or(rest.len(), |end| end + close.len());
+            out.push(' ');
+        } else if rest.starts_with('<') {
+            i += rest.find('>').map_or(rest.len(), |end| end + 1);
+            out.push(' ');
+        } else {
+            let ch = html[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
 }
 
 fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[Forward]) {
@@ -144,13 +468,21 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                 ui.spacing_mut().item_spacing.x = space::S;
                 let item = |text: String| RichText::new(text).color(p.muted).size(11.5);
                 let gap = |ui: &mut egui::Ui| ui.add_space(space::M);
+                let context = &view.entry.context;
                 let (color, state) = match &view.state {
-                    ConnState::Ready(_) => (p.ok, "Connected"),
-                    ConnState::Connecting(_) => (p.pending, "Connecting"),
-                    ConnState::Failed(_) => (p.error, "Disconnected"),
+                    ConnState::Ready(conn) => match &*conn.link.read().unwrap() {
+                        Link::Up => (p.ok, format!("Connected to {context}")),
+                        Link::Retrying { attempt, .. } => (
+                            p.pending,
+                            format!("Connection interrupted; retrying {attempt}/{LINK_RETRIES}…"),
+                        ),
+                        Link::Lost(_) => (p.error, format!("Lost connection to {context}")),
+                    },
+                    ConnState::Connecting(_) => (p.pending, format!("Connecting to {context}")),
+                    ConnState::Failed(_) => (p.error, format!("Disconnected from {context}")),
                 };
                 super::dot(ui, color);
-                ui.label(item(format!("{state} to {}", view.entry.context)));
+                ui.label(item(state));
                 if let ConnState::Ready(conn) = &view.state {
                     gap(ui);
                     ui.label(item(format!("Kubernetes {}", conn.server_version)));
@@ -210,15 +542,9 @@ struct NavSection {
     entries: Vec<(String, Page)>,
 }
 
-fn nav_sections(conn: &Connection, settings: &Settings) -> Vec<NavSection> {
+fn nav_sections(conn: &Connection, istio_setup: bool) -> Vec<NavSection> {
     kinds::sidebar()
         .into_iter()
-        .filter(|section| match section.title {
-            "Helm" => settings.show_helm_menu,
-            "Istio" => settings.show_istio_menu,
-            "Cert Manager" => settings.show_cert_manager_menu,
-            _ => true,
-        })
         .map(|section| NavSection {
             title: section.title,
             icon: section.icon,
@@ -226,7 +552,9 @@ fn nav_sections(conn: &Connection, settings: &Settings) -> Vec<NavSection> {
                 .entries
                 .iter()
                 .filter_map(|e| match e {
-                    Entry::Page(title, page) => Some((title.to_string(), page.clone())),
+                    // Before Istio is installed there is nothing to chart, only the setup.
+                    Entry::Page(_, Page::IstioDashboard) if istio_setup => None,
+                    Entry::Page(title, page) => Some((page_title(page, title, istio_setup).to_string(), page.clone())),
                     Entry::Kind(title, key) => conn
                         .resource(key)
                         .map(|_| (title.to_string(), Page::Kind(key.to_string()))),
@@ -276,7 +604,7 @@ fn sidebar(
             cluster_header(ui, view, conn, settings, textures, p);
             ui.add_space(space::L);
 
-            let sections = nav_sections(conn, settings);
+            let sections = nav_sections(conn, view.istio.setup(conn));
             // The bar sits this far inside the sidebar's edge line, rather than on it.
             super::scroll_to_edge(ui, space::M, |ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
@@ -555,8 +883,17 @@ impl<'a> NavRow<'a> {
     }
 }
 
+/// A page's sidebar title. Istio's page is a first-install setup until a control plane runs.
+pub fn page_title<'a>(page: &Page, title: &'a str, istio_setup: bool) -> &'a str {
+    if *page == Page::IstioUpgrade && istio_setup {
+        "Setup"
+    } else {
+        title
+    }
+}
+
 /// Sidebar section and page title for the breadcrumb.
-fn page_location(page: &Page) -> (String, String) {
+fn page_location(page: &Page, istio_setup: bool) -> (String, String) {
     let fixed = |section: &str, title: &str| (section.to_string(), title.to_string());
     match page {
         Page::ClusterOverview => fixed("Cluster", "Overview"),
@@ -565,7 +902,10 @@ fn page_location(page: &Page) -> (String, String) {
         Page::Traffic => fixed("Network", "Traffic"),
         Page::HelmCharts => fixed("Helm", "Charts"),
         Page::HelmReleases => fixed("Helm", "Releases"),
-        Page::IstioUpgrade => fixed("Istio", "Upgrade"),
+        // Without a control plane the dashboard shows the setup, and is named after it.
+        Page::IstioDashboard if istio_setup => fixed("Istio", "Setup"),
+        Page::IstioDashboard => fixed("Istio", "Dashboard"),
+        Page::IstioUpgrade => fixed("Istio", page_title(page, "Upgrade", istio_setup)),
         Page::Chat => fixed("AI Assistant", "AI Assistant"),
         Page::Kind(key) => (kinds::section_of(page).to_string(), kinds::title_for(key)),
     }
@@ -610,7 +950,7 @@ fn top_bar(
                 });
                 ui.add_space(space::M);
                 ui.spacing_mut().item_spacing.x = space::S;
-                let (section, title) = page_location(&view.page);
+                let (section, title) = page_location(&view.page, view.istio.setup(conn));
                 if section != title && !narrow {
                     ui.label(RichText::new(section).size(13.0).color(p.muted));
                     super::glyph::show(
@@ -991,5 +1331,57 @@ fn namespace_row(ui: &mut egui::Ui, name: &str, checked: bool, favorite: Option<
     RowClick {
         toggled: response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(),
         starred,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_local_cluster_reads_as_stopped() {
+        let err = "reaching the API server: ServiceError: client error (Connect): client error (Connect): tcp connect error: Connection refused (os error 61)";
+        let failure = diagnose(err, "https://127.0.0.1:26443");
+        assert_eq!(failure.title, "The cluster isn't running");
+        assert!(failure.hint.contains("local cluster"));
+        assert_eq!(
+            readable(err),
+            "reaching the API server: ServiceError: client error (Connect): tcp connect error: Connection refused (os error 61)"
+        );
+    }
+
+    #[test]
+    fn an_html_403_page_reads_as_access_denied_in_words() {
+        let err = "reaching the API server: ApiError: <!DOCTYPE html>\n<html lang=en><meta charset=utf-8><title>Error 403 (Forbidden)!!1</title><style>*{margin:0}</style><p><b>403.</b> <ins>That’s an error.</ins><p>Your client does not have permission.: Failed to parse error data (ErrorResponse { status: \"403 Forbidden\", code: 403 })";
+        assert_eq!(diagnose(err, "https://34.1.2.3").title, "Access denied");
+        let text = readable(err);
+        assert!(!text.contains('<') && !text.contains("margin"), "{text}");
+        assert!(text.contains("Error 403 (Forbidden)!!1 403. That’s an error. Your client does not have permission."));
+    }
+
+    #[test]
+    fn each_cause_gets_its_own_title() {
+        let title = |err| diagnose(err, "https://example.com").title;
+        assert_eq!(
+            title("timed out reaching the API server: deadline has elapsed"),
+            "The API server didn't answer"
+        );
+        assert_eq!(
+            title("ApiError: Unauthorized: Unauthorized (ErrorResponse { code: 401 })"),
+            "Not signed in"
+        );
+        assert_eq!(
+            title("failed to exec auth: gke-gcloud-auth-plugin not found"),
+            "The sign-in helper failed"
+        );
+        assert_eq!(
+            title("tcp connect error: dns error: failed to lookup address information"),
+            "Can't find the server"
+        );
+        assert_eq!(
+            title("invalid peer certificate: UnknownIssuer"),
+            "Untrusted certificate"
+        );
+        assert_eq!(title("something odd"), "Couldn't connect");
     }
 }

@@ -379,8 +379,7 @@ impl eframe::egui::TextBuffer for ThaiBuffer {
                     eframe::egui::text::CharIndex(sara_aa)..eframe::egui::text::CharIndex(sara_aa + 1),
                 );
                 self.delete_char_range(
-                    eframe::egui::text::CharIndex(nikhahit)
-                        ..eframe::egui::text::CharIndex(nikhahit + 1),
+                    eframe::egui::text::CharIndex(nikhahit)..eframe::egui::text::CharIndex(nikhahit + 1),
                 );
                 // The caret ends where the sign was: after the marks that came with the base,
                 // which are the characters before the sara aa, less the nikhahit that went.
@@ -390,9 +389,7 @@ impl eframe::egui::TextBuffer for ThaiBuffer {
                 };
             }
         }
-        self.delete_char_range(
-            eframe::egui::text::CharIndex(index - 1)..eframe::egui::text::CharIndex(index),
-        );
+        self.delete_char_range(eframe::egui::text::CharIndex(index - 1)..eframe::egui::text::CharIndex(index));
         eframe::egui::text::CCursor {
             index: eframe::egui::text::CharIndex(index - 1),
             prefer_next_row: true,
@@ -449,7 +446,8 @@ mod tests {
 
     #[test]
     fn composing_is_the_inverse_of_decomposing() {
-        for text in ["ทำ", "น้ำ", "ค่ำ", "ทำงาน", "คำสั่ง", "สำหรับ", "จำนวน"] {
+        for text in ["ทำ", "น้ำ", "ค่ำ", "ทำงาน", "คำสั่ง", "สำหรับ", "จำนวน"]
+        {
             assert_eq!(compose(&decompose(text)), text);
         }
     }
@@ -463,8 +461,8 @@ mod tests {
 
     /// The buffer as it is when the user typed `pieces` one at a time.
     fn typed(pieces: &[&str]) -> ThaiBuffer {
-        use eframe::egui::text::CharIndex;
         use eframe::egui::TextBuffer as _;
+        use eframe::egui::text::CharIndex;
 
         let mut buffer = ThaiBuffer::default();
         for piece in pieces {
@@ -491,8 +489,8 @@ mod tests {
 
     /// The buffer as egui sees it, after one backspace at the end of it, and the caret's place.
     fn backspace(text: &str) -> (String, usize) {
-        use eframe::egui::text::CCursor;
         use eframe::egui::TextBuffer as _;
+        use eframe::egui::text::CCursor;
 
         let mut buffer = ThaiBuffer::new(text);
         let end = CCursor::new(buffer.as_str().chars().count());
@@ -510,8 +508,8 @@ mod tests {
 
     #[test]
     fn two_backspaces_leave_the_letter_before_the_water() {
-        use eframe::egui::text::CCursor;
         use eframe::egui::TextBuffer as _;
+        use eframe::egui::text::CCursor;
 
         let mut buffer = ThaiBuffer::new("น้ำ");
         let mut cursor = CCursor::new(buffer.as_str().chars().count());
@@ -523,8 +521,8 @@ mod tests {
 
     #[test]
     fn a_sara_am_is_deleted_as_one_from_the_middle_too() {
-        use eframe::egui::text::CCursor;
         use eframe::egui::TextBuffer as _;
+        use eframe::egui::text::CCursor;
 
         let mut buffer = ThaiBuffer::new("ทำแล้ว");
         // The cursor sits right after the `ำ`.

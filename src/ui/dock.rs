@@ -178,7 +178,7 @@ impl DockKind {
         let text = conn
             .store(&obj.key)
             .and_then(|s| s.get(&obj.namespace, &obj.name))
-            .map(|o| util::to_yaml(&o, conn.resource(&obj.key).map(|i| &i.resource)))
+            .map(|o| util::to_yaml(&o, conn.resource(&obj.key).map(|i| i.resource).as_ref()))
             .unwrap_or_else(|| "# object not found in the cluster cache\n".into());
         Self::Edit(Box::new(EditTab {
             obj,
@@ -436,7 +436,7 @@ fn poll(dock: &mut Dock, conn: &Connection, actions: &mut Vec<Action>) {
                 if let Some(result) = task::poll(&mut e.saving) {
                     match result {
                         Ok(obj) => {
-                            e.text = util::to_yaml(&obj, conn.resource(&e.obj.key).map(|i| &i.resource));
+                            e.text = util::to_yaml(&obj, conn.resource(&e.obj.key).map(|i| i.resource).as_ref());
                             e.original = e.text.clone();
                             e.error = None;
                             e.message = Some(format!(
@@ -701,7 +701,7 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                     .store(&e.obj.key)
                     .and_then(|s| s.get(&e.obj.namespace, &e.obj.name))
             {
-                e.text = util::to_yaml(&o, conn.resource(&e.obj.key).map(|i| &i.resource));
+                e.text = util::to_yaml(&o, conn.resource(&e.obj.key).map(|i| i.resource).as_ref());
                 e.original = e.text.clone();
                 e.error = None;
             }

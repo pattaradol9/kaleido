@@ -158,7 +158,14 @@ pub fn todo_context(todos: &[Todo]) -> String {
     };
     todos
         .iter()
-        .map(|todo| format!("- {} {} [{}]", glyph(todo.status), todo.content, priority(todo.priority)))
+        .map(|todo| {
+            format!(
+                "- {} {} [{}]",
+                glyph(todo.status),
+                todo.content,
+                priority(todo.priority)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -282,9 +289,21 @@ mod tests {
     #[test]
     fn todo_context_shows_one_glyph_line_per_item() {
         let plan = vec![
-            Todo { content: "List pods".into(), status: TodoStatus::Completed, priority: TodoPriority::Medium },
-            Todo { content: "Patch checkout".into(), status: TodoStatus::InProgress, priority: TodoPriority::High },
-            Todo { content: "Verify rollout".into(), status: TodoStatus::Pending, priority: TodoPriority::Low },
+            Todo {
+                content: "List pods".into(),
+                status: TodoStatus::Completed,
+                priority: TodoPriority::Medium,
+            },
+            Todo {
+                content: "Patch checkout".into(),
+                status: TodoStatus::InProgress,
+                priority: TodoPriority::High,
+            },
+            Todo {
+                content: "Verify rollout".into(),
+                status: TodoStatus::Pending,
+                priority: TodoPriority::Low,
+            },
         ];
         let rendered = todo_context(&plan);
         let lines: Vec<_> = rendered.lines().collect();
@@ -302,7 +321,10 @@ mod tests {
             priority: TodoPriority::High,
         })
         .unwrap();
-        assert_eq!(written, r#"{"content":"Restart rollout","status":"in_progress","priority":"high"}"#);
+        assert_eq!(
+            written,
+            r#"{"content":"Restart rollout","status":"in_progress","priority":"high"}"#
+        );
         // An old session file missing the priority still loads.
         let read: Todo = serde_json::from_str(r#"{"content":"Restart rollout","status":"in_progress"}"#).unwrap();
         assert_eq!(read.priority, TodoPriority::Medium);

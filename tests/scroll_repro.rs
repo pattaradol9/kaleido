@@ -118,8 +118,5 @@ fn the_transcript_rests_at_the_bottom_after_wheeling_down() {
         .map(|(_, offset)| *offset)
         .collect();
     let stable = offsets.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.001);
-    assert!(
-        stable,
-        "the transcript drifted while parked: offsets {offsets:?}"
-    );
+    assert!(stable, "the transcript drifted while parked: offsets {offsets:?}");
 }

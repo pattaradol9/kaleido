@@ -30,6 +30,9 @@ The client registry follows the published configuration formats for [Gemini CLI]
 
 ## Additional tools
 
+- Tools that take a kind accept the discovery key (`Deployment.apps`), the kind alone (`Deployment`) or its plural (`deployments`), in any case; without a group the core group wins a tie. `kaleido_list_kinds` searches keys and plurals with `query`. Every tool carries MCP read-only or destructive hints so clients can auto-approve reads.
+- `kaleido_list_resources` fills Pod and Node usage columns with one metrics-server reading per call; `kaleido_get_metrics` returns millicores and bytes, highest CPU first. `kaleido_get_events` returns type, reason, message, object, count and time, warnings first and then newest; without a namespace it covers the whole cluster when access is unrestricted.
+
 - `kaleido_apply_resource` uses server-side apply with field manager `kaleido-mcp` and no forced conflict takeover; `kaleido_patch_resource` uses JSON merge patch. Both dry-run before changing a resource and show the full payload before approval.
 - `kaleido_restart_resource` restarts a Deployment, StatefulSet or DaemonSet. Node drain cordons first, then evicts pods while skipping DaemonSet and mirror pods; an error or interruption can leave the node cordoned and only partially drained.
 - `kaleido_get_pod_logs` fetches bounded logs for pods selected by labels, with either a relative or RFC3339 time filter. Log contents can include secrets.
