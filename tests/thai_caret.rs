@@ -162,34 +162,44 @@ fn a_sara_am_written_as_typed_moves_the_caret() {
     pass.textures_delta.clear();
 }
 
-/// The raw input the app hands to egui has every `ำ` written the way HarfBuzz shapes it, so the
+/// The buffer the composer holds has every `ำ` written the way HarfBuzz shapes it, so the
 /// composer never sees the composed form.
 #[test]
-fn the_raw_input_is_rewritten() {
-    let mut raw_input = egui::RawInput::default();
-    raw_input.events.push(egui::Event::Text("ทำ".into()));
-    raw_input.events.push(egui::Event::Paste("ทำงาน".into()));
-    raw_input.events.push(egui::Event::Ime(egui::ImeEvent::Commit("ทำ".into())));
-    raw_input.events.push(egui::Event::Text("hello".into()));
+fn the_buffer_holds_the_text_the_way_harfbuzz_shapes_it() {
+    let buffer = kaleido::thai::ThaiBuffer::new("ทำงาน");
+    assert_eq!(buffer.as_str(), "ทํางาน");
+    // The user reads it back as they typed it.
+    assert_eq!(buffer.to_composed(), "ทำงาน");
+}
 
-    kaleido::thai::fix_caret_in_raw_input(&mut raw_input);
+/// Typing one character at a time leaves the buffer in the same shape as typing it all at once.
+#[test]
+fn typing_one_character_at_a_time_gives_the_same_text() {
+    use egui::text::CharIndex;
+    use egui::TextBuffer as _;
 
-    let rewritten: Vec<String> = raw_input
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            egui::Event::Text(text) | egui::Event::Paste(text) => Some(text.clone()),
-            egui::Event::Ime(egui::ImeEvent::Commit(text)) => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        rewritten,
-        vec![
-            kaleido::thai::decompose("ทำ"),
-            kaleido::thai::decompose("ทำงาน"),
-            kaleido::thai::decompose("ทำ"),
-            "hello".to_owned(),
-        ]
-    );
+    let mut buffer = kaleido::thai::ThaiBuffer::default();
+    for piece in ["ท", "ำ", "ง", "า", "น"] {
+        let end = CharIndex(buffer.as_str().chars().count());
+        buffer.insert_text(piece, end);
+    }
+    assert_eq!(buffer.as_str(), kaleido::thai::ThaiBuffer::new("ทำงาน").as_str());
+    assert_eq!(buffer.to_composed(), "ทำงาน");
+}
+
+/// A `ำ` is one thing on screen, so one backspace removes it.
+#[test]
+fn a_backspace_removes_the_whole_sara_am() {
+    use egui::text::CCursor;
+    use egui::TextBuffer as _;
+
+    let mut buffer = kaleido::thai::ThaiBuffer::new("ทำ");
+    let end = CCursor::new(buffer.as_str().chars().count());
+    buffer.delete_previous_char(end);
+    assert_eq!(buffer.to_composed(), "ท");
+
+    let mut buffer = kaleido::thai::ThaiBuffer::new("น้ำ");
+    let end = CCursor::new(buffer.as_str().chars().count());
+    buffer.delete_previous_char(end);
+    assert_eq!(buffer.to_composed(), "น้");
 }

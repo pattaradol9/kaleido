@@ -336,7 +336,9 @@ pub struct ChatState {
     /// once a successful save has written it into the new layout. See [`ChatState::load`].
     pub legacy_migrate: bool,
     pub messages: Vec<ChatMessage>,
-    pub input: String,
+    /// The composer's text. A [`ThaiBuffer`], so a Thai `ำ` is one character to delete and the
+    /// caret lands where the user is typing (see [`crate::thai`]).
+    pub input: crate::thai::ThaiBuffer,
     /// Images staged on the composer, not sent yet.
     pub attachments: Vec<AttachedImage>,
     /// Decoded staged and transcript images, keyed by a hash of their base64 data. Bounded:
@@ -445,7 +447,7 @@ impl Default for ChatState {
             session_started: started,
             legacy_migrate: false,
             messages: Vec::new(),
-            input: String::new(),
+            input: crate::thai::ThaiBuffer::default(),
             attachments: Vec::new(),
             textures: HashMap::new(),
             texture_order: VecDeque::new(),
@@ -2671,7 +2673,7 @@ pub fn page(
             }
             TranscriptAction::Edit(user_index) => {
                 if user_index < view.chat.messages.len() && view.chat.messages[user_index].role == Role::User {
-                    view.chat.input = view.chat.messages[user_index].text.clone();
+                    view.chat.input = crate::thai::ThaiBuffer::new(view.chat.messages[user_index].text.clone());
                     view.chat.messages.truncate(user_index);
                     view.chat.dirty = true;
                     ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
@@ -2807,7 +2809,7 @@ pub fn page(
                     // One request at a time: the assistant's turn, any tool run and any approval
                     // card have to settle before the next question goes out. Images go out alone
                     // too, when the user attached some without writing anything.
-                    let can_send = (!view.chat.input.trim().is_empty() || !view.chat.attachments.is_empty())
+                    let can_send = (!view.chat.input.is_empty() || !view.chat.attachments.is_empty())
                         && !running
                         && !pending;
                     if running {
@@ -2830,7 +2832,7 @@ pub fn page(
                         let send = can_send
                             && (send_button.on_hover_text("Send").clicked() || (enter_send && edit.has_focus()));
                         if send {
-                            let text = view.chat.input.trim().to_string();
+                            let text = view.chat.input.trimmed();
                             let images = std::mem::take(&mut view.chat.attachments);
                             view.chat.input.clear();
                             view.chat.error = None;
@@ -3697,7 +3699,7 @@ fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             ui.spacing_mut().item_spacing = egui::vec2(space::S, space::XS);
             for (icon, suggestion) in SUGGESTIONS {
                 if suggestion_pill(ui, icon, suggestion, p).clicked() {
-                    view.chat.input = suggestion.to_string();
+                    view.chat.input = crate::thai::ThaiBuffer::new(suggestion);
                     ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
                 }
             }

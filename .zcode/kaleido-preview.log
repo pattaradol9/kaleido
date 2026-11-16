@@ -1,6 +1,7 @@
 WARNING: radv is not a conformant Vulkan implementation, testing use only.
-[2m2026-11-15T20:09:32.962118Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font nerd: /home/ixdev/.local/share/fonts/MesloLGS NF Regular.ttf
-[2m2026-11-15T20:09:32.962227Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font dejavu-mono: /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
-[2m2026-11-15T20:09:32.962243Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font thai: /usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf
-[2m2026-11-15T20:09:32.968211Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font cjk: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
-[2m2026-11-15T20:09:33.087143Z[0m [32m INFO[0m [2mkaleido::app[0m[2m:[0m monitor of 3840 x 2160 points: interface scaled by 1.5
+[2m2026-11-16T01:13:19.352595Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font nerd: /home/ixdev/.local/share/fonts/MesloLGS NF Regular.ttf
+[2m2026-11-16T01:13:19.352724Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font dejavu-mono: /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
+[2m2026-11-16T01:13:19.352751Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font thai: /usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf
+[2m2026-11-16T01:13:19.358735Z[0m [32m INFO[0m [2mkaleido::theme[0m[2m:[0m fallback font cjk: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+
+(kaleido:915559): libayatana-appindicator-WARNING **: 08:13:19.426: libayatana-appindicator is deprecated. Please use libayatana-appindicator-glib in newly written code.
