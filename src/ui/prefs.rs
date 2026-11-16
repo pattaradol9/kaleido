@@ -123,8 +123,14 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         .unwrap_or(Section::Appearance);
     let mut changed = false;
 
+    // The same width as the cluster sidebar, whatever the user dragged it to, under the same cap;
+    // here it is fixed. Before any cluster page has shown, the sidebar's default applies.
+    let max = (root.available_width() * 0.3).clamp(208.0, 360.0);
+    let nav_width = egui::containers::panel::PanelState::load(root.ctx(), egui::Id::new("cluster-sidebar"))
+        .map_or(NAV_WIDTH, |state| state.size().x)
+        .clamp(208.0, max);
     egui::Panel::left("prefs-nav")
-        .exact_size(NAV_WIDTH)
+        .exact_size(nav_width)
         .resizable(false)
         .frame(
             egui::Frame::new()
@@ -186,7 +192,8 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
 }
 
 /// Width of the list of sections.
-const NAV_WIDTH: f32 = 208.0;
+/// The sidebar width before the cluster sidebar has ever been shown: its default.
+const NAV_WIDTH: f32 = 248.0;
 
 /// Width reserved for the control group on the right of every setting row.
 const CONTROL_WIDTH: f32 = 320.0;
