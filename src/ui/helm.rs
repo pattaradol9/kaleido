@@ -554,6 +554,7 @@ fn release_detail(
                     }
                 });
             });
+            let fill = ui.available_height();
             super::scroll_within(
                 ui,
                 space::M,
@@ -562,6 +563,7 @@ fn release_detail(
                     area.show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut d.values_text)
+                                .min_size(egui::vec2(0.0, fill))
                                 // Per release: egui keeps undo history by id, and Ctrl+Z must not bring back
                                 // the values of the release that was open before (which Save would apply).
                                 .id(egui::Id::new(("helm-release-values", &d.namespace, &d.name)))
@@ -646,6 +648,7 @@ fn release_detail(
             }
             if let Some(Ok(text)) = &loadable.value {
                 let mut t = text.clone();
+                let fill = ui.available_height();
                 super::scroll_within(
                     ui,
                     space::M,
@@ -654,6 +657,7 @@ fn release_detail(
                         area.show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut t)
+                                    .min_size(egui::vec2(0.0, fill))
                                     .code_editor()
                                     .desired_width(f32::INFINITY),
                             );
@@ -966,6 +970,7 @@ fn chart_detail(
             }
         });
         error_or_spinner(ui, &form.values, p);
+        let fill = ui.available_height();
         super::scroll_within(
             ui,
             space::M,
@@ -974,6 +979,7 @@ fn chart_detail(
                 area.show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut form.values_text)
+                            .min_size(egui::vec2(0.0, fill))
                             // Per chart, so undo never brings back another chart's values.
                             .id(egui::Id::new(("helm-install-values", &d.chart.name)))
                             .code_editor()

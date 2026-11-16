@@ -275,6 +275,7 @@ fn contents(
         egui::ScrollArea::vertical()
     };
     // The drawer's own edge is the window's, so its bar sits the standard gap in from there.
+    let fill = ui.available_height();
     super::scroll_within(ui, 0.0, area, |area, ui| {
         area.show(ui, |ui| {
             ui.set_max_width(width);
@@ -310,7 +311,7 @@ fn contents(
                     Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
                     Tab::Yaml => {
                         let yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| i.resource).as_ref());
-                        super::yaml::view(ui, &yaml, p);
+                        super::yaml::view_with_height(ui, &yaml, (fill - space::S - PAD).max(0.0), p);
                     }
                 });
         })

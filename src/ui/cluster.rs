@@ -87,7 +87,7 @@ pub fn show(
             Page::Traffic => super::network::show(ui, view, &conn, settings, p, actions),
             Page::HelmCharts => super::helm::charts(ui, view, &conn, settings, p, actions),
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
-            Page::IstioDashboard => super::istio_dashboard::show(ui, view, &conn, p, actions),
+            Page::IstioDashboard => super::istio_dashboard::show(ui, view, &conn, settings, p, actions),
             Page::IstioUpgrade => super::istio::show(ui, view, &conn, settings, p, actions),
             Page::Chat => super::chat::page(ui, view, &conn, settings, ai_models, p, actions),
         });
@@ -95,6 +95,7 @@ pub fn show(
         super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
     }
     super::create::show(root.ctx(), view, &conn, p, actions);
+    super::wizard::show(root.ctx(), view, &conn, p, actions);
     let link = conn.link.read().unwrap().clone();
     if let Link::Lost(err) = link {
         lost_overlay(root.ctx(), frame, view, &err, p, actions);
@@ -494,6 +495,11 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                     };
                     super::dot(ui, color);
                     ui.label(item(metrics.into()));
+                    if let Some((color, text)) = istio_status(ui.ctx(), view, conn, p) {
+                        gap(ui);
+                        super::dot(ui, color);
+                        ui.label(item(text));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::L;
@@ -512,6 +518,45 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
                 });
             });
         });
+}
+
+/// The Istio version the cluster runs, for the status bar: one control plane shows its version,
+/// several show each with its revision. `None` while the watch loads and when Istio isn't installed.
+fn istio_status(
+    ctx: &egui::Context,
+    view: &ClusterView,
+    conn: &Connection,
+    p: &Palette,
+) -> Option<(egui::Color32, String)> {
+    type Cached = (u64, Vec<(String, String, bool)>);
+    let id = egui::Id::new(("istio-status", &view.entry.id));
+    let cached: Option<Cached> = ctx.data_mut(|d| d.get_temp(id));
+    let current = crate::k8s::istio::planes_revision(conn);
+    let planes = match cached {
+        Some((revision, planes)) if Some(revision) == current => planes,
+        _ => {
+            let (revision, found) = crate::k8s::istio::planes_in(conn)?;
+            let planes: Vec<(String, String, bool)> = found
+                .iter()
+                .map(|c| (c.revision.clone(), c.version.clone(), c.ready >= c.replicas && c.replicas > 0))
+                .collect();
+            ctx.data_mut(|d| d.insert_temp::<Cached>(id, (revision, planes.clone())));
+            planes
+        }
+    };
+    if planes.is_empty() {
+        return None;
+    }
+    let healthy = planes.iter().all(|(_, _, ok)| *ok);
+    let shown = |v: &str| if v.is_empty() { "unknown".to_string() } else { v.to_string() };
+    let text = match planes.as_slice() {
+        [(_, version, _)] => format!("Istio {}", shown(version)),
+        many => {
+            let list: Vec<String> = many.iter().map(|(rev, v, _)| format!("{} ({rev})", shown(v))).collect();
+            format!("Istio {}", list.join(", "))
+        }
+    };
+    Some((if healthy { p.ok } else { p.pending }, text))
 }
 
 /// Custom resource kinds the cluster serves, by API group, as (plural, page).
@@ -1042,6 +1087,17 @@ fn create_menu(ui: &mut egui::Ui, _narrow: bool, p: &Palette, actions: &mut Vec<
             );
             if form.clicked() {
                 actions.push(Action::CreateWithForm);
+                ui.close();
+            }
+            let wizard = create_choice(
+                ui,
+                super::Icon::Layers,
+                "App wizard",
+                "Deploy an app and make it public, step by step",
+                p,
+            );
+            if wizard.clicked() {
+                actions.push(Action::CreateWithWizard);
                 ui.close();
             }
             let yaml = create_choice(

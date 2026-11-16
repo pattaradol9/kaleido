@@ -3,7 +3,7 @@
 //! shows each one with its command, runs it, and keeps the next one waiting until it is done.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Layout, RichText};
 
@@ -42,6 +42,10 @@ pub struct IstioState {
     removals: BTreeMap<String, Loadable<String>>,
     /// The control plane whose removal waits for a second click.
     confirm_removal: Option<String>,
+    /// A clean uninstall of all of Istio, once started.
+    uninstall: Loadable<String>,
+    /// The uninstall confirmation is open.
+    confirm_uninstall: bool,
     /// The mesh is fixed instead of read from the cluster, for tests.
     pinned: bool,
 }
@@ -76,6 +80,19 @@ impl IstioState {
                     )),
                     None => {}
                 }
+            }
+        }
+        if self.uninstall.poll() {
+            match &self.uninstall.value {
+                Some(Ok(_)) => {
+                    actions.push(Action::Toast("Istio was uninstalled from this cluster".into(), false));
+                    self.releases = Loadable::default();
+                }
+                Some(Err(e)) => actions.push(Action::Toast(
+                    format!("Uninstalling Istio failed: {}", first_line(e)),
+                    true,
+                )),
+                None => {}
             }
         }
         // A rollout only stops counting as busy once its result has been polled, so this has to run
@@ -454,6 +471,8 @@ pub fn show(
         rollouts,
         removals,
         confirm_removal,
+        uninstall,
+        confirm_uninstall,
         ..
     } = state;
 
@@ -554,7 +573,96 @@ pub fn show(
             *history_open = !*history_open;
             *wizard_open = false;
         }
+        // Rightmost, and red: removes all of Istio.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if uninstall.loading() {
+                ui.label(RichText::new("Uninstalling Istio…").color(p.muted));
+                return;
+            }
+            let busy = wizard.as_ref().is_some_and(|w| w.busy());
+            let enabled = releases_available && !busy && !mesh.planes.is_empty();
+            let button = ui
+                .add_enabled(enabled, super::Button::new("Uninstall Istio", p).danger())
+                .on_hover_text("Removes Istio from this cluster completely")
+                .on_disabled_hover_text(if !releases_available {
+                    "Helm releases must be loaded first"
+                } else if busy {
+                    "A step of the upgrade is still running"
+                } else {
+                    "No istiod was found in this cluster"
+                });
+            if button.clicked() {
+                *confirm_uninstall = true;
+            }
+        });
     });
+
+    if *confirm_uninstall {
+        let plan = istio::uninstall_plan(mesh, releases.value.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[], |r| r));
+        let version = mesh.planes.first().map(|pl| pl.version.clone()).unwrap_or_default();
+        let mut start = false;
+        let mut cancel = false;
+        let mut lines: Vec<String> = vec![
+            format!("Injection labels are removed from {} namespace(s)", plan.unlabel.len()),
+            format!(
+                "Workloads in {} namespace(s) restart, so their pods lose the sidecar",
+                plan.restart.len()
+            ),
+        ];
+        for r in &plan.releases {
+            lines.push(format!("Helm release {} ({}) is uninstalled", r.name, r.namespace));
+        }
+        if plan.purge {
+            lines.push("istioctl uninstall --purge removes the control planes it installed".into());
+        }
+        lines.push("Istio webhooks and all *.istio.io CRDs are deleted, with every Istio resource (VirtualService, Gateway, \u{2026})".into());
+        lines.push("The istio-system namespace is deleted, with everything else in it".into());
+        let modal = egui::Modal::new(egui::Id::new("istio-uninstall"))
+            .frame(super::dialog_frame(p))
+            .backdrop_color(egui::Color32::from_black_alpha(150))
+            .show(&ctx, |ui| {
+                ui.set_width(460.0);
+                super::dialog_title(
+                    ui,
+                    "Uninstall Istio?",
+                    "This removes Istio from the whole cluster and can't be undone.",
+                    p,
+                );
+                egui::Frame::new()
+                    .fill(p.terminal_bg)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(super::radius::M)
+                    .inner_margin(super::margin_xy(space::M, space::M))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = space::S;
+                        for text in &lines {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::S;
+                                ui.label(RichText::new("\u{2022}").color(p.error));
+                                ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
+                            });
+                        }
+                    });
+                super::dialog_footer(ui, |ui| {
+                    if ui.add(super::Button::new("Uninstall Istio", p).danger()).clicked() {
+                        start = true;
+                    }
+                    if ui.add(super::Button::new("Cancel", p)).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if start {
+            let run = istio::uninstall_all(plan, version, helm.clone(), istioctl.clone(), conn.clone());
+            uninstall.start(&ctx, run);
+            *confirm_uninstall = false;
+            *history_open = false;
+            *wizard_open = false;
+        } else if cancel || modal.should_close() {
+            *confirm_uninstall = false;
+        }
+    }
 
     if let Some(Err(e)) = &releases.value {
         release_error(ui, e, p);
@@ -563,7 +671,7 @@ pub fn show(
     }
 
     if mesh.planes.is_empty() && !*history_open {
-        istio_install_guide(ui, p);
+        istio_install_guide(ui, conn, settings, p, actions);
         return;
     }
 
@@ -639,32 +747,860 @@ pub fn show(
     sync_history(&mut state.history, state.wizard.as_ref(), &cluster, !state.pinned);
 }
 
-/// A useful landing page for clusters where the always-visible Istio section has no control plane.
-pub(super) fn istio_install_guide(ui: &mut egui::Ui, p: &Palette) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.18).clamp(space::XXL, 120.0));
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
-        super::Icon::Istio.paint(ui.painter(), rect.center(), 25.0, p.accent);
-        ui.add_space(space::M);
-        ui.label(RichText::new("Istio is not installed").size(20.0).semibold());
+const INSTALL_PROFILES: &[(&str, &str)] = &[
+    ("default", "production, recommended"),
+    ("demo", "all features, low resources"),
+    ("minimal", "control plane only"),
+    ("ambient", "ambient mesh"),
+    ("empty", "nothing, for custom setups"),
+    ("preview", "experimental features"),
+    ("openshift", "OpenShift"),
+    ("remote", "remote cluster"),
+    ("external", "external control plane"),
+];
+
+const OPERATOR_TEMPLATE: &str = "apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+spec:
+  profile: PROFILE
+  meshConfig:
+    accessLogFile: /dev/stdout
+  components:
+    ingressGateways:
+      - name: istio-ingressgateway
+        enabled: true
+";
+
+const VALUES_TEMPLATE: &str = "meshConfig:
+  accessLogFile: /dev/stdout
+pilot:
+  autoscaleMin: 2
+";
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Method {
+    #[default]
+    Istioctl,
+    Helm,
+}
+
+/// The choices of the form that also live in the manifest.
+#[derive(Clone, PartialEq)]
+struct Snap {
+    method: Method,
+    profile: String,
+    revision: String,
+    cni: bool,
+    platform: Option<&'static str>,
+}
+
+/// What the install form on the setup page has been set to, and what it has loaded.
+struct InstallForm {
+    method: Method,
+    profile: String,
+    revision: String,
+    /// Set once the revision was typed, so a version choice no longer rewrites it.
+    revision_edited: bool,
+    /// The version the revision was last filled from.
+    filled_from: String,
+    tag: String,
+    /// The IstioOperator (istioctl) or the istiod values (Helm), as shown and edited in the dialog.
+    /// The form and this text follow each other.
+    doc: String,
+    editor: super::yaml::Editor,
+    /// `doc` as the form last saw it, to tell an edit of the text from a change of the form.
+    last_doc: String,
+    /// What the form said when `doc` was last made to match it; `None` until the first time.
+    snap: Option<Snap>,
+    /// The istioctl programs found on this machine, and the one chosen.
+    tools: Loadable<Vec<crate::k8s::istioctl::Found>>,
+    tool: usize,
+    /// The program that was chosen, to find it again after a rescan.
+    tool_path: std::path::PathBuf,
+    /// Whether the install dialog is showing.
+    open: bool,
+    /// What the cluster says about istio-cni, and the choice made against it (`None`: follow it).
+    check: crate::k8s::istio::CniCheck,
+    cni: Option<bool>,
+    /// The istiod chart versions of the Istio repository, and the one chosen.
+    charts: Loadable<Vec<Chart>>,
+    chart: String,
+}
+
+impl Default for InstallForm {
+    fn default() -> Self {
+        Self {
+            method: Method::default(),
+            profile: "default".into(),
+            revision: String::new(),
+            revision_edited: false,
+            filled_from: String::new(),
+            tag: String::new(),
+            doc: String::new(),
+            editor: Default::default(),
+            last_doc: String::new(),
+            snap: None,
+            tools: Loadable::default(),
+            tool: 0,
+            tool_path: std::path::PathBuf::new(),
+            open: false,
+            check: Default::default(),
+            cni: None,
+            charts: Loadable::default(),
+            chart: String::new(),
+        }
+    }
+}
+
+fn is_dns_label(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 63
+        && text.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !text.starts_with('-')
+        && !text.ends_with('-')
+}
+
+/// `1.31.3` as a revision name.
+fn revision_for(version: &str) -> String {
+    version.trim().replace('.', "-")
+}
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+impl InstallForm {
+    fn tools(&self) -> &[crate::k8s::istioctl::Found] {
+        match &self.tools.value {
+            Some(Ok(found)) => found,
+            _ => &[],
+        }
+    }
+
+    fn charts(&self) -> &[Chart] {
+        match &self.charts.value {
+            Some(Ok(found)) => found,
+            _ => &[],
+        }
+    }
+
+    /// The Istio version this install is for.
+    fn version(&self) -> String {
+        match self.method {
+            Method::Istioctl => self.tools().get(self.tool).map(|t| t.version.clone()).unwrap_or_default(),
+            Method::Helm => self.chart.clone(),
+        }
+    }
+
+    /// The profile installs istio-cni by itself.
+    fn profile_has_cni(&self) -> bool {
+        matches!(self.profile.as_str(), "ambient" | "openshift")
+    }
+
+    /// Whether istio-cni is installed beside the control plane: by choice, or because the cluster
+    /// asks for it.
+    fn cni_on(&self) -> bool {
+        use crate::k8s::istio::CniNeed;
+        !self.profile_has_cni() && self.cni.unwrap_or(self.check.need != CniNeed::Optional)
+    }
+
+    /// Fills the revision from the version, until the revision has been typed by hand.
+    fn fill_revision(&mut self) {
+        let version = self.version();
+        if version != self.filled_from && !self.revision_edited && !version.is_empty() {
+            self.revision = revision_for(&version);
+            self.filled_from = version;
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        let (revision, tag) = (self.revision.trim(), self.tag.trim());
+        if self.method == Method::Helm && self.chart.is_empty() {
+            return Some("Choose a chart version first.".into());
+        }
+        if !revision.is_empty() && !is_dns_label(revision) {
+            return Some("The revision may only hold lowercase letters, digits and '-' (e.g. 1-31-3).".into());
+        }
+        if !tag.is_empty() && !is_dns_label(tag) {
+            return Some("The tag may only hold lowercase letters, digits and '-'.".into());
+        }
+        self.manifest().err()
+    }
+
+    fn snapshot(&self) -> Snap {
+        Snap {
+            method: self.method,
+            profile: self.profile.clone(),
+            revision: self.revision.trim().to_string(),
+            cni: self.cni_on(),
+            platform: self.check.chart_platform.filter(|_| self.cni_on() || self.profile_has_cni()),
+        }
+    }
+
+    /// Puts the form's choices into `doc`, leaving everything else the text says as it is.
+    fn patch(&self, doc: &mut serde_json::Value) -> Result<(), String> {
+        use serde_json::{Map, Value, json};
+        fn child<'a>(map: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Map<String, Value>, String> {
+            map.entry(key)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| format!("{key} must be a mapping"))
+        }
+        let root = doc.as_object_mut().ok_or_else(|| "The manifest must be a mapping.".to_string())?;
+        let snap = self.snapshot();
+        match self.method {
+            Method::Istioctl => {
+                root.entry("apiVersion").or_insert_with(|| json!("install.istio.io/v1alpha1"));
+                root.entry("kind").or_insert_with(|| json!("IstioOperator"));
+                let spec = child(root, "spec")?;
+                spec.insert("profile".into(), json!(snap.profile));
+                if snap.revision.is_empty() {
+                    spec.remove("revision");
+                } else {
+                    spec.insert("revision".into(), json!(snap.revision));
+                }
+                let cni = child(child(spec, "components")?, "cni")?;
+                if snap.cni {
+                    cni.insert("enabled".into(), json!(true));
+                } else if cni.contains_key("enabled") {
+                    cni.insert("enabled".into(), json!(false));
+                } else if cni.is_empty() {
+                    child(spec, "components")?.remove("cni");
+                }
+                if child(spec, "components")?.is_empty() {
+                    spec.remove("components");
+                }
+                if let Some(platform) = snap.platform {
+                    child(child(spec, "values")?, "global")?.insert("platform".into(), json!(platform));
+                }
+            }
+            Method::Helm => {
+                if snap.profile == "default" {
+                    root.remove("profile");
+                } else {
+                    root.insert("profile".into(), json!(snap.profile));
+                }
+                if snap.revision.is_empty() {
+                    root.remove("revision");
+                } else {
+                    root.insert("revision".into(), json!(snap.revision));
+                }
+                let cni = child(child(root, "pilot")?, "cni")?;
+                if snap.cni {
+                    cni.insert("enabled".into(), json!(true));
+                } else if cni.contains_key("enabled") {
+                    cni.insert("enabled".into(), json!(false));
+                } else if cni.is_empty() {
+                    child(root, "pilot")?.remove("cni");
+                }
+                if child(root, "pilot")?.is_empty() {
+                    root.remove("pilot");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrites `doc` so it says what the form says. A text that isn't YAML at the moment is left
+    /// alone until it is.
+    fn regenerate(&mut self) {
+        let changed_method = self.snap.as_ref().is_some_and(|s| s.method != self.method);
+        let text = if changed_method { "" } else { self.doc.as_str() };
+        let mut doc: serde_json::Value = if text.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_yaml_ng::from_str(text) {
+                Ok(doc) => doc,
+                Err(_) => return,
+            }
+        };
+        if self.patch(&mut doc).is_err() {
+            return;
+        }
+        if let Ok(yaml) = serde_yaml_ng::to_string(&doc) {
+            self.doc = yaml;
+            self.last_doc = self.doc.clone();
+            self.snap = Some(self.snapshot());
+        }
+    }
+
+    /// Reads the form's choices back out of `doc` after the text was edited or pasted.
+    fn absorb(&mut self) {
+        self.last_doc = self.doc.clone();
+        let Ok(doc) = serde_yaml_ng::from_str::<serde_json::Value>(&self.doc) else {
+            return;
+        };
+        let (spec, cni) = match self.method {
+            Method::Istioctl => {
+                let spec = &doc["spec"];
+                (spec.clone(), spec["components"]["cni"]["enabled"].as_bool())
+            }
+            Method::Helm => (doc.clone(), doc["pilot"]["cni"]["enabled"].as_bool()),
+        };
+        self.profile = spec["profile"].as_str().unwrap_or("default").to_string();
+        self.revision = spec["revision"].as_str().unwrap_or("").to_string();
+        let auto = revision_for(&self.version());
+        self.revision_edited = self.revision != auto;
+        if self.revision_edited {
+            self.filled_from = self.version();
+        }
+        self.cni = if self.profile_has_cni() { None } else { Some(cni.unwrap_or(false)) };
+        self.snap = Some(self.snapshot());
+    }
+
+    /// Keeps the text and the form in step; true when either changed.
+    fn sync(&mut self) -> bool {
+        if self.doc != self.last_doc {
+            self.absorb();
+            true
+        } else if self.snap.as_ref() != Some(&self.snapshot()) {
+            let before = self.doc.clone();
+            self.regenerate();
+            self.doc != before
+        } else {
+            false
+        }
+    }
+
+    /// The manifest the install applies, once it checks out.
+    fn manifest(&self) -> Result<String, String> {
+        let doc: serde_json::Value =
+            serde_yaml_ng::from_str(&self.doc).map_err(|e| format!("The manifest isn't valid YAML: {e}"))?;
+        if !doc.is_object() {
+            return Err("The manifest must be a mapping.".into());
+        }
+        if self.method == Method::Istioctl && doc["kind"] != "IstioOperator" {
+            return Err("The manifest must be an IstioOperator (kind: IstioOperator).".into());
+        }
+        Ok(self.doc.clone())
+    }
+
+    /// Writes [`manifest`](Self::manifest) to a file for the command to read.
+    fn write_manifest(&self) -> Option<std::path::PathBuf> {
+        let yaml = self.manifest().ok()?;
+        let name = if self.method == Method::Helm { "values" } else { "istiooperator" };
+        let path = std::env::temp_dir().join(format!("kaleido-istio-{name}-{}.yaml", std::process::id()));
+        std::fs::write(&path, yaml).ok().map(|()| path)
+    }
+
+    /// The shell command. `file` is where the manifest was written; the preview passes `None`.
+    fn command(&self, istioctl: &str, helm: &str, file: Option<&std::path::Path>) -> String {
+        let (revision, tag) = (self.revision.trim(), self.tag.trim());
+        let file = |placeholder: &str| match file {
+            Some(path) => quoted(&path.to_string_lossy()),
+            None => placeholder.to_string(),
+        };
+        match self.method {
+            Method::Istioctl => {
+                let tool = self
+                    .tools()
+                    .get(self.tool)
+                    .map_or_else(|| istioctl.to_string(), |t| quoted(&t.path.to_string_lossy()));
+                let mut command = format!("{tool} install -f {} -y", file("istio-operator.yaml"));
+                if !revision.is_empty() && !tag.is_empty() {
+                    command.push_str(&format!(" && {tool} tag set {tag} --revision {revision} -y"));
+                }
+                command
+            }
+            Method::Helm => {
+                let (repo, url, ns) = (istio::REPO_NAME, istio::REPO_URL, istio::SYSTEM_NAMESPACE);
+                let version = &self.chart;
+                let mut command = format!(
+                    "{helm} repo add {repo} {url} --force-update && {helm} upgrade --install istio-base {repo}/base -n {ns} --create-namespace --version {version}"
+                );
+                let ambient = self.profile == "ambient";
+                if self.cni_on() || self.profile_has_cni() {
+                    let cni_ns = if ambient && self.check.chart_platform != Some("gke") { ns } else { "kube-system" };
+                    command.push_str(&format!(
+                        " && {helm} upgrade --install istio-cni {repo}/cni -n {cni_ns} --version {version} --wait"
+                    ));
+                    if self.profile_has_cni() {
+                        command.push_str(&format!(" --set profile={}", self.profile));
+                    }
+                    if let Some(platform) = self.check.chart_platform {
+                        command.push_str(&format!(" --set global.platform={platform}"));
+                    }
+                }
+                let name = if revision.is_empty() {
+                    "istiod".to_string()
+                } else {
+                    format!("istiod-{revision}")
+                };
+                command.push_str(&format!(
+                    " && {helm} upgrade --install {name} {repo}/istiod -n {ns} --version {version} -f {} --wait",
+                    file("values.yaml")
+                ));
+                if ambient {
+                    command.push_str(&format!(
+                        " && {helm} upgrade --install ztunnel {repo}/ztunnel -n {ns} --version {version} --wait"
+                    ));
+                }
+                if !revision.is_empty() && !tag.is_empty() {
+                    command.push_str(&format!(
+                        " && {helm} template istiod {repo}/istiod --version {version} -s templates/revision-tags-mwc.yaml --set 'revisionTags={{{tag}}}' --set revision={revision} -n {ns} | kubectl apply -f -"
+                    ));
+                }
+                command
+            }
+        }
+    }
+}
+
+fn d_insert(ctx: &egui::Context, id: egui::Id, state: Arc<Mutex<InstallForm>>) {
+    ctx.data_mut(|d| d.insert_temp(id, state));
+}
+
+/// The left side of the install dialog: what to install.
+fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Palette) {
+    let gap = space::M;
+    let col = ((width - gap * 2.0) / 3.0).floor();
+    let half = ((width - gap) / 2.0).floor();
+    let field = |ui: &mut egui::Ui, title: &str, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            ui.label(RichText::new(title).size(12.0).medium().color(p.muted));
+            ui.add_space(space::XS);
+            add(ui);
+        });
+    };
+    super::section(ui, "Version", p);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        field(ui, "Install with", col, &mut |ui| {
+            let selected = usize::from(form.method == Method::Helm);
+            if let Some(i) = super::segmented(ui, &["istioctl", "Helm"], selected, p) {
+                form.method = if i == 0 { Method::Istioctl } else { Method::Helm };
+            }
+        });
+        field(ui, "Istio version", col, &mut |ui| match form.method {
+            Method::Istioctl => {
+                let loading = form.tools.loading();
+                let items: Vec<(String, String)> = form
+                    .tools()
+                    .iter()
+                    .map(|t| (t.version.clone(), t.path.to_string_lossy().into_owned()))
+                    .collect();
+                let shown = match items.get(form.tool) {
+                    Some((v, _)) => v.clone(),
+                    None if loading => "Looking for istioctl…".into(),
+                    None => "No istioctl found".into(),
+                };
+                if let Some(i) = super::select_menu(ui, &shown, col, &items, Some(form.tool), p) {
+                    form.tool = i;
+                    form.tool_path = form.tools()[i].path.clone();
+                }
+            }
+            Method::Helm => {
+                let loading = form.charts.loading();
+                let items: Vec<(String, String)> = form
+                    .charts()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.version.clone(), if i == 0 { "latest".into() } else { String::new() }))
+                    .collect();
+                let shown = if !form.chart.is_empty() {
+                    form.chart.clone()
+                } else if loading {
+                    "Loading versions…".into()
+                } else {
+                    "No versions".into()
+                };
+                let chosen = form.charts().iter().position(|c| c.version == form.chart);
+                if let Some(i) = super::select_menu(ui, &shown, col, &items, chosen, p) {
+                    form.chart = items[i].0.clone();
+                }
+            }
+        });
+        field(ui, "Profile", col, &mut |ui| {
+            let items: Vec<(String, String)> = INSTALL_PROFILES
+                .iter()
+                .map(|(n, d)| ((*n).to_string(), (*d).to_string()))
+                .collect();
+            let chosen = INSTALL_PROFILES.iter().position(|(n, _)| *n == form.profile);
+            let shown = form.profile.clone();
+            if let Some(i) = super::select_menu(ui, &shown, col, &items, chosen, p) {
+                form.profile = INSTALL_PROFILES[i].0.to_string();
+            }
+        });
+    });
+    if form.method == Method::Istioctl && form.tools().is_empty() && !form.tools.loading() {
         ui.add_space(space::XS);
+        ui.label(RichText::new("Install an istioctl in Preferences > Istio.").size(12.0).color(p.muted));
+    }
+
+    super::section(ui, "Revision", p);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        field(ui, "Revision", half, &mut |ui| {
+            if super::text_field(ui, &mut form.revision, "optional, e.g. 1-31-3", half).changed() {
+                form.revision_edited = true;
+            }
+        });
+        field(ui, "Revision tag", half, &mut |ui| {
+            ui.add_enabled_ui(!form.revision.trim().is_empty(), |ui| {
+                super::text_field(ui, &mut form.tag, "optional, e.g. stable", half);
+            })
+            .response
+            .on_disabled_hover_text("Set a revision first");
+        });
+    });
+    ui.add_space(space::XS);
+    let rev = form.revision.trim().to_string();
+    let hint = if rev.is_empty() {
+        "No revision: the control plane is the default one and namespaces use istio-injection=enabled.".to_string()
+    } else if form.tag.trim().is_empty() {
+        format!("Namespaces opt in with istio.io/rev={rev}. Set a tag to point them at a stable name instead.")
+    } else {
+        format!("Namespaces opt in with istio.io/rev={}, which follows revision {rev}.", form.tag.trim())
+    };
+    ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.muted)).wrap());
+    if form.revision_edited
+        && ui
+            .add(super::Button::new("Fill from version", p).small())
+            .on_hover_text("Name the revision after the chosen version again")
+            .clicked()
+    {
+        form.revision_edited = false;
+        form.filled_from.clear();
+    }
+
+    super::section(ui, "istio-cni", p);
+    cni_panel(ui, form, p);
+    ui.add_space(space::L);
+}
+
+/// The right side: the manifest that gets applied, as an editor, and the command.
+fn install_preview(ui: &mut egui::Ui, form: &mut InstallForm, conn: &Connection, p: &Palette) {
+    let helm_mode = form.method == Method::Helm;
+    ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Install an Istio control plane to get started. Upgrades and Istio resources are managed here once it runs.")
+            RichText::new(if helm_mode { "Helm values" } else { "IstioOperator" })
+                .size(12.0)
+                .medium()
                 .color(p.muted),
         );
-        ui.add_space(space::L);
-        ui.label(RichText::new("Quick start").semibold());
-        ui.add_space(space::XS);
-        ui.allocate_ui(egui::vec2(ui.available_width().min(560.0), 0.0), |ui| {
-            super::command_block(ui, "istioctl install --set profile=default -y", p);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(super::Button::new("Copy", p).small().icon(super::Icon::Copy))
+                .on_hover_text("Copy the YAML")
+                .clicked()
+            {
+                super::copy(ui.ctx(), form.doc.clone(), "YAML");
+            }
+            if ui
+                .add(super::Button::new("Insert template", p).small())
+                .on_hover_text("Start from an example; the choices on the left are kept")
+                .clicked()
+            {
+                form.doc = if helm_mode {
+                    VALUES_TEMPLATE.to_string()
+                } else {
+                    OPERATOR_TEMPLATE.replace("PROFILE", &form.profile)
+                };
+                form.last_doc = form.doc.clone();
+                form.snap = None;
+            }
         });
-        ui.add_space(space::M);
-        ui.hyperlink_to(
-            "Read the Istio installation guide",
-            "https://istio.io/latest/docs/setup/getting-started/",
-        );
     });
+    ui.add_space(space::XS);
+    let height = ui.available_height();
+    egui::Frame::new()
+        .fill(p.terminal_bg)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::M)
+        .inner_margin(super::margin_xy(space::S, space::S))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let inner = height - 2.0 * space::S - 2.0;
+            ui.set_height(inner);
+            let InstallForm { editor, doc, .. } = form;
+            editor.set_min_height(inner);
+            egui::ScrollArea::vertical()
+                .id_salt("istio-install-yaml")
+                .auto_shrink([false, false])
+                .show(ui, |ui| editor.show(ui, doc, conn, true, p));
+        });
+}
+
+/// The install dialog: a form beside the manifest it produces, like the one for new resources.
+fn install_dialog(
+    ctx: &egui::Context,
+    conn: &Connection,
+    form: &mut InstallForm,
+    settings: &Settings,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let mut close = false;
+    let mut install = false;
+    let mut moved = form.sync();
+    let modal = egui::Modal::new(egui::Id::new("istio-install-dialog"))
+        .frame(super::dialog_frame(p))
+        .backdrop_color(egui::Color32::from_black_alpha(150))
+        .show(ctx, |ui| {
+            let screen = ui.ctx().content_rect();
+            let width = (screen.width() - 96.0).clamp(560.0, 1080.0) - 2.0 * space::XL;
+            let body = (screen.height() - 270.0).clamp(300.0, 620.0);
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Install Istio").size(17.0).semibold().color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = super::icon_button(ui, super::Icon::Close, "Close", p).clicked();
+                });
+            });
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new("Choose what to install. The manifest follows as you change things, and the command runs in a terminal tab.")
+                    .color(p.muted),
+            );
+            let form_width = ((width - space::XL) * 0.54).floor();
+            let side_width = width - space::XL - form_width;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = space::XL;
+                ui.allocate_ui_with_layout(egui::vec2(form_width, body), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(form_width);
+                    ui.set_height(body);
+                    super::scroll_within(
+                        ui,
+                        space::XL,
+                        egui::ScrollArea::vertical().id_salt("istio-install-fields"),
+                        |area, ui| {
+                            area.show(ui, |ui| {
+                                ui.set_width(ui.available_width() - space::M);
+                                install_fields(ui, form, form_width - space::M, p);
+                            })
+                        },
+                    );
+                });
+                ui.allocate_ui_with_layout(egui::vec2(side_width, body), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(side_width);
+                    ui.set_height(body);
+                    ui.add_space(space::L);
+                    install_preview(ui, form, conn, p);
+                });
+            });
+            ui.add_space(space::M);
+            let problem = form.problem();
+            ui.horizontal(|ui| {
+                if let Some(problem) = &problem {
+                    ui.label(RichText::new(problem).color(p.pending));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            problem.is_none(),
+                            super::Button::new("Install", p).primary().icon(super::Icon::Terminal),
+                        )
+                        .on_hover_text("Runs the command in a terminal tab for this cluster")
+                        .clicked()
+                    {
+                        install = true;
+                    }
+                    if ui.add(super::Button::new("Cancel", p)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    moved |= form.sync();
+    if moved {
+        ctx.request_repaint();
+    }
+    if install {
+        let path = form.write_manifest();
+        actions.push(Action::RunInTerminal(form.command(
+            settings.istioctl(),
+            settings.helm(),
+            path.as_deref(),
+        )));
+        close = true;
+    }
+    if close || modal.should_close() {
+        form.open = false;
+    }
+}
+
+/// The istio-cni part of the install dialog: what the cluster says, and the choice.
+fn cni_panel(ui: &mut egui::Ui, form: &mut InstallForm, p: &Palette) {
+    use crate::k8s::istio::CniNeed;
+    super::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("istio-cni").semibold());
+            if !form.check.ready {
+                ui.label(RichText::new("Checking the cluster…").size(12.0).color(p.muted));
+                return;
+            }
+            if !form.check.platform.is_empty() {
+                super::tag(ui, &form.check.platform, p.muted, p);
+            }
+            let (text, color) = match form.check.need {
+                CniNeed::Required => ("Required here", p.error),
+                CniNeed::Recommended => ("Recommended", p.pending),
+                CniNeed::Optional => ("Optional", p.muted),
+            };
+            super::tag(ui, text, color, p);
+            if form.check.installed {
+                super::tag(ui, "already installed", p.ok, p);
+            }
+        });
+        if !form.check.ready {
+            return;
+        }
+        ui.add_space(space::S);
+        if form.profile_has_cni() {
+            ui.label(
+                RichText::new(format!("The {} profile installs istio-cni itself.", form.profile))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        } else {
+            let mut on = form.cni_on();
+            let label = "Install istio-cni, so sidecars don't need NET_ADMIN";
+            if super::checkbox(ui, &mut on, label, p).changed() {
+                form.cni = Some(on);
+            }
+        }
+        for why in &form.check.reasons {
+            ui.add_space(space::XS);
+            ui.add(egui::Label::new(RichText::new(why).size(12.0).color(p.text)).wrap());
+        }
+        for note in &form.check.notes {
+            ui.add_space(space::XS);
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p.muted)).wrap());
+        }
+        if form.check.need == CniNeed::Required && !form.cni_on() && !form.profile_has_cni() {
+            ui.add_space(space::S);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Without istio-cni, sidecar pods will be rejected on this cluster.")
+                        .size(12.0)
+                        .color(p.error),
+                )
+                .wrap(),
+            );
+        }
+        if form.check.openshift && form.profile != "openshift" {
+            ui.add_space(space::S);
+            if ui.add(super::Button::new("Use the openshift profile", p).small()).clicked() {
+                form.profile = "openshift".into();
+            }
+        }
+    });
+}
+
+/// A useful landing page for clusters where the always-visible Istio section has no control plane.
+pub(super) fn istio_install_guide(
+    ui: &mut egui::Ui,
+    conn: &Connection,
+    settings: &Settings,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new("istio-install-form");
+    let state: Arc<Mutex<InstallForm>> = ui.data_mut(|d| d.get_temp(id)).unwrap_or_else(|| {
+        let fresh = Arc::new(Mutex::new(InstallForm::default()));
+        d_insert(&ctx, id, fresh.clone());
+        fresh
+    });
+    let mut form = state.lock().unwrap_or_else(|e| e.into_inner());
+    let form = &mut *form;
+
+    // What the dialog offers loads while it is open.
+    if form.open && form.tools.idle() {
+        let explicit = settings.istioctl().to_string();
+        let has_path = explicit != "istioctl";
+        form.tools.start(&ctx, async move {
+            let mut found = Vec::new();
+            if has_path
+                && let Some(version) = crate::k8s::istioctl::probe(std::path::Path::new(&explicit)).await
+            {
+                found.push(crate::k8s::istioctl::Found {
+                    path: explicit.into(),
+                    version,
+                });
+            }
+            for tool in crate::k8s::istioctl::scan().await {
+                if !found.iter().any(|f: &crate::k8s::istioctl::Found| {
+                    std::fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone())
+                        == std::fs::canonicalize(&tool.path).unwrap_or_else(|_| tool.path.clone())
+                }) {
+                    found.push(tool);
+                }
+            }
+            Ok(found)
+        });
+    }
+    if form.open && form.charts.idle() && form.method == Method::Helm {
+        let helm = Helm {
+            binary: settings.helm().to_string(),
+            entry: None,
+        };
+        form.charts.start(&ctx, async move {
+            istio::ensure_repo(&helm, false).await?;
+            let mut charts = helm.chart_versions(format!("{}/istiod", istio::REPO_NAME)).await?;
+            charts.retain(|c| !c.version.contains('-'));
+            charts.truncate(60);
+            Ok(charts)
+        });
+    }
+    if form.tools.poll() {
+        let at = form.tools().iter().position(|t| t.path == form.tool_path);
+        form.tool = at.unwrap_or(0);
+    }
+    if form.charts.poll() && !form.charts().iter().any(|c| c.version == form.chart) {
+        form.chart = form.charts().first().map(|c| c.version.clone()).unwrap_or_default();
+    }
+    if form.open {
+        form.check = crate::k8s::istio::check_cni(conn);
+    }
+    form.fill_revision();
+
+    super::scroll_to_edge(ui, space::XL, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.18).clamp(space::XXL, 120.0));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
+            super::Icon::Istio.paint(ui.painter(), rect.center(), 25.0, p.accent);
+            ui.add_space(space::M);
+            ui.label(RichText::new("Istio is not installed").size(20.0).semibold());
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new("Install an Istio control plane to get started. Upgrades and Istio resources are managed here once it runs.")
+                    .color(p.muted),
+            );
+            ui.add_space(space::L);
+            ui.label(RichText::new("Quick start").semibold());
+            ui.add_space(space::XS);
+            let command = format!("{} install --set profile=default -y", settings.istioctl());
+            ui.allocate_ui(egui::vec2(ui.available_width().min(560.0), 0.0), |ui| {
+                super::command_block(ui, &command, p);
+            });
+            ui.add_space(space::M);
+            if ui
+                .add(super::Button::new("Install", p).primary().icon(super::Icon::Terminal))
+                .on_hover_text("Choose the version, profile, revision and configuration")
+                .clicked()
+            {
+                form.open = true;
+                form.doc.clear();
+                form.last_doc.clear();
+                form.snap = None;
+                // istioctl may have been installed in Preferences since the last time.
+                form.tools = Loadable::default();
+            }
+            ui.add_space(space::M);
+            ui.hyperlink_to(
+                "Read the Istio installation guide",
+                "https://istio.io/latest/docs/setup/getting-started/",
+            );
+        })
+    });
+
+    if form.open {
+        install_dialog(&ctx, conn, form, settings, p, actions);
+    }
 }
 
 fn first_line(text: &str) -> &str {

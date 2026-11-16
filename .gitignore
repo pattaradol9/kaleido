@@ -4,3 +4,5 @@
 /tests/snapshots/*.diff.png
 /tests/snapshots/*.old.png
 /dist
+# Local build-install-clean helper; stays on the machine, not in the repo.
+/scripts/install*

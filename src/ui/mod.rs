@@ -23,6 +23,7 @@ pub mod service_map;
 pub mod terminal;
 pub mod titlebar;
 pub mod toast;
+pub mod wizard;
 pub mod yaml;
 
 use eframe::egui::{self, Color32, Margin, RichText, Stroke};
@@ -1081,8 +1082,79 @@ pub fn select(
     add: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let response = select_field(ui, label, width, false, p);
-    egui::Popup::menu(&response).width(width).show(add);
+    egui::Popup::menu(&response).width(width).show(|ui| {
+        // The list is as wide as the field it opens from, however short its options are.
+        ui.set_min_width(width - 2.0 * f32::from(ui.spacing().menu_margin.left));
+        add(ui)
+    });
     response
+}
+
+/// One row of a [`select_menu`]: the label, a muted detail right of it, and a check on the chosen
+/// one. The chosen row is a neutral raised fill, the same treatment as the model menu.
+fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let painter = ui.painter();
+    if chosen {
+        painter.rect_filled(rect, radius::M, p.tint(p.text, p.card, 0.09));
+    } else if response.hovered() {
+        painter.rect_filled(rect, radius::M, p.tint(p.text, p.card, 0.05));
+    }
+    let mid = rect.center().y;
+    let mut right = rect.right() - space::S;
+    if chosen {
+        Icon::Check.paint(painter, egui::pos2(right - 6.5, mid), 13.0, p.muted);
+        right -= 13.0 + space::S;
+    }
+    if !detail.is_empty() {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            detail.to_string(),
+            egui::FontId::proportional(11.5),
+            p.muted,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(((right - rect.left()) * 0.45).max(0.0));
+        let galley = painter.layout_job(job);
+        painter.galley(egui::pos2(right - galley.size().x, mid - galley.size().y / 2.0), galley.clone(), p.muted);
+        right -= galley.size().x + space::M;
+    }
+    let left = rect.left() + space::M;
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), egui::FontId::proportional(13.0), p.text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
+    let galley = painter.layout_job(job);
+    painter.galley(egui::pos2(left, mid - galley.size().y / 2.0), galley, p.text);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A single-choice select whose menu is as wide as the field, with roomy rows, a check on the
+/// current choice and a muted detail per row (`items` are `(label, detail)`). Returns the index
+/// clicked.
+pub fn select_menu(
+    ui: &mut egui::Ui,
+    shown: &str,
+    width: f32,
+    items: &[(String, String)],
+    chosen: Option<usize>,
+    p: &Palette,
+) -> Option<usize> {
+    let response = select_field(ui, shown, width, false, p);
+    let mut picked = None;
+    egui::Popup::menu(&response).width(width).show(|ui| {
+        let inner = width - 2.0 * f32::from(ui.spacing().menu_margin.left);
+        ui.set_min_width(inner);
+        ui.set_max_width(inner);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if items.is_empty() {
+            ui.label(RichText::new("Nothing to choose from").color(p.muted));
+        }
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for (index, (label, detail)) in items.iter().enumerate() {
+                if menu_row(ui, label, detail, chosen == Some(index), p).clicked() {
+                    picked = Some(index);
+                }
+            }
+        });
+    });
+    picked
 }
 
 /// A single-line text field `width` wide and [`size::CONTROL`] tall. Returned as a builder, so

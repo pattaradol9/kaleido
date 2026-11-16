@@ -13,7 +13,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use super::conn::Connection;
+use super::conn::{Connection, kind_key};
+use super::util;
 use super::helm::{Helm, Release, split_chart};
 use super::ops;
 use crate::catalog::ClusterEntry;
@@ -922,6 +923,153 @@ pub fn removal_action(plane: &ControlPlane) -> Action {
     }
 }
 
+/// Everything a clean uninstall of Istio does to a cluster, worked out before anything is touched so
+/// the confirmation can list it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UninstallPlan {
+    /// Namespaces whose injection labels are removed.
+    pub unlabel: Vec<String>,
+    /// Namespaces with sidecars whose workloads are restarted so the pods come back without them.
+    pub restart: Vec<String>,
+    /// Helm releases to uninstall, in the order they go: gateways, control planes, then the base chart.
+    pub releases: Vec<ReleaseRef>,
+    /// Control planes that Helm doesn't own are removed with `istioctl uninstall --purge`.
+    pub purge: bool,
+}
+
+/// What removing Istio from the cluster takes, from what is installed now.
+pub fn uninstall_plan(mesh: &Mesh, releases: &[Release]) -> UninstallPlan {
+    let rank = |chart: &str| match chart {
+        "gateway" => Some(0),
+        "istiod" => Some(1),
+        "ztunnel" => Some(2),
+        "cni" => Some(3),
+        "base" => Some(4),
+        _ => None,
+    };
+    let mut found: Vec<(u8, ReleaseRef)> = Vec::new();
+    let mut add = |rank: u8, r: ReleaseRef| {
+        if !found.iter().any(|(_, f)| *f == r) {
+            found.push((rank, r));
+        }
+    };
+    for plane in &mesh.planes {
+        if let Some(r) = &plane.release {
+            add(1, r.clone());
+        }
+    }
+    for g in &mesh.gateways {
+        add(0, g.clone());
+    }
+    for r in releases {
+        let Some(rank) = rank(&split_chart(&r.chart).0) else {
+            continue;
+        };
+        // Gateways live in application namespaces too; only the ones the mesh found are Istio's.
+        if rank == 0 && !mesh.gateways.iter().any(|g| g.name == r.name && g.namespace == r.namespace) {
+            continue;
+        }
+        add(
+            rank,
+            ReleaseRef {
+                name: r.name.clone(),
+                namespace: r.namespace.clone(),
+            },
+        );
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    let in_system = |n: &str| n == SYSTEM_NAMESPACE;
+    UninstallPlan {
+        unlabel: mesh
+            .namespaces
+            .iter()
+            .filter(|n| !in_system(&n.name))
+            .map(|n| n.name.clone())
+            .collect(),
+        restart: {
+            let mut namespaces: Vec<String> = mesh
+                .proxies
+                .iter()
+                .filter(|p| !in_system(&p.namespace))
+                .map(|p| p.namespace.clone())
+                .collect();
+            namespaces.sort();
+            namespaces.dedup();
+            namespaces
+        },
+        releases: found.into_iter().map(|(_, r)| r).collect(),
+        purge: mesh.planes.iter().any(|p| p.release.is_none()),
+    }
+}
+
+/// Whether a webhook configuration belongs to Istio: injectors, revision tags and validators.
+fn istio_webhook(name: &str, labels: &BTreeMap<String, String>) -> bool {
+    labels.contains_key(REVISION_LABEL)
+        || labels.contains_key(TAG_LABEL)
+        || name.starts_with("istio-sidecar-injector")
+        || name.starts_with("istio-revision-tag-")
+        || name.starts_with("istio-validator-")
+        || name.starts_with("istiod-default-validator")
+}
+
+/// Removes Istio from the cluster completely: the labels that inject sidecars, the sidecars
+/// themselves (workloads restart), every Istio Helm release, whatever `istioctl` installed, then
+/// the webhooks and CRDs left behind and the `istio-system` namespace. Returns a log.
+pub async fn uninstall_all(
+    plan: UninstallPlan,
+    version: String,
+    helm: Helm,
+    istioctl: Istioctl,
+    conn: Arc<Connection>,
+) -> Result<String> {
+    let mut log: Vec<String> = Vec::new();
+    for ns in &plan.unlabel {
+        let labels = serde_json::json!({"metadata": {"labels": {INJECTION_LABEL: null, REVISION_LABEL: null}}});
+        ops::patch(conn.clone(), "Namespace".into(), String::new(), ns.clone(), labels).await?;
+        log.push(format!("namespace/{ns}: injection labels removed"));
+    }
+    for ns in &plan.restart {
+        let n = ops::restart_namespace(conn.clone(), ns.clone()).await?;
+        log.push(format!("{ns}: restarted {n} workload{}", if n == 1 { "" } else { "s" }));
+    }
+    for release in &plan.releases {
+        helm.clone().exec(uninstall_args(release)).await?;
+        log.push(format!("helm release {}/{} uninstalled", release.namespace, release.name));
+    }
+    if plan.purge {
+        istioctl
+            .run_for(&version, &["uninstall".into(), "--purge".into(), "-y".into()])
+            .await?;
+        log.push("istioctl uninstall --purge done".into());
+    }
+    for key in [
+        "MutatingWebhookConfiguration.admissionregistration.k8s.io",
+        "ValidatingWebhookConfiguration.admissionregistration.k8s.io",
+    ] {
+        let Some(api) = conn.api(key, None) else { continue };
+        for obj in api.list(&ListParams::default()).await?.items {
+            let name = obj.metadata.name.clone().unwrap_or_default();
+            if istio_webhook(&name, &labels(&obj)) {
+                ops::delete(conn.clone(), key.into(), String::new(), name.clone()).await?;
+                log.push(format!("{} {name} deleted", key.split('.').next().unwrap_or(key)));
+            }
+        }
+    }
+    let crd = "CustomResourceDefinition.apiextensions.k8s.io";
+    if let Some(api) = conn.api(crd, None) {
+        for obj in api.list(&ListParams::default()).await?.items {
+            let name = obj.metadata.name.clone().unwrap_or_default();
+            if name.ends_with(".istio.io") {
+                ops::delete(conn.clone(), crd.into(), String::new(), name.clone()).await?;
+                log.push(format!("crd {name} deleted"));
+            }
+        }
+    }
+    ops::delete(conn, "Namespace".into(), String::new(), SYSTEM_NAMESPACE.into()).await?;
+    log.push(format!("namespace/{SYSTEM_NAMESPACE} deleted"));
+    Ok(log.join("\n"))
+}
+
 fn uninstall_args(release: &ReleaseRef) -> Vec<String> {
     vec![
         "uninstall".into(),
@@ -1819,6 +1967,39 @@ pub fn discover(
     }
 }
 
+/// The mesh's status as the assistant and the MCP server report it: control planes, revision tags,
+/// namespace bindings, proxy versions and the proxies older than their control plane, each list
+/// capped at 100 with `truncated` saying whether anything was cut.
+pub fn status_json(mesh: &Mesh) -> serde_json::Value {
+    use serde_json::json;
+    let mut proxies = BTreeMap::<String, usize>::new();
+    for proxy in &mesh.proxies {
+        *proxies.entry(proxy.version.clone()).or_default() += 1;
+    }
+    let outdated: Vec<_> = mesh
+        .proxies
+        .iter()
+        .filter_map(|proxy| {
+            let plane = mesh.plane(&proxy.revision)?;
+            let actual = parse_version(&proxy.version)?;
+            let target = parse_version(&plane.version)?;
+            (actual < target).then(|| {
+                json!({"namespace":proxy.namespace,"pod":proxy.pod,"revision":proxy.revision,"version":proxy.version,"control_plane_version":plane.version})
+            })
+        })
+        .collect();
+    let truncated = mesh.planes.len() > 100
+        || mesh.namespaces.len() > 100
+        || mesh.tags.len() > 100
+        || proxies.len() > 100
+        || outdated.len() > 100;
+    let planes: Vec<_> = mesh.planes.iter().take(100).map(|p| json!({"revision":p.revision,"namespace":p.namespace,"version":p.version,"ready":p.ready,"replicas":p.replicas,"release":p.release})).collect();
+    let namespaces: Vec<_> = mesh.namespaces.iter().take(100).map(|n| json!({"name":n.name,"binding":n.binding.label(),"revision":n.revision})).collect();
+    let tags: Vec<_> = mesh.tags.iter().take(100).map(|(tag, revision)| json!({"tag":tag,"revision":revision})).collect();
+    let proxies: Vec<_> = proxies.iter().take(100).map(|(version, count)| json!({"version":version,"count":count})).collect();
+    json!({"planes":planes,"namespaces":namespaces,"tags":tags,"proxy_versions":proxies,"outdated_proxies":outdated.into_iter().take(100).collect::<Vec<_>>(),"truncated":truncated})
+}
+
 const WATCHED: [&str; 4] = [
     "Deployment.apps",
     "MutatingWebhookConfiguration.admissionregistration.k8s.io",
@@ -1855,6 +2036,189 @@ pub fn installed(conn: &Connection) -> Option<bool> {
         return None;
     }
     Some(snapshot.items.values().any(|d| control_plane(d).is_some()))
+}
+
+/// The revision number of the Deployment watch, to tell cheaply whether [`planes_in`] has changed.
+pub fn planes_revision(conn: &Connection) -> Option<u64> {
+    conn.store(WATCHED[0]).map(|s| s.read().revision)
+}
+
+/// How much a cluster needs istio-cni. Without it every sidecar pod runs an init container that
+/// holds NET_ADMIN and NET_RAW, which restricted environments refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum CniNeed {
+    /// Nothing in the cluster asks for it.
+    #[default]
+    Optional,
+    /// Namespaces enforce a policy that would reject the sidecars' init container.
+    Recommended,
+    /// The platform or the namespace for Istio refuses NET_ADMIN outright.
+    Required,
+}
+
+/// What the cluster says about istio-cni, read from the live watches.
+#[derive(Debug, Clone, Default)]
+pub struct CniCheck {
+    /// False until the nodes and namespaces have loaded.
+    pub ready: bool,
+    /// "GKE Autopilot", "OpenShift", "k3s", ... or empty when it isn't recognised.
+    pub platform: String,
+    pub need: CniNeed,
+    /// Why, one line each.
+    pub reasons: Vec<String>,
+    /// Things to know that don't change the recommendation.
+    pub notes: Vec<String>,
+    /// The `global.platform` value istio-cni needs here, so its paths match the nodes.
+    pub chart_platform: Option<&'static str>,
+    /// The OpenShift profile exists for this.
+    pub openshift: bool,
+    /// An istio-cni DaemonSet already runs.
+    pub installed: bool,
+}
+
+/// Reads the cluster for what decides whether istio-cni is needed: the platform (from the nodes
+/// and the APIs served), the Pod Security level of the namespaces, policy engines, and any CNI
+/// already there.
+pub fn check_cni(conn: &Connection) -> CniCheck {
+    let mut c = CniCheck::default();
+    let (Some(nodes), Some(namespaces)) = (conn.store("Node"), conn.store("Namespace")) else {
+        return c;
+    };
+    if nodes.read().state != super::store::StoreState::Ready
+        || namespaces.read().state != super::store::StoreState::Ready
+    {
+        return c;
+    }
+    c.ready = true;
+    let nodes = nodes.list();
+    let node_label = |key: &str| nodes.iter().any(|n| labels(n).contains_key(key));
+    let provider = |prefix: &str| nodes.iter().any(|n| util::str_at(n, "/spec/providerID").starts_with(prefix));
+    let kubelet = |needle: &str| {
+        nodes
+            .iter()
+            .any(|n| util::str_at(n, "/status/nodeInfo/kubeletVersion").contains(needle))
+    };
+    let named = |prefix: &str| {
+        nodes
+            .iter()
+            .any(|n| n.metadata.name.as_deref().is_some_and(|name| name.starts_with(prefix)))
+    };
+    let mut need = CniNeed::Optional;
+    let mut raise = |level: CniNeed, why: String, c: &mut CniCheck| {
+        if level > need {
+            need = level;
+        }
+        c.reasons.push(why);
+    };
+
+    let scc = conn
+        .resource(&kind_key("security.openshift.io", "SecurityContextConstraints"))
+        .is_some();
+    if scc || node_label("node.openshift.io/os_id") {
+        c.platform = "OpenShift".into();
+        c.openshift = true;
+        raise(
+            CniNeed::Required,
+            "OpenShift's default security constraints don't allow NET_ADMIN, so sidecars can't set up traffic redirection themselves. The openshift profile installs istio-cni.".into(),
+            &mut c,
+        );
+    } else if node_label("cloud.google.com/gke-nodepool") || named("gk3-") {
+        c.chart_platform = Some("gke");
+        if named("gk3-") {
+            c.platform = "GKE Autopilot".into();
+            raise(
+                CniNeed::Required,
+                "GKE Autopilot doesn't allow NET_ADMIN. istio-cni is required, and goes in kube-system because of GKE's resource quota.".into(),
+                &mut c,
+            );
+        } else {
+            c.platform = "GKE".into();
+            c.notes.push("On GKE istio-cni must be installed in kube-system: its priority class is only allowed there.".into());
+        }
+    } else if node_label("eks.amazonaws.com/nodegroup") || node_label("eks.amazonaws.com/compute-type") || kubelet("-eks-") {
+        c.platform = "EKS".into();
+        if node_label("eks.amazonaws.com/compute-type") && nodes.iter().any(|n| labels(n).get("eks.amazonaws.com/compute-type").map(String::as_str) == Some("fargate")) {
+            c.notes.push("Fargate nodes run pods unprivileged: sidecars there need istio-cni, which can't run on Fargate itself, so mesh workloads are better kept on managed nodes.".into());
+        }
+    } else if node_label("kubernetes.azure.com/cluster") || provider("azure://") {
+        c.platform = "AKS".into();
+    } else if kubelet("+k3s") || node_label("node.kubernetes.io/instance-type") && nodes.iter().any(|n| labels(n).get("node.kubernetes.io/instance-type").map(String::as_str) == Some("k3s")) {
+        c.platform = "k3s".into();
+        c.chart_platform = Some("k3s");
+        c.notes.push("k3s keeps its CNI files in its own folders; istio-cni is told so with global.platform=k3s.".into());
+    } else if kubelet("+rke2") {
+        c.platform = "RKE2".into();
+    }
+
+    // Pod Security Admission: baseline and restricted both refuse NET_ADMIN and NET_RAW.
+    let strict = |level: &str| matches!(level, "baseline" | "restricted");
+    let mut blocked: Vec<String> = Vec::new();
+    for ns in namespaces.list() {
+        let name = ns.metadata.name.clone().unwrap_or_default();
+        let l = labels(&ns);
+        let level = l
+            .get("pod-security.kubernetes.io/enforce")
+            .map(String::as_str)
+            .unwrap_or("");
+        if !strict(level) || name.starts_with("kube-") {
+            continue;
+        }
+        if name == SYSTEM_NAMESPACE {
+            raise(
+                CniNeed::Required,
+                format!("{SYSTEM_NAMESPACE} enforces the {level} Pod Security level, which rejects istio-init (NET_ADMIN, NET_RAW). Use istio-cni."),
+                &mut c,
+            );
+        } else {
+            blocked.push(format!("{name} ({level})"));
+        }
+    }
+    if !blocked.is_empty() {
+        let shown: Vec<&str> = blocked.iter().take(4).map(String::as_str).collect();
+        let more = if blocked.len() > 4 { format!(" and {} more", blocked.len() - 4) } else { String::new() };
+        raise(
+            CniNeed::Recommended,
+            format!(
+                "Namespaces that enforce baseline or restricted Pod Security reject sidecars without istio-cni: {}{more}.",
+                shown.join(", ")
+            ),
+            &mut c,
+        );
+    }
+    c.need = need;
+
+    for (group, kind, what) in [
+        ("kyverno.io", "ClusterPolicy", "Kyverno"),
+        ("templates.gatekeeper.sh", "ConstraintTemplate", "Gatekeeper"),
+    ] {
+        if conn.resource(&kind_key(group, kind)).is_some() {
+            c.notes.push(format!(
+                "{what} is installed. Its policies may also refuse NET_ADMIN or privileged pods; check them if sidecar pods are rejected."
+            ));
+        }
+    }
+    if let Some(sets) = conn.store("DaemonSet.apps") {
+        let list = sets.list();
+        let ds = |name: &str| list.iter().any(|d| d.metadata.name.as_deref() == Some(name));
+        c.installed = ds("istio-cni-node");
+        if ds("cilium") {
+            c.notes.push("Cilium is the CNI: istio-cni chains with it only when Cilium has cni.exclusive=false.".into());
+        }
+    }
+    c
+}
+
+/// The control planes of the cluster, read from the Deployment watch, with the watch's revision
+/// number so a caller can tell when it changed. `None` until the watch has loaded.
+pub fn planes_in(conn: &Connection) -> Option<(u64, Vec<ControlPlane>)> {
+    let store = conn.store(WATCHED[0])?;
+    let snapshot = store.read();
+    if snapshot.state != super::store::StoreState::Ready {
+        return None;
+    }
+    let mut planes: Vec<ControlPlane> = snapshot.items.values().filter_map(|d| control_plane(d)).collect();
+    planes.sort_by(|a, b| a.revision.cmp(&b.revision));
+    Some((snapshot.revision, planes))
 }
 
 /// The IstioOperator that reinstalls a mesh with its own settings, rebuilt from the
@@ -2685,6 +3049,76 @@ mod tests {
 
     fn commands(steps: &[Step]) -> Vec<String> {
         steps.iter().map(|s| s.action.command()).collect()
+    }
+
+    #[test]
+    fn a_clean_uninstall_goes_from_gateways_to_the_base_chart() {
+        let plane = |revision: &str, release: Option<ReleaseRef>| ControlPlane {
+            revision: revision.into(),
+            namespace: "istio-system".into(),
+            version: "1.31.3".into(),
+            ready: 1,
+            replicas: 1,
+            release,
+        };
+        let proxy = |namespace: &str| Proxy {
+            namespace: namespace.into(),
+            pod: format!("{namespace}-pod"),
+            version: "1.31.3".into(),
+            revision: "1-31-3".into(),
+            cni: false,
+        };
+        let mesh = Mesh {
+            planes: vec![
+                plane("1-31-3", Some(release("istiod-1-31-3", "istio-system"))),
+                plane("1-30-4", None),
+            ],
+            namespaces: vec![
+                NamespaceInfo {
+                    name: "shop".into(),
+                    binding: Binding::Default,
+                    revision: Some("1-31-3".into()),
+                },
+                NamespaceInfo {
+                    name: "istio-system".into(),
+                    binding: Binding::None,
+                    revision: None,
+                },
+            ],
+            proxies: vec![proxy("shop"), proxy("shop"), proxy("istio-system")],
+            gateways: vec![release("ingress", "istio-system")],
+            ..Mesh::default()
+        };
+        let chart = |name: &str, namespace: &str, chart: &str| Release {
+            name: name.into(),
+            namespace: namespace.into(),
+            chart: chart.into(),
+            revision: String::new(),
+            updated: String::new(),
+            status: String::new(),
+            app_version: String::new(),
+        };
+        let releases = vec![
+            chart("istio-base", "istio-system", "base-1.31.3"),
+            chart("ingress", "istio-system", "gateway-1.31.3"),
+            chart("istiod-1-31-3", "istio-system", "istiod-1.31.3"),
+            chart("web", "shop", "gateway-1.2.0"),
+            chart("redis", "shop", "redis-19.0.0"),
+        ];
+        let plan = uninstall_plan(&mesh, &releases);
+        assert_eq!(plan.unlabel, ["shop"]);
+        assert_eq!(plan.restart, ["shop"]);
+        assert!(plan.purge);
+        let names: Vec<&str> = plan.releases.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ingress", "istiod-1-31-3", "istio-base"]);
+    }
+
+    #[test]
+    fn only_istio_webhooks_are_swept_up() {
+        assert!(istio_webhook("istio-sidecar-injector-1-31-3", &BTreeMap::new()));
+        assert!(istio_webhook("anything", &labels(&[(REVISION_LABEL, "x")])));
+        assert!(istio_webhook("istiod-default-validator", &BTreeMap::new()));
+        assert!(!istio_webhook("cert-manager-webhook", &BTreeMap::new()));
     }
 
     #[test]

@@ -52,6 +52,8 @@ pub struct Editor {
     manual: bool,
     /// The caret and length where Escape closed the list. It stays closed until the text moves.
     dismissed: Option<(usize, usize)>,
+    /// The least height the text area takes, so a short document still fills its container.
+    min_height: f32,
 }
 
 impl Default for Editor {
@@ -64,6 +66,7 @@ impl Default for Editor {
             open: None,
             manual: false,
             dismissed: None,
+            min_height: 0.0,
         }
     }
 }
@@ -75,6 +78,11 @@ struct Open {
 }
 
 impl Editor {
+    /// Makes the text area at least `height` tall, so it fills the box it is in.
+    pub fn set_min_height(&mut self, height: f32) {
+        self.min_height = height;
+    }
+
     /// Draws the editor over `text`, with line numbers in every case. The schema for its apiVersion
     /// is fetched on first use. When `editable` is false the text is shown read-only: it can still
     /// be selected and copied, but no key or completion changes it.
@@ -105,6 +113,7 @@ impl Editor {
             .layouter(&mut layout)
             .desired_width(f32::INFINITY)
             .desired_rows(20)
+            .min_size(egui::vec2(0.0, self.min_height))
             .show(ui);
         let focused = editable && output.response.has_focus();
         let caret = output.cursor_range.map(|r| r.primary.index.0);

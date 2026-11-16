@@ -166,11 +166,14 @@ pub enum Action {
         container: Option<String>,
     },
     OpenTerminal,
+    /// Opens a terminal for the active cluster and runs the command in it.
+    RunInTerminal(String),
     Edit(ObjRef),
     /// Opens the Create tab: manifests written as YAML in the dock.
     Create,
     /// Opens the smart form, which builds the manifest from a few fields.
     CreateWithForm,
+    CreateWithWizard,
     Confirm {
         title: String,
         message: String,
@@ -291,6 +294,8 @@ pub struct ClusterView {
     pub overview: Option<ui::overview::Summary>,
     /// The Create menu's smart form, kept while closed so reopening it resumes the draft.
     pub smart_form: Option<ui::create::SmartForm>,
+    /// The Create menu's app wizard, kept while closed like the smart form.
+    pub wizard: Option<ui::wizard::AppWizard>,
     /// The AI assistant conversation, which belongs to this cluster.
     pub chat: ui::chat::ChatState,
 }
@@ -322,6 +327,7 @@ impl ClusterView {
             network: Default::default(),
             overview: None,
             smart_form: None,
+            wizard: None,
             chat,
         }
     }
@@ -1153,6 +1159,13 @@ impl App {
                     view.dock.open_tab(kind);
                 }
             }
+            Action::RunInTerminal(command) => {
+                let shell = self.settings.shell();
+                if let Some(view) = self.active_view() {
+                    let kind = DockKind::local_terminal_running(&view.entry, &shell, Some(&command), ctx);
+                    view.dock.open_tab(kind);
+                }
+            }
             Action::Edit(obj) => {
                 if let Some(view) = self.active_view()
                     && let Some(conn) = view.conn().cloned()
@@ -1171,6 +1184,13 @@ impl App {
                     && view.conn().is_some()
                 {
                     ui::create::open(view);
+                }
+            }
+            Action::CreateWithWizard => {
+                if let Some(view) = self.active_view()
+                    && view.conn().is_some()
+                {
+                    ui::wizard::open(view);
                 }
             }
             Action::Confirm { title, message, op } => self.dialog = Some(Dialog::Confirm { title, message, op }),

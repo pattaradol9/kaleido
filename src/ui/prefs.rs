@@ -427,7 +427,13 @@ pub struct IstioctlSetup {
     /// The version to install; empty for the newest release.
     version: String,
     found: super::helm::Loadable<Vec<istioctl::Found>>,
-    install: super::helm::Loadable<(String, std::path::PathBuf)>,
+    install: super::helm::Loadable<istioctl::Applied>,
+    activate: super::helm::Loadable<istioctl::Applied>,
+    /// The releases github.com/istio/istio lists.
+    releases: super::helm::Loadable<Vec<String>>,
+    /// The program whose removal is waiting for a second click.
+    confirm: Option<std::path::PathBuf>,
+    remove: super::helm::Loadable<String>,
 }
 
 #[derive(Default)]
@@ -486,36 +492,132 @@ fn istio(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             |ui| super::text_field(ui, &mut app.settings.istioctl_path, "found automatically", FIELD_WIDTH).changed(),
         );
     });
-    istioctl_install(ui, app, p);
+    changed |= istioctl_install(ui, app, p);
     changed
 }
 
 /// The istioctl programs Kaleido can see, and a way to install one when none fits.
-fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
+fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let ctx = ui.ctx().clone();
+    let configured = app.settings.istioctl_path.clone();
+    let mut changed = false;
     let setup = &mut app.istioctl_setup;
     setup.found.poll();
-    if setup.install.poll() && matches!(setup.install.value, Some(Ok(_))) {
-        // The new program shows in the list.
+    let mut applied = None;
+    if setup.install.poll()
+        && let Some(Ok(a)) = &setup.install.value
+    {
+        applied = Some(a.shim.clone());
+    }
+    if setup.activate.poll()
+        && let Some(Ok(a)) = &setup.activate.value
+    {
+        applied = Some(a.shim.clone());
+    }
+    if let Some(shim) = applied {
+        // The active version is what Kaleido runs too: the stable link, not one version's folder.
+        setup.found = super::helm::Loadable::default();
+        app.settings.istioctl_path = shim.to_string_lossy().into_owned();
+        changed = true;
+    }
+    setup.releases.poll();
+    if setup.releases.idle() {
+        setup
+            .releases
+            .start(&ctx, async { tokio::task::spawn_blocking(istioctl::releases).await? });
+    }
+    let active = istioctl::active();
+    if setup.remove.poll() {
         setup.found = super::helm::Loadable::default();
     }
     if setup.found.idle() {
         setup.found.start(&ctx, async { Ok(istioctl::scan().await) });
     }
     let installing = setup.install.loading();
+    let found_versions: Vec<String> = match &setup.found.value {
+        Some(Ok(found)) => found.iter().map(|f| f.version.clone()).collect(),
+        _ => Vec::new(),
+    };
     group(ui, p, "Istioctl on this computer", |ui| {
         match &setup.found.value {
             Some(Ok(found)) if !found.is_empty() => {
                 for f in found {
+                    let default = active.is_some() && active == std::fs::canonicalize(&f.path).ok();
+                    let ours = istioctl::is_managed(&f.path);
+                    let confirming = setup.confirm.as_ref() == Some(&f.path);
+                    let busy = setup.remove.loading();
+                    let mut ask = false;
+                    let mut cancel = false;
+                    let mut activate = false;
+                    let mut delete = false;
                     row(
                         ui,
                         p,
                         |ui| {
-                            ui.label(RichText::new(format!("istioctl {}", f.version)).semibold());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("istioctl {}", f.version)).semibold());
+                                if default {
+                                    super::tag(ui, "active", p.accent, p);
+                                }
+                                if ours {
+                                    super::tag(ui, "installed by Kaleido", p.muted, p);
+                                }
+                            });
                             ui.label(RichText::new(f.path.display().to_string()).size(12.0).color(p.muted));
                         },
-                        |_| false,
+                        |ui| {
+                            if confirming {
+                                if ui.add(super::Button::new("Cancel", p).small()).clicked() {
+                                    cancel = true;
+                                }
+                                if ui.add(super::Button::new("Remove", p).small().danger()).clicked() {
+                                    delete = true;
+                                }
+                            } else {
+                                if ui
+                                    .add_enabled(!busy && !default, super::Button::new("Remove", p).small())
+                                    .on_hover_text(if ours {
+                                        "Deletes this version from Kaleido's folder"
+                                    } else {
+                                        "Deletes this program from your computer"
+                                    })
+                                    .on_disabled_hover_text("It is the active version. Make another one active first.")
+                                    .clicked()
+                                {
+                                    ask = true;
+                                }
+                                if !default
+                                    && ui
+                                        .add_enabled(!busy, super::Button::new("Use", p).small().primary())
+                                        .on_hover_text("Makes this the istioctl for Kaleido and for new terminals")
+                                        .clicked()
+                                {
+                                    activate = true;
+                                }
+                            }
+                            false
+                        },
                     );
+                    if ask {
+                        setup.confirm = Some(f.path.clone());
+                        setup.remove.value = None;
+                    }
+                    if cancel {
+                        setup.confirm = None;
+                    }
+                    if activate {
+                        let path = f.path.clone();
+                        setup.activate.start(&ctx, async move {
+                            tokio::task::spawn_blocking(move || istioctl::activate(&path)).await?
+                        });
+                    }
+                    if delete {
+                        let (path, configured) = (f.path.clone(), configured.clone());
+                        setup.confirm = None;
+                        setup.remove.start(&ctx, async move {
+                            tokio::task::spawn_blocking(move || istioctl::remove(&path, &configured)).await?
+                        });
+                    }
                 }
             }
             Some(_) => {
@@ -543,8 +645,8 @@ fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
             ui,
             p,
             "Install istioctl",
-            "Downloads the release from github.com/istio/istio into Kaleido's own folder and checks its \
-             SHA-256. An upgrade needs the version it moves to; leave the version empty for the newest.",
+            "Pick a release from github.com/istio/istio. It is downloaded into Kaleido's own folder, checked \
+             against its SHA-256 and made the active version.",
             |ui| {
                 // Right to left: the button comes first, then the version beside it.
                 let go = ui
@@ -553,30 +655,91 @@ fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) {
                 if installing {
                     ui.add(egui::Spinner::new());
                 }
-                super::text_field(ui, &mut setup.version, "newest", FIELD_WIDTH);
+                match &setup.releases.value {
+                    Some(Ok(list)) if !list.is_empty() => {
+                        if !list.contains(&setup.version) {
+                            setup.version = list[0].clone();
+                        }
+                        let have: Vec<&str> = found_versions.iter().map(String::as_str).collect();
+                        let items: Vec<(String, String)> = list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let mut notes = Vec::new();
+                                if i == 0 {
+                                    notes.push("latest");
+                                }
+                                if have.contains(&v.as_str()) {
+                                    notes.push("installed");
+                                }
+                                (v.clone(), notes.join(", "))
+                            })
+                            .collect();
+                        let chosen = list.iter().position(|v| *v == setup.version);
+                        let shown = setup.version.clone();
+                        if let Some(i) = super::select_menu(ui, &shown, FIELD_WIDTH, &items, chosen, p) {
+                            setup.version = list[i].clone();
+                        }
+                    }
+                    Some(_) => {
+                        super::text_field(ui, &mut setup.version, "newest (couldn't load the list)", FIELD_WIDTH);
+                    }
+                    None => {
+                        ui.add(egui::Spinner::new());
+                        ui.label(RichText::new("Loading releases…").color(p.muted));
+                    }
+                }
                 if go {
                     let version = setup.version.clone();
                     setup.install.start(&ctx, async move {
-                        tokio::task::spawn_blocking(move || istioctl::install(&version)).await?
+                        tokio::task::spawn_blocking(move || istioctl::install_and_activate(&version)).await?
                     });
                 }
                 false
             },
         );
     });
-    match &setup.install.value {
-        Some(Ok((version, path))) => {
-            ui.label(
-                RichText::new(format!("Installed istioctl {version} at {}", path.display()))
-                    .color(p.ok)
-                    .size(12.0),
-            );
+    for value in [&setup.install.value, &setup.activate.value] {
+        match value {
+            Some(Ok(done)) => {
+                let verb = if done.downloaded { "Installed" } else { "Switched to" };
+                ui.label(
+                    RichText::new(format!("{verb} istioctl {}. It is the active version.", done.version))
+                        .color(p.ok)
+                        .size(12.0),
+                );
+                if !done.shells.is_empty() {
+                    let files: Vec<String> = done.shells.iter().map(|f| f.display().to_string()).collect();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} now starts with {} on PATH, so new terminals use the active version. Open a new terminal to pick it up.",
+                                files.join(", "),
+                                istioctl::shim_dir().display()
+                            ))
+                            .color(p.muted)
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            Some(Err(e)) => {
+                ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
+            }
+            None => {}
+        }
+    }
+    match &setup.remove.value {
+        Some(Ok(done)) => {
+            ui.label(RichText::new(done).color(p.ok).size(12.0));
         }
         Some(Err(e)) => {
             ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
         }
         None => {}
     }
+    changed
 }
 
 fn traffic(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {

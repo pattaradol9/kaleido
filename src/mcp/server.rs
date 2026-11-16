@@ -978,20 +978,7 @@ impl Server {
     async fn kaleido_istio_status(&self, Parameters(req): Parameters<ClusterRequest>) -> CallToolResult {
         result(async {
             let mesh = self.istio_mesh(&req.cluster, "kaleido_istio_status").await?;
-            let mut proxies = std::collections::BTreeMap::<String, usize>::new();
-            for proxy in &mesh.proxies { *proxies.entry(proxy.version.clone()).or_default() += 1; }
-            let outdated: Vec<_> = mesh.proxies.iter().filter_map(|proxy| {
-                let plane = mesh.plane(&proxy.revision)?;
-                let actual = crate::k8s::istio::parse_version(&proxy.version)?;
-                let target = crate::k8s::istio::parse_version(&plane.version)?;
-                (actual < target).then(|| json!({"namespace":proxy.namespace,"pod":proxy.pod,"revision":proxy.revision,"version":proxy.version,"control_plane_version":plane.version}))
-            }).collect();
-            let truncated = mesh.planes.len() > 100 || mesh.namespaces.len() > 100 || mesh.tags.len() > 100 || proxies.len() > 100 || outdated.len() > 100;
-            let planes: Vec<_> = mesh.planes.iter().take(100).map(|p| json!({"revision":p.revision,"namespace":p.namespace,"version":p.version,"ready":p.ready,"replicas":p.replicas,"release":p.release})).collect();
-            let namespaces: Vec<_> = mesh.namespaces.iter().take(100).map(|n| json!({"name":n.name,"binding":n.binding.label(),"revision":n.revision})).collect();
-            let tags: Vec<_> = mesh.tags.iter().take(100).map(|(tag, revision)| json!({"tag":tag,"revision":revision})).collect();
-            let proxies: Vec<_> = proxies.iter().take(100).map(|(version, count)| json!({"version":version,"count":count})).collect();
-            Ok(json!({"planes":planes,"namespaces":namespaces,"tags":tags,"proxy_versions":proxies,"outdated_proxies":outdated.into_iter().take(100).collect::<Vec<_>>(),"truncated":truncated}))
+            Ok(crate::k8s::istio::status_json(&mesh))
         }.await)
     }
 

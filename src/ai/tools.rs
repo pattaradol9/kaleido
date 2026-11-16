@@ -185,6 +185,31 @@ pub fn registry() -> Vec<ToolDef> {
             concurrent_safe: true,
         },
         ToolDef {
+            name: "istio_status",
+            description: "Inspect the Istio service mesh: control planes (revision, version, readiness), revision tags, namespace injection bindings, proxy versions and proxies older than their control plane.",
+            parameters: schema(json!({}), &[]),
+            write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
+        },
+        ToolDef {
+            name: "find_references",
+            description: "For a ConfigMap or Secret, find the workloads and pods that use it; for a workload or pod, list the ConfigMaps and Secrets it uses. Use it to trace the blast radius of a config change or a missing config.",
+            parameters: schema(
+                json!({
+                    "kind": {"type":"string","description":"ConfigMap, Secret, or a workload kind such as Deployment, StatefulSet, DaemonSet, Job, CronJob, Pod"},
+                    "name": {"type":"string"},
+                    "namespace": {"type":"string"},
+                }),
+                &["kind", "name", "namespace"],
+            ),
+            write: false,
+            risk: Risk::Low,
+            destructive: false,
+            concurrent_safe: true,
+        },
+        ToolDef {
             name: "can_i",
             description: "Check whether the current kubeconfig identity may perform an action (SelfSubjectAccessReview).",
             parameters: schema(
@@ -520,6 +545,13 @@ pub fn approval_summary(name: &str, args: &Value) -> String {
         "list_helm_releases" => "List Helm releases".into(),
         "get_helm_release" => format!(
             "Read Helm release {} in {}",
+            text_arg(args, "name"),
+            text_arg(args, "namespace")
+        ),
+        "istio_status" => "Inspect the Istio mesh".into(),
+        "find_references" => format!(
+            "Find references of {} {} in {}",
+            text_arg(args, "kind"),
             text_arg(args, "name"),
             text_arg(args, "namespace")
         ),
@@ -1174,6 +1206,69 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
                 "values_hidden": values.is_none(),
             }))
         }
+        "istio_status" => {
+            let mesh = crate::k8s::istio::discover_in(conn);
+            Ok(crate::k8s::istio::status_json(&mesh))
+        }
+        "find_references" => {
+            let key = resolve_key(conn, arg_str(args, "kind")?)?;
+            let name = arg_str(args, "name")?;
+            let namespace = arg_str(args, "namespace")?;
+            let reverse = key == "Secret" || key == "ConfigMap";
+            let kinds: Vec<String> = if reverse {
+                [
+                    "Pod",
+                    "Deployment.apps",
+                    "DaemonSet.apps",
+                    "StatefulSet.apps",
+                    "ReplicaSet.apps",
+                    "ReplicationController",
+                    "Job.batch",
+                    "CronJob.batch",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            } else {
+                vec![key.clone()]
+            };
+            let mut matches = Vec::new();
+            let mut truncated = false;
+            for kind in kinds {
+                if conn.resource(&kind).is_none() {
+                    continue;
+                }
+                let objects = if reverse {
+                    let (items, more) = list_objects(conn, &kind, Some(namespace), 2000).await?;
+                    truncated |= more;
+                    items
+                } else {
+                    vec![get_object(conn, &kind, namespace, name).await?]
+                };
+                for object in objects {
+                    let refs = crate::k8s::refs::references(&object);
+                    let map = |list: Vec<crate::k8s::refs::Reference>| {
+                        list.into_iter()
+                            .map(|r| json!({"name": r.name, "uses": r.uses}))
+                            .collect::<Vec<_>>()
+                    };
+                    let config_maps = map(refs.config_maps);
+                    let secrets = map(refs.secrets);
+                    let found = if key == "Secret" { &secrets } else { &config_maps };
+                    if !reverse || found.iter().any(|r| r["name"] == name) {
+                        matches.push(json!({
+                            "kind": kind,
+                            "name": object.metadata.name,
+                            "config_maps": config_maps,
+                            "secrets": secrets,
+                        }));
+                    }
+                }
+            }
+            truncated |= matches.len() > 100;
+            matches.truncate(100);
+            Ok(json!({"items": matches, "truncated": truncated}))
+        }
         "can_i" => {
             let verb = arg_str(args, "verb")?;
             let resource = arg_str(args, "resource")?;
@@ -1711,7 +1806,7 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), count, "tool names must be unique");
         assert_eq!(
-            count, 28,
+            count, 30,
             "the catalogue changed; check the chat UI's interception list"
         );
         // Every read tool comes before every write tool.
@@ -1745,6 +1840,8 @@ mod tests {
         assert_eq!(exec_pod.risk, Risk::High);
         assert!(!exec_pod.destructive);
         assert!(tool("get_resource").is_some());
+        assert!(tool("istio_status").is_some_and(|def| !def.write));
+        assert!(tool("find_references").is_some_and(|def| !def.write));
         assert!(tool("todo_write").is_some());
         assert!(tool("explore").is_some());
         assert!(tool("nope").is_none());

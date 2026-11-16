@@ -124,10 +124,18 @@ impl Dock {
 
 impl DockKind {
     pub fn local_terminal(entry: &ClusterEntry, shell: &str, ctx: &egui::Context) -> Self {
+        Self::local_terminal_running(entry, shell, None, ctx)
+    }
+
+    /// A local terminal that starts by running `command`, as if it had been typed and entered.
+    pub fn local_terminal_running(entry: &ClusterEntry, shell: &str, command: Option<&str>, ctx: &egui::Context) -> Self {
         let result = catalog::kubeconfig_env(entry).and_then(|kubeconfig| {
             let envs = vec![("KUBECONFIG".to_string(), kubeconfig)];
             TermSession::local(shell, &envs, ctx.clone())
         });
+        if let (Ok(session), Some(command)) = (&result, command) {
+            session.write(format!("{command}\n").as_bytes());
+        }
         let (session, error) = match result {
             Ok(s) => (Some(s), None),
             Err(e) => (None, Some(format!("{e:#}"))),
@@ -725,8 +733,10 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                 .size(12.0),
         );
     }
+    let fill = ui.available_height();
     super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
         area.show(ui, |ui| {
+            e.editor.set_min_height(fill);
             e.editor.show(ui, &mut e.text, conn, editable, p);
         })
     });
@@ -784,8 +794,10 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
     }
     // Read-only while the object is being created.
     let editable = c.creating.is_none();
+    let fill = ui.available_height();
     super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
         area.show(ui, |ui| {
+            c.editor.set_min_height(fill);
             c.editor.show(ui, &mut c.text, conn, editable, p);
         })
     });

@@ -80,6 +80,241 @@ pub fn candidates() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where the active istioctl is linked, the one folder a shell's `PATH` needs: switching versions
+/// only repoints the link, the way nvm does.
+pub fn shim_dir() -> PathBuf {
+    managed_dir().join("bin")
+}
+
+/// The link to the active istioctl.
+pub fn shim() -> PathBuf {
+    shim_dir().join(program())
+}
+
+/// The program the active link leads to, when there is one.
+pub fn active() -> Option<PathBuf> {
+    std::fs::canonicalize(shim()).ok()
+}
+
+/// What making a version active did.
+#[derive(Debug, Clone)]
+pub struct Applied {
+    pub version: String,
+    /// The stable path every shell and Kaleido use.
+    pub shim: PathBuf,
+    /// The shell startup files that got the `PATH` line this time.
+    pub shells: Vec<PathBuf>,
+    pub downloaded: bool,
+}
+
+const PATH_BEGIN: &str = "# >>> kaleido ivm (istioctl version manager) >>>";
+const PATH_END: &str = "# <<< kaleido ivm <<<";
+
+/// Puts [`shim_dir`] first on `PATH` in the user's shells, once: a marked block in `.zshrc` and
+/// `.bashrc` (whichever exist, else the one for `$SHELL`) and a file in fish's `conf.d`. Returns
+/// the files it wrote.
+pub fn ensure_path() -> Result<Vec<PathBuf>> {
+    let home = dirs::home_dir().context("couldn't find the home folder")?;
+    let dir = shim_dir();
+    let shown = match dir.strip_prefix(&home) {
+        Ok(rel) => format!("$HOME/{}", rel.display()),
+        Err(_) => dir.display().to_string(),
+    };
+    let block = format!("{PATH_BEGIN}\nexport PATH=\"{shown}:$PATH\"\n{PATH_END}\n");
+    let mut rcs: Vec<PathBuf> = [".zshrc", ".bashrc"]
+        .iter()
+        .map(|n| home.join(n))
+        .filter(|p| p.is_file())
+        .collect();
+    let fish = home.join(".config").join("fish");
+    if rcs.is_empty() && !fish.is_dir() {
+        let zsh = std::env::var("SHELL").is_ok_and(|s| s.ends_with("zsh"));
+        rcs.push(home.join(if zsh { ".zshrc" } else { ".bashrc" }));
+    }
+    let mut written = Vec::new();
+    for rc in rcs {
+        let text = std::fs::read_to_string(&rc).unwrap_or_default();
+        if text.contains(PATH_BEGIN) {
+            continue;
+        }
+        let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        std::fs::write(&rc, format!("{text}{sep}\n{block}"))
+            .with_context(|| format!("couldn't update {}", rc.display()))?;
+        written.push(rc);
+    }
+    if fish.is_dir() {
+        let file = fish.join("conf.d").join("kaleido-ivm.fish");
+        if !file.exists() {
+            std::fs::create_dir_all(fish.join("conf.d")).ok();
+            std::fs::write(&file, format!("fish_add_path -g -p \"{}\"\n", dir.display()))
+                .with_context(|| format!("couldn't write {}", file.display()))?;
+            written.push(file);
+        }
+    }
+    Ok(written)
+}
+
+/// Makes `path` the active istioctl: repoints the link, and sets up `PATH` for new shells.
+pub fn activate(path: &Path) -> Result<Applied> {
+    let target = std::fs::canonicalize(path).with_context(|| format!("{} doesn't exist", path.display()))?;
+    let out = std::process::Command::new(&target)
+        .args(["version", "--remote=false", "-o", "json"])
+        .output()
+        .context("that istioctl doesn't run")?;
+    let version = super::istio::client_version_from(&String::from_utf8_lossy(&out.stdout))
+        .filter(|_| out.status.success())
+        .context("that istioctl doesn't run on this machine")?;
+    std::fs::create_dir_all(shim_dir()).context("couldn't create Kaleido's istioctl folder")?;
+    let link = shim();
+    let staged = shim_dir().join(format!(".{}.new", program()));
+    let _ = std::fs::remove_file(&staged);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &staged).context("couldn't create the link")?;
+    #[cfg(not(unix))]
+    std::fs::copy(&target, &staged).context("couldn't copy istioctl")?;
+    std::fs::rename(&staged, &link).context("couldn't switch the active istioctl")?;
+    let shells = ensure_path()?;
+    Ok(Applied {
+        version,
+        shim: link,
+        shells,
+        downloaded: false,
+    })
+}
+
+/// Downloads a release and makes it the active one.
+pub fn install_and_activate(version: &str) -> Result<Applied> {
+    let (_, path) = install(version)?;
+    Ok(Applied {
+        downloaded: true,
+        ..activate(&path)?
+    })
+}
+
+/// The stable releases listed on github.com/istio/istio/releases, newest first.
+pub fn releases() -> Result<Vec<String>> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
+    let text = agent(Duration::from_secs(60))
+        .get(&url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("couldn't reach GitHub")?
+        .body_mut()
+        .read_to_string()
+        .context("couldn't read the releases from GitHub")?;
+    let json: serde_json::Value = serde_json::from_str(&text).context("GitHub sent releases we can't read")?;
+    let mut versions: Vec<semver::Version> = json
+        .as_array()
+        .context("GitHub sent releases we can't read")?
+        .iter()
+        .filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .filter_map(|r| r["tag_name"].as_str())
+        .filter_map(|tag| semver::Version::parse(tag.trim_start_matches('v')).ok())
+        .filter(|v| v.pre.is_empty())
+        .collect();
+    versions.sort_by(|a, b| b.cmp(a));
+    versions.dedup();
+    Ok(versions.iter().map(ToString::to_string).collect())
+}
+
+/// Whether Kaleido installed `path` itself, into its own folder.
+pub fn is_managed(path: &Path) -> bool {
+    let base = std::fs::canonicalize(managed_dir()).unwrap_or_else(|_| managed_dir());
+    std::fs::canonicalize(path).is_ok_and(|p| p.starts_with(&base))
+}
+
+/// What else points at `path`: Preferences, when it names this program as the istioctl binary, and
+/// any `istioctl` link in a folder on `PATH` or the usual places that leads to it.
+pub fn references(path: &Path, configured: &str) -> Vec<String> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let same = |other: &Path| std::fs::canonicalize(other).is_ok_and(|c| c == canon);
+    let mut found = Vec::new();
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let named = Path::new(configured);
+        let hit = if named.components().count() > 1 {
+            named == path || same(named)
+        } else {
+            std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|dir| same(&dir.join(configured))))
+        };
+        if hit {
+            found.push("Preferences > Istio uses it as the istioctl binary".to_string());
+        }
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".istioctl").join("bin"));
+    }
+    dirs.extend(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from));
+    dirs.push(shim_dir());
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        let link = dir.join(program());
+        if link != path && seen.insert(link.clone()) && link.is_symlink() && same(&link) {
+            found.push(format!("{} is a link to it", link.display()));
+        }
+    }
+    found
+}
+
+/// Deletes an istioctl. Refused while something still points at it. One Kaleido installed goes
+/// with its whole version folder; any other only loses the program itself.
+pub fn remove(path: &Path, configured: &str) -> Result<String> {
+    let refs = references(path, configured);
+    if !refs.is_empty() {
+        bail!("{} is still in use: {}", path.display(), refs.join("; "));
+    }
+    let managed = path
+        .parent()
+        .filter(|dir| dir.parent().is_some_and(|up| up == managed_dir()))
+        .filter(|_| is_managed(path));
+    match managed {
+        Some(dir) => {
+            std::fs::remove_dir_all(dir).with_context(|| format!("couldn't remove {}", dir.display()))?;
+        }
+        None => match std::fs::remove_file(path) {
+            Ok(()) => {}
+            // A program in a folder like /usr/local/bin belongs to root: the system asks for the
+            // password in its own dialog, and Kaleido never sees it.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => remove_as_admin(path)?,
+            Err(e) => return Err(e).with_context(|| format!("couldn't remove {}", path.display())),
+        },
+    }
+    Ok(format!("Removed {}", path.display()))
+}
+
+/// Deletes a file with administrator rights, through the system's own password dialog: polkit's
+/// `pkexec` on Linux, the standard authorisation prompt of `osascript` on macOS.
+fn remove_as_admin(path: &Path) -> Result<()> {
+    let text = path.to_str().context("the path isn't text")?;
+    let status = if cfg!(target_os = "macos") {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "do shell script \"rm -f -- \" & quoted form of \"{escaped}\" with administrator privileges"
+        );
+        std::process::Command::new("osascript").args(["-e", &script]).output()
+    } else if cfg!(target_os = "linux") {
+        std::process::Command::new("pkexec")
+            .args(["rm", "-f", "--", text])
+            .output()
+    } else {
+        bail!("{} needs administrator rights to remove; delete it yourself", path.display());
+    }
+    .context("couldn't ask for administrator rights (is pkexec installed?)")?;
+    if !status.status.success() {
+        bail!(
+            "{} wasn't removed: administrator rights were refused or the password dialog was closed",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// A usable `istioctl` and the version it reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {

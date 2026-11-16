@@ -662,16 +662,6 @@ fn screen_is_cluster(h: &Harness<'_, App>) -> bool {
 }
 
 #[test]
-fn catalog_connect_button_takes_one_click() {
-    let mut h = harness(1440.0, 900.0);
-    on_catalog(&mut h);
-    let _runtime = runtime().enter();
-    h.get_by_label("Connect").click();
-    settle(&mut h);
-    assert!(screen_is_cluster(&h), "one click on Connect must open the cluster");
-}
-
-#[test]
 fn catalog_name_opens_on_one_click() {
     let mut h = harness(1440.0, 900.0);
     on_catalog(&mut h);

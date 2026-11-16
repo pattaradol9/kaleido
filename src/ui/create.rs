@@ -159,6 +159,10 @@ pub struct Workload {
     pub restart: String,
     pub concurrency: String,
     pub backoff: i64,
+    /// Path for the readiness and liveness probes; empty for none.
+    pub probe_path: String,
+    /// Run as non-root without extra privileges, and roll out without losing a pod.
+    pub harden: bool,
 }
 
 impl Default for Workload {
@@ -182,6 +186,8 @@ impl Default for Workload {
             restart: "OnFailure".into(),
             concurrency: "Forbid".into(),
             backoff: 3,
+            probe_path: String::new(),
+            harden: false,
         }
     }
 }
@@ -262,6 +268,15 @@ impl SecretType {
         }
     }
 
+    fn blurb(self) -> &'static str {
+        match self {
+            Self::Opaque => "Any keys and values you choose",
+            Self::Registry => "Pull images from a private registry",
+            Self::Tls => "A certificate and its private key",
+            Self::BasicAuth => "A username and password pair",
+        }
+    }
+
     fn type_name(self) -> &'static str {
         match self {
             Self::Opaque => "Opaque",
@@ -309,6 +324,7 @@ pub struct Draft {
     pub name: String,
     pub namespace: String,
     pub labels: Vec<Pair>,
+    pub annotations: Vec<Pair>,
     pub workload: Workload,
     pub service: ServiceForm,
     pub ingress: IngressForm,
@@ -324,6 +340,7 @@ impl Draft {
             name: String::new(),
             namespace,
             labels: Vec::new(),
+            annotations: Vec::new(),
             workload: Workload::default(),
             service: ServiceForm::default(),
             ingress: IngressForm::default(),
@@ -358,7 +375,7 @@ impl Draft {
         self.kind == FormKind::Deployment && self.workload.expose && port(&self.workload.port).is_some()
     }
 
-    fn documents(&self) -> Vec<Yaml> {
+    pub(super) fn documents(&self) -> Vec<Yaml> {
         match self.kind {
             FormKind::Deployment => {
                 let mut docs = vec![self.deployment()];
@@ -387,12 +404,19 @@ impl Draft {
 
     /// `apiVersion`, `kind` and `metadata`, which every document starts with.
     fn head(&self, api_version: &str, kind: &str, labels: Mapping) -> Map {
+        self.head_with(api_version, kind, labels, pairs_map(&self.annotations))
+    }
+
+    fn head_with(&self, api_version: &str, kind: &str, labels: Mapping, annotations: Mapping) -> Map {
         let mut meta = Map::new().set("name", self.name.trim());
         if kind != "Namespace" {
             meta = meta.set("namespace", self.namespace.trim());
         }
         if !labels.is_empty() {
             meta = meta.set("labels", labels);
+        }
+        if !annotations.is_empty() {
+            meta = meta.set("annotations", annotations);
         }
         Map::new()
             .set("apiVersion", api_version)
@@ -471,6 +495,30 @@ impl Draft {
             }
             c = c.set("resources", resources);
         }
+        let probe_path = w.probe_path.trim();
+        if let (false, Some(number)) = (probe_path.is_empty(), port(&w.port)) {
+            let probe = |delay: i64| -> Yaml {
+                Map::new()
+                    .set(
+                        "httpGet",
+                        Map::new().set("path", probe_path).set("port", number),
+                    )
+                    .set("initialDelaySeconds", delay)
+                    .set("periodSeconds", 10)
+                    .into()
+            };
+            c = c.set("readinessProbe", probe(5)).set("livenessProbe", probe(15));
+        }
+        if w.harden {
+            c = c.set(
+                "securityContext",
+                Map::new()
+                    .set("allowPrivilegeEscalation", false)
+                    .set("runAsNonRoot", true)
+                    .set("capabilities", Map::new().set("drop", vec!["ALL"]))
+                    .set("seccompProfile", Map::new().set("type", "RuntimeDefault")),
+            );
+        }
         c.into()
     }
 
@@ -492,7 +540,7 @@ impl Draft {
 
     fn deployment(&self) -> Yaml {
         let labels = self.app_labels();
-        let spec = Map::new()
+        let mut spec = Map::new()
             .set("replicas", self.workload.replicas)
             .set("selector", Map::new().set("matchLabels", self.selector()))
             .set(
@@ -501,6 +549,16 @@ impl Draft {
                     .set("metadata", Map::new().set("labels", labels.clone()))
                     .set("spec", self.pod_spec(None)),
             );
+        if self.workload.harden {
+            // A new pod is ready before an old one goes.
+            spec = spec.set(
+                "strategy",
+                Map::new().set("type", "RollingUpdate").set(
+                    "rollingUpdate",
+                    Map::new().set("maxUnavailable", 0).set("maxSurge", 1),
+                ),
+            );
+        }
         self.head("apps/v1", "Deployment", labels).set("spec", spec).into()
     }
 
@@ -512,7 +570,7 @@ impl Draft {
                 "ports",
                 vec![Yaml::from(Map::new().set("port", port).set("targetPort", port))],
             );
-        self.head("v1", "Service", self.app_labels()).set("spec", spec).into()
+        self.head_with("v1", "Service", self.app_labels(), Mapping::new()).set("spec", spec).into()
     }
 
     fn job_spec(&self) -> Map {
@@ -839,6 +897,8 @@ pub struct SmartForm {
     note: Option<String>,
     /// Put the caret in the name field on the next frame.
     focus_name: bool,
+    /// The tab of the form being filled in.
+    tab: usize,
 }
 
 impl SmartForm {
@@ -852,6 +912,7 @@ impl SmartForm {
             error: None,
             note: None,
             focus_name: true,
+            tab: 0,
         }
     }
 
@@ -861,6 +922,7 @@ impl SmartForm {
         self.focus_name = true;
         if let Some(kind) = kind {
             self.draft.kind = kind;
+            self.tab = 0;
         }
     }
 
@@ -944,7 +1006,7 @@ pub fn show(
                             area.show(ui, |ui| {
                                 // Room for the scroll bar, so it never sits on the fields.
                                 ui.set_width(ui.available_width() - space::M);
-                                fields(ui, &mut form.draft, &form.hints, &mut form.focus_name, p);
+                                fields(ui, &mut form.draft, &form.hints, &mut form.focus_name, &mut form.tab, p);
                                 ui.add_space(space::L);
                             })
                         },
@@ -999,6 +1061,7 @@ fn header(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palett
             }
             if kind_chip(ui, kind.short(), form.draft.kind == kind, p).clicked() {
                 form.draft.kind = kind;
+                form.tab = 0;
                 form.error = None;
             }
         }
@@ -1104,7 +1167,7 @@ fn write_manifest(path: &Path, text: &str, private: bool) -> anyhow::Result<()> 
 }
 
 /// The manifest as it stands, highlighted, with a button to copy it.
-fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
+pub(super) fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), size::CONTROL_S),
         Layout::left_to_right(Align::Center),
@@ -1128,13 +1191,16 @@ fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
         .corner_radius(radius::M)
         .inner_margin(super::margin_xy(space::M, space::S))
         .show(ui, |ui| {
+            let fill = ui.available_height();
             super::scroll_within(
                 ui,
                 space::M,
                 egui::ScrollArea::both().id_salt("smart-form-preview"),
                 |area, ui| {
                     // The same read-only view as the Yaml tab, with its line numbers.
-                    area.show(ui, |ui| super::yaml::view(ui, yaml, p))
+                    area.show(ui, |ui| {
+                        super::yaml::view_with_height(ui, yaml, fill, p)
+                    })
                 },
             );
         });
@@ -1171,7 +1237,7 @@ fn kind_chip(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egu
 
 // ---- fields ----
 
-fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p: &Palette) {
+fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, tab: &mut usize, p: &Palette) {
     super::config_form::style(ui, p);
     ui.spacing_mut().item_spacing.y = space::S;
     let width = ui.available_width();
@@ -1222,20 +1288,29 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
         }
     });
 
+    let names = tabs(d.kind);
+    *tab = (*tab).min(names.len() - 1);
+    ui.add_space(space::S);
+    tab_bar(ui, names, tab, p);
+    ui.add_space(space::M);
+    let t = names[*tab];
+
+    if t == LABELS {
+        labels_tab(ui, d, p);
+        return;
+    }
     match d.kind {
-        FormKind::Deployment | FormKind::Job | FormKind::CronJob => workload_fields(ui, d, h, width, half, p),
-        FormKind::Service => service_fields(ui, d, h, width, half, p),
-        FormKind::Ingress => ingress_fields(ui, d, h, width, half, p),
+        FormKind::Deployment | FormKind::Job | FormKind::CronJob => workload_fields(ui, d, h, t, width, half, p),
+        FormKind::Service => service_fields(ui, d, h, t, width, half, p),
+        FormKind::Ingress => ingress_fields(ui, d, h, t, width, half, p),
         FormKind::ConfigMap => {
-            super::section(ui, "Data", p);
             data_rows(ui, "config", &mut d.config, false, p);
             if add_button(ui, "Add key", p) {
                 d.config.push(Pair::default());
             }
         }
-        FormKind::Secret => secret_fields(ui, d, h, width, half, p),
+        FormKind::Secret => secret_fields(ui, d, h, t, width, half, p),
         FormKind::PersistentVolumeClaim => {
-            super::section(ui, "Storage", p);
             let c = &mut d.pvc;
             row(ui, |ui| {
                 field(ui, half, "Size", p, |ui| {
@@ -1264,8 +1339,12 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
         }
         FormKind::Namespace => {}
     }
+}
 
-    super::section(ui, "Labels", p);
+/// Rancher's "Labels & Annotations" tab: the two key/value lists every object carries.
+fn labels_tab(ui: &mut egui::Ui, d: &mut Draft, p: &Palette) {
+    ui.label(RichText::new("Labels").size(13.0).semibold().color(p.text));
+    ui.add_space(space::XS);
     if d.kind.runs_a_container() {
         note(
             ui,
@@ -1279,18 +1358,129 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p:
             ),
             p,
         );
+        ui.add_space(space::XS);
+    }
+    if !d.labels.is_empty() {
+        columns(ui, "Key", "Value", p);
     }
     let key_hints = label_key_hints(d.kind);
     pair_rows(ui, "labels", &mut d.labels, ("key", "value"), &key_hints, false, p);
     if add_button(ui, "Add label", p) {
         d.labels.push(Pair::default());
     }
+
+    ui.add_space(space::XL);
+    ui.label(RichText::new("Annotations").size(13.0).semibold().color(p.text));
+    ui.add_space(space::XS);
+    note(ui, "Notes for people and tools; they don't select anything.", p);
+    ui.add_space(space::XS);
+    if !d.annotations.is_empty() {
+        columns(ui, "Key", "Value", p);
+    }
+    pair_rows(ui, "annotations", &mut d.annotations, ("key", "value"), &[], false, p);
+    if add_button(ui, "Add annotation", p) {
+        d.annotations.push(Pair::default());
+    }
 }
 
-fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: f32, p: &Palette) {
+const LABELS: &str = "Labels & Annotations";
+
+/// The tabs of each kind's form, as Rancher splits them: what the object is first, the extras after.
+fn tabs(kind: FormKind) -> &'static [&'static str] {
+    match kind {
+        FormKind::Deployment | FormKind::Job | FormKind::CronJob => {
+            &["General", "Environment", "Resources", "Pod", LABELS]
+        }
+        FormKind::Service => &["Traffic", "Ports", LABELS],
+        FormKind::Ingress => &["Route", "TLS", LABELS],
+        FormKind::ConfigMap => &["Data", LABELS],
+        FormKind::Secret => &["Contents", LABELS],
+        FormKind::PersistentVolumeClaim => &["Storage", LABELS],
+        FormKind::Namespace => &[LABELS],
+    }
+}
+
+/// Underlined tabs, the accent on the open one.
+fn tab_bar(ui: &mut egui::Ui, names: &[&str], current: &mut usize, p: &Palette) {
+    let font = egui::FontId::new(13.0, crate::theme::medium());
+    let top = ui.cursor().min;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::L;
+        for (i, name) in names.iter().enumerate() {
+            let selected = *current == i;
+            let color = if selected { p.accent } else { p.muted };
+            let galley = ui.painter().layout_no_wrap((*name).to_string(), font.clone(), color);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(galley.size().x, size::CONTROL), egui::Sense::click());
+            let color = if !selected && response.hovered() { p.text } else { color };
+            ui.painter()
+                .galley(rect.center() - galley.size() / 2.0, galley, color);
+            if selected {
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() + 2.0,
+                    Stroke::new(2.0, p.accent),
+                );
+            }
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *current = i;
+            }
+        }
+    });
+    let _ = top;
+    let rect = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(rect.x_range(), rect.top() + 2.0, Stroke::new(1.0, p.border));
+    ui.add_space(space::XS);
+}
+
+/// A selectable tile with a title and a line under it, as Rancher picks a secret's type.
+pub(super) fn type_card(ui: &mut egui::Ui, width: f32, title: &str, blurb: &str, selected: bool, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title));
+    if ui.is_rect_visible(rect) {
+        let (fill, stroke) = if selected {
+            (p.tint(p.accent, p.panel, 0.12), p.accent)
+        } else if response.hovered() {
+            (p.hover(), p.tint(p.text, p.border, 0.25))
+        } else {
+            (egui::Color32::TRANSPARENT, p.border)
+        };
+        ui.painter()
+            .rect(rect, radius::M, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        let color = if selected { p.accent } else { p.text };
+        let title = ui
+            .painter()
+            .layout_no_wrap(title.to_string(), egui::FontId::new(13.0, crate::theme::medium()), color);
+        let blurb = ui
+            .painter()
+            .layout_no_wrap(blurb.to_string(), egui::FontId::proportional(12.0), p.muted);
+        let at = rect.min + egui::vec2(space::M, 9.0);
+        let below = at + egui::vec2(0.0, title.size().y + 4.0);
+        ui.painter().galley(at, title, color);
+        ui.painter().galley(below, blurb, p.muted);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Column captions over key/value rows.
+fn columns(ui: &mut egui::Ui, key: &str, value: &str, p: &Palette) {
+    let width = ui.available_width();
+    let key_width = ((width - size::CONTROL - 2.0 * space::S) * 0.42).floor();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S;
+        ui.allocate_ui_with_layout(egui::vec2(key_width, 16.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_width(key_width);
+            caption(ui, key, p);
+        });
+        caption(ui, value, p);
+    });
+}
+
+fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let kind = d.kind;
     let w = &mut d.workload;
-    super::section(ui, "Container", p);
+    if t == "General" {
     field(ui, width, "Image", p, |ui| {
         combo(ui, "image", &mut w.image, "e.g. nginx:1.27", width, &h.images, true, p);
     });
@@ -1348,7 +1538,8 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
         });
     }
 
-    super::section(ui, "Resources", p);
+    }
+    if t == "Resources" {
     row(ui, |ui| {
         field(ui, half, "CPU request", p, |ui| {
             combo(ui, "cpu", &mut w.cpu, "e.g. 100m", half, &fixed(CPUS), true, p);
@@ -1375,7 +1566,8 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
         });
     });
 
-    super::section(ui, "Environment", p);
+    }
+    if t == "Environment" {
     pair_rows(ui, "env", &mut w.env, ("NAME", "value"), &[], true, p);
     let config_maps = h.config_maps.clone();
     let secrets = h.secret_hints(|ty| ty == "Opaque");
@@ -1424,7 +1616,8 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
         }
     });
 
-    super::section(ui, "Pod", p);
+    }
+    if t == "Pod" {
     let pull_secrets = h.secret_hints(|ty| ty == "kubernetes.io/dockerconfigjson" || ty == "kubernetes.io/dockercfg");
     row(ui, |ui| {
         field(ui, half, "Service account", p, |ui| {
@@ -1453,8 +1646,9 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
         });
     });
 
-    if kind == FormKind::Deployment {
-        super::section(ui, "Expose", p);
+    }
+    if kind == FormKind::Deployment && t == "General" {
+        ui.add_space(space::M);
         row(ui, |ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(half, size::CONTROL),
@@ -1472,9 +1666,9 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half
     }
 }
 
-fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: f32, p: &Palette) {
+fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let s = &mut d.service;
-    super::section(ui, "Traffic", p);
+    if t == "Traffic" {
     let workloads = h.workload_hints();
     row(ui, |ui| {
         field(ui, half, "Send to the pods of", p, |ui| {
@@ -1497,7 +1691,8 @@ fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
         s.selector.push(Pair::default());
     }
 
-    super::section(ui, "Ports", p);
+    }
+    if t == "Ports" {
     let target_ports = h
         .workloads
         .iter()
@@ -1547,11 +1742,12 @@ fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
     if add_button(ui, "Add port", p) {
         s.ports.push(PortRow::default());
     }
+    }
 }
 
-fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: f32, p: &Palette) {
+fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let i = &mut d.ingress;
-    super::section(ui, "Route", p);
+    if t == "Route" {
     row(ui, |ui| {
         field(ui, half, "Host", p, |ui| {
             text(ui, "host", &mut i.host, "any host, or app.example.com", half, true);
@@ -1600,7 +1796,8 @@ fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
             combo(ui, "backend-port", &mut i.port, "80", half, &ports, true, p);
         });
     });
-    super::section(ui, "TLS", p);
+    }
+    if t == "TLS" {
     let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
     field(ui, width, "Certificate secret", p, |ui| {
         combo(
@@ -1614,22 +1811,27 @@ fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half:
             p,
         );
     });
+    }
 }
 
-fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: f32, p: &Palette) {
+fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let s = &mut d.secret;
-    super::section(ui, "Contents", p);
-    field(ui, width, "Holds", p, |ui| {
-        let current = s.ty.label();
-        super::select(ui, current, width, p, |ui| {
-            for ty in SecretType::ALL {
-                if ui.selectable_label(s.ty == ty, ty.label()).clicked() {
-                    s.ty = ty;
-                    ui.close();
+    if t == "Contents" {
+    caption(ui, "Type", p);
+    let gap = space::S;
+    let card = ((width - gap) / 2.0).floor();
+    for pair in SecretType::ALL.chunks(2) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for ty in pair {
+                if type_card(ui, card, ty.label(), ty.blurb(), s.ty == *ty, p).clicked() {
+                    s.ty = *ty;
                 }
             }
         });
-    });
+        ui.add_space(gap - space::XS);
+    }
+    ui.add_space(space::S);
     match s.ty {
         SecretType::Opaque => {
             data_rows(ui, "secret", &mut s.data, true, p);
@@ -1691,6 +1893,7 @@ fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, width: f32, half: 
             });
         }
     }
+    }
 }
 
 /// Points a service at a workload's pods: its selector, and its ports when none are set yet.
@@ -1725,7 +1928,7 @@ fn use_service(i: &mut IngressForm, s: &ServiceInfo) {
     }
 }
 
-fn name_hint(kind: FormKind) -> &'static str {
+pub(super) fn name_hint(kind: FormKind) -> &'static str {
     match kind {
         FormKind::Service => "e.g. the workload's name",
         FormKind::Ingress => "e.g. the service's name",
@@ -1737,7 +1940,7 @@ fn name_hint(kind: FormKind) -> &'static str {
 // ---- small pieces ----
 
 /// A row of fields side by side.
-fn row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
         add(ui);
@@ -1745,7 +1948,7 @@ fn row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A caption over a control, `width` wide.
-fn field(ui: &mut egui::Ui, width: f32, label: &str, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn field(ui: &mut egui::Ui, width: f32, label: &str, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::LEFT), |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = space::XS;
@@ -1754,19 +1957,19 @@ fn field(ui: &mut egui::Ui, width: f32, label: &str, p: &Palette, add: impl FnOn
     });
 }
 
-fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
+pub(super) fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.muted)).truncate());
 }
 
-fn note(ui: &mut egui::Ui, text: &str, p: &Palette) {
+pub(super) fn note(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.muted)).wrap());
 }
 
-fn add_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> bool {
+pub(super) fn add_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> bool {
     ui.add(super::Button::new(label, p).small().icon(Icon::Plus)).clicked()
 }
 
-fn text(
+pub(super) fn text(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
     value: &mut String,
@@ -1782,28 +1985,25 @@ fn text(
 }
 
 fn pem(ui: &mut egui::Ui, salt: &str, value: &mut String, hint: &str) {
-    super::scroll_within(
-        ui,
-        f32::from(ui.spacing().menu_margin.right),
-        egui::ScrollArea::vertical().id_salt((salt, "scroll")).max_height(140.0),
-        |area, ui| {
-            area.show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(value)
-                        .id_salt(salt)
-                        .hint_text(hint)
-                        .font(egui::TextStyle::Monospace)
-                        .margin(super::margin_xy(space::M, space::S))
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-            })
-        },
-    );
+    egui::ScrollArea::vertical()
+        .id_salt((salt, "scroll"))
+        .max_height(140.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id_salt(salt)
+                    .hint_text(hint)
+                    .font(egui::TextStyle::Monospace)
+                    .margin(super::margin_xy(space::M, space::S))
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+        });
 }
 
 /// A select over fixed `(value, label)` options.
-fn choice(ui: &mut egui::Ui, value: &mut String, options: &[(&str, &str)], width: f32, p: &Palette) {
+pub(super) fn choice(ui: &mut egui::Ui, value: &mut String, options: &[(&str, &str)], width: f32, p: &Palette) {
     let current = options
         .iter()
         .find(|(v, _)| *v == value.as_str())
@@ -1820,7 +2020,7 @@ fn choice(ui: &mut egui::Ui, value: &mut String, options: &[(&str, &str)], width
 }
 
 /// Key/value rows on one line each, with a remove button.
-fn pair_rows(
+pub(super) fn pair_rows(
     ui: &mut egui::Ui,
     salt: &str,
     rows: &mut Vec<Pair>,
@@ -1860,7 +2060,7 @@ fn pair_rows(
 
 /// Config map or secret entries: the key on a line with a remove button, the value under it,
 /// growing with what is pasted.
-fn data_rows(ui: &mut egui::Ui, salt: &str, rows: &mut Vec<Pair>, secret: bool, p: &Palette) {
+pub(super) fn data_rows(ui: &mut egui::Ui, salt: &str, rows: &mut Vec<Pair>, secret: bool, p: &Palette) {
     let mut remove = None;
     for (i, pair) in rows.iter_mut().enumerate() {
         if i > 0 {
@@ -1879,26 +2079,21 @@ fn data_rows(ui: &mut egui::Ui, salt: &str, rows: &mut Vec<Pair>, secret: bool, 
         } else {
             "value, or a whole file"
         };
-        super::scroll_within(
-            ui,
-            0.0,
-            egui::ScrollArea::vertical()
-                .id_salt((salt, i, "scroll"))
-                .max_height(160.0),
-            |area, ui| {
-                area.show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut pair.value)
-                            .id_salt((salt, i, "value"))
-                            .hint_text(hint)
-                            .font(egui::TextStyle::Monospace)
-                            .margin(super::margin_xy(space::M, space::S))
-                            .desired_rows(1)
-                            .desired_width(f32::INFINITY),
-                    );
-                })
-            },
-        );
+        egui::ScrollArea::vertical()
+            .id_salt((salt, i, "scroll"))
+            .max_height(160.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut pair.value)
+                        .id_salt((salt, i, "value"))
+                        .hint_text(hint)
+                        .font(egui::TextStyle::Monospace)
+                        .margin(super::margin_xy(space::M, space::S))
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY),
+                );
+            });
     }
     if let Some(i) = remove {
         rows.remove(i);
@@ -1915,7 +2110,7 @@ pub struct Hint {
 }
 
 impl Hint {
-    fn new(value: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(super) fn new(value: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             value: value.into(),
             detail: detail.into(),
@@ -1924,7 +2119,7 @@ impl Hint {
 }
 
 /// Fixed suggestions from `(value, detail)` pairs.
-fn fixed(items: &[(&str, &str)]) -> Vec<Hint> {
+pub(super) fn fixed(items: &[(&str, &str)]) -> Vec<Hint> {
     items.iter().map(|(v, d)| Hint::new(*v, *d)).collect()
 }
 
@@ -1943,17 +2138,17 @@ struct ComboState {
     list: Option<egui::Rect>,
 }
 
-struct Combo {
-    response: egui::Response,
+pub(super) struct Combo {
+    pub(super) response: egui::Response,
     /// The index in `hints` of the suggestion taken this frame.
-    picked: Option<usize>,
+    pub(super) picked: Option<usize>,
 }
 
 /// A text field that lists `hints` matching what is typed. Arrows move through the list, Enter
 /// takes the highlighted one (so does Tab once something is typed), Escape closes it. A click on
 /// the field or its chevron lists everything.
 #[allow(clippy::too_many_arguments)]
-fn combo(
+pub(super) fn combo(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
     text: &mut String,
@@ -2431,7 +2626,7 @@ impl Hints {
         }
     }
 
-    fn taken(&self, key: &str, name: &str) -> bool {
+    pub(super) fn taken(&self, key: &str, name: &str) -> bool {
         self.taken.get(key).is_some_and(|names| names.contains(name))
     }
 
@@ -2449,7 +2644,7 @@ impl Hints {
             .collect()
     }
 
-    fn secret_hints(&self, keep: impl Fn(&str) -> bool) -> Vec<Hint> {
+    pub(super) fn secret_hints(&self, keep: impl Fn(&str) -> bool) -> Vec<Hint> {
         self.secrets
             .iter()
             .filter(|(_, ty)| keep(ty))
@@ -2588,7 +2783,7 @@ const REGISTRIES: &[(&str, &str)] = &[
     ("registry.gitlab.com", "GitLab"),
 ];
 
-const PORTS: &[(&str, &str)] = &[
+pub(super) const PORTS: &[(&str, &str)] = &[
     ("80", "http"),
     ("443", "https"),
     ("8080", "http-alt"),
@@ -2598,7 +2793,7 @@ const PORTS: &[(&str, &str)] = &[
     ("9090", "metrics"),
 ];
 
-const CPUS: &[(&str, &str)] = &[
+pub(super) const CPUS: &[(&str, &str)] = &[
     ("50m", "1/20 core"),
     ("100m", "1/10 core"),
     ("250m", "1/4 core"),
@@ -2607,7 +2802,7 @@ const CPUS: &[(&str, &str)] = &[
     ("2", "2 cores"),
 ];
 
-const MEMORY: &[(&str, &str)] = &[
+pub(super) const MEMORY: &[(&str, &str)] = &[
     ("64Mi", ""),
     ("128Mi", ""),
     ("256Mi", ""),
@@ -2667,14 +2862,14 @@ const CONCURRENCY: &[(&str, &str)] = &[
 // ---- building and checking manifests ----
 
 /// An ordered YAML mapping built field by field, so the manifest reads the way people write them.
-struct Map(Mapping);
+pub(super) struct Map(Mapping);
 
 impl Map {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Mapping::new())
     }
 
-    fn set(mut self, key: &str, value: impl Into<Yaml>) -> Self {
+    pub(super) fn set(mut self, key: &str, value: impl Into<Yaml>) -> Self {
         self.0.insert(key.into(), value.into());
         self
     }
@@ -2693,7 +2888,7 @@ impl From<Map> for Yaml {
 }
 
 /// Rows with a key, in order; values as typed.
-fn pairs_map(pairs: &[Pair]) -> Mapping {
+pub(super) fn pairs_map(pairs: &[Pair]) -> Mapping {
     let mut map = Mapping::new();
     for pair in pairs {
         let key = pair.key.trim();
@@ -2731,7 +2926,7 @@ fn number_or_name(text: &str) -> Yaml {
     }
 }
 
-fn port(text: &str) -> Option<i64> {
+pub(super) fn port(text: &str) -> Option<i64> {
     text.trim().parse::<i64>().ok().filter(|n| (1..=65535).contains(n))
 }
 
@@ -2757,11 +2952,11 @@ fn dns_label(name: &str) -> bool {
 
 /// A Service name: a DNS label that starts with a letter (RFC 1035), which the API server holds
 /// Services to.
-fn dns_1035_label(name: &str) -> bool {
+pub(super) fn dns_1035_label(name: &str) -> bool {
     dns_label(name) && name.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn valid_name(kind: FormKind, name: &str) -> bool {
+pub(super) fn valid_name(kind: FormKind, name: &str) -> bool {
     match kind {
         FormKind::Service => dns_1035_label(name),
         FormKind::Namespace => dns_label(name),

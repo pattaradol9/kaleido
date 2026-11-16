@@ -31,7 +31,7 @@ use crate::theme::Weight as _;
 use super::{glyph, margin, margin_xy, radius, size, space};
 
 /// How many tool rounds one request may take before the assistant gives up.
-const MAX_ITERATIONS: usize = 10;
+const MAX_ITERATIONS: usize = 20;
 
 /// The newest tool results sent to the provider in full; older ones are compacted.
 const RECENT_TOOL_RESULTS: usize = 8;
@@ -433,6 +433,8 @@ pub struct ChatState {
     pub prechecked: HashSet<String>,
     /// Tool rounds spent on the current request.
     pub iterations: usize,
+    /// Set when the step budget ran out: the next turn gets no tools and must summarize.
+    pub wrap_up: bool,
     /// A batch of tool calls is resolving; when all are done, the assistant takes its next turn.
     pub awaiting: bool,
     pub error: Option<String>,
@@ -486,6 +488,7 @@ impl Default for ChatState {
             wheel_down_pending: false,
             prechecked: HashSet::new(),
             iterations: 0,
+            wrap_up: false,
             awaiting: false,
             error: None,
             caches: HashMap::new(),
@@ -1282,14 +1285,11 @@ fn poll_view(view: &mut ClusterView, ctx: &egui::Context, inputs: &Inputs, setti
         && !chat.messages.iter().any(|msg| msg.pending);
     if settled {
         if chat.iterations >= MAX_ITERATIONS {
-            chat.awaiting = false;
+            // Out of steps: one last turn without tools, so the findings so far are reported
+            // instead of being dropped.
             chat.iterations = 0;
-            chat.messages.push(assistant_message(
-                "This request took too many steps — try splitting it into smaller asks.".into(),
-                None,
-                None,
-            ));
-            chat.dirty = true;
+            chat.wrap_up = true;
+            begin_turn(chat, ctx, scene.clone(), inputs);
         } else if should_auto_compact(chat, settings) {
             start_compaction(chat, ctx, inputs);
         } else {
@@ -1572,8 +1572,14 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         );
     }
 
+    let wrap_up = std::mem::take(&mut chat.wrap_up);
+    if wrap_up {
+        system.push_str(
+            "\n\nStep budget\n- The step budget for this request is used up. Call no tools. Report what you found so far with the evidence, what you could not determine, and which checks to run next.",
+        );
+    }
     let turns = build_turns(&chat.messages);
-    let tools = crate::ai::tools::registry();
+    let tools = if wrap_up { Vec::new() } else { crate::ai::tools::registry() };
     // The context ring's popup: an honest estimate (characters over four) of what the request
     // carried per section, since providers report only the total. Computed while the parts are
     // at hand; the real total arrives with the turn's usage.
@@ -2341,16 +2347,17 @@ fn cap(text: &str, limit: usize) -> String {
     out
 }
 
-/// Suggestions offered while the transcript is empty, each with the glyph its pill carries.
-const SUGGESTIONS: [(super::Icon, &str); 8] = [
-    (super::Icon::Search, "Why are pods crashing in namespace X?"),
-    (super::Icon::Scale, "Which deployments have unavailable replicas?"),
-    (super::Icon::Pulse, "Show recent warning events"),
-    (super::Icon::Server, "Which nodes have the most CPU pressure?"),
-    (super::Icon::Network, "Find services without ready endpoints"),
-    (super::Icon::Network, "Summarize traffic to service X"),
-    (super::Icon::Istio, "Check Istio health and control plane versions"),
-    (super::Icon::Search, "What changed in the cluster recently?"),
+/// Suggestions offered while the transcript is empty: glyph, short title, and the full prompt
+/// that fills the composer when the card is clicked.
+const SUGGESTIONS: [(super::Icon, &str, &str); 8] = [
+    (super::Icon::Search, "Crashing pods", "Why are pods crashing in namespace X?"),
+    (super::Icon::Scale, "Unavailable replicas", "Which deployments have unavailable replicas?"),
+    (super::Icon::Pulse, "Warning events", "Show recent warning events"),
+    (super::Icon::Server, "Node pressure", "Which nodes have the most CPU pressure?"),
+    (super::Icon::Network, "Endpoint gaps", "Find services without ready endpoints"),
+    (super::Icon::Network, "Service traffic", "Summarize traffic to service X"),
+    (super::Icon::Istio, "Istio health", "Check Istio health and control plane versions"),
+    (super::Icon::Search, "Recent changes", "What changed in the cluster recently?"),
 ];
 
 /// The Assistant page: the conversation with this cluster, filling the central panel, with the
@@ -3720,88 +3727,83 @@ fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             .wrap(),
         );
         ui.add_space(space::M);
-        let available = ui.available_width();
         let gap = space::S;
-        let chip_widths: Vec<f32> = SUGGESTIONS
-            .iter()
-            .map(|(_, label)| suggestion_width(ui, label))
-            .collect();
-        let mut rows: Vec<Vec<usize>> = Vec::new();
-        let mut row = Vec::new();
-        let mut row_width = 0.0;
-        for (index, width) in chip_widths.iter().copied().enumerate() {
-            let next_width = if row.is_empty() { width } else { row_width + gap + width };
-            if !row.is_empty() && next_width > available {
-                rows.push(std::mem::take(&mut row));
-                row_width = width;
-            } else {
-                row_width = next_width;
-            }
-            row.push(index);
-        }
-        if !row.is_empty() {
-            rows.push(row);
-        }
-
-        for row in rows {
-            ui.allocate_ui_with_layout(
-                egui::vec2(available, 30.0),
-                Layout::left_to_right(Align::Center).with_main_align(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for index in row {
-                        let (icon, suggestion) = SUGGESTIONS[index];
-                        if suggestion_pill(ui, icon, suggestion, p).clicked() {
-                            view.chat.input = crate::thai::ThaiBuffer::new(suggestion);
-                            ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
-                        }
+        let total = ui.available_width().min(760.0);
+        let cols = if total >= 520.0 { 2 } else { 1 };
+        let card_w = (total - gap * (cols as f32 - 1.0)) / cols as f32;
+        let side = (ui.available_width() - total) / 2.0;
+        for chunk in SUGGESTIONS.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_space(side.max(0.0));
+                for (icon, title, prompt) in chunk {
+                    if suggestion_card(ui, *icon, title, prompt, card_w, p).clicked() {
+                        view.chat.input = crate::thai::ThaiBuffer::new(*prompt);
+                        ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
                     }
-                },
-            );
-            ui.add_space(space::XS);
+                }
+            });
+            ui.add_space(gap - 2.0);
         }
     });
 }
 
-/// One suggestion as an outline pill: a hairline border, the tool's glyph beside the caption,
-/// brightening under the pointer. Drawn by hand so the hover fill spans icon and text as one.
-fn suggestion_pill(ui: &mut egui::Ui, icon: super::Icon, label: &str, p: &Palette) -> egui::Response {
-    let text = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), egui::Color32::WHITE);
-    let pad_x = space::M;
-    let size = egui::vec2(text.size().x + pad_x * 2.0 + glyph::SIZE_S + space::S, 30.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let fill = if response.hovered() {
-        p.tint(p.accent, p.bg, 0.24)
-    } else {
-        p.sidebar
-    };
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(15), fill);
+/// One suggestion as a card: a tinted glyph badge, a semibold title and the prompt beneath it in
+/// muted text, with the border and fill picking up the accent under the pointer.
+fn suggestion_card(
+    ui: &mut egui::Ui,
+    icon: super::Icon,
+    title: &str,
+    prompt: &str,
+    width: f32,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let radius = egui::CornerRadius::same(10);
+    ui.painter().rect_filled(
+        rect,
+        radius,
+        if hovered { p.tint(p.accent, p.bg, 0.10) } else { p.sidebar },
+    );
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(15),
-        Stroke::new(1.0, if response.hovered() { p.accent } else { p.border }),
+        radius,
+        Stroke::new(1.0, if hovered { p.accent } else { p.border }),
         egui::StrokeKind::Inside,
     );
-    let icon_center = egui::pos2(rect.left() + pad_x + glyph::SIZE_S / 2.0, rect.center().y);
-    icon.paint(ui.painter(), icon_center, glyph::SIZE_S, p.accent);
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad_x + glyph::SIZE_S + space::S,
-            rect.center().y - text.size().y / 2.0,
-        ),
-        text,
-        p.text,
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 14.0 + 16.0, rect.center().y),
+        egui::vec2(32.0, 32.0),
     );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
+    ui.painter()
+        .rect_filled(badge, egui::CornerRadius::same(8), p.tint(p.accent, p.bg, 0.16));
+    icon.paint(ui.painter(), badge.center(), glyph::SIZE_S + 2.0, p.accent);
 
-fn suggestion_width(ui: &egui::Ui, label: &str) -> f32 {
-    let text = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), egui::Color32::WHITE);
-    text.size().x + space::M * 2.0 + glyph::SIZE_S + space::S
+    let text_left = badge.right() + space::M;
+    let max_w = (rect.right() - space::M - text_left).max(10.0);
+    let title_galley = ui.painter().layout(
+        title.to_owned(),
+        egui::FontId::proportional(13.0),
+        p.text,
+        max_w,
+    );
+    let prompt_galley = ui.painter().layout(
+        prompt.to_owned(),
+        egui::FontId::proportional(11.5),
+        p.muted,
+        max_w,
+    );
+    let block = title_galley.size().y + 2.0 + prompt_galley.size().y.min(14.0);
+    let top = rect.center().y - block / 2.0;
+    let title_h = title_galley.size().y;
+    ui.painter().galley(egui::pos2(text_left, top), title_galley, p.text);
+    let clip = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+        egui::pos2(text_left, top + title_h + 2.0),
+        egui::pos2(text_left + max_w, rect.bottom() - 4.0),
+    ));
+    clip.galley(egui::pos2(text_left, top + title_h + 2.0), prompt_galley, p.muted);
+    response.on_hover_text(prompt).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// What rendering one transcript line needs from the chat state, bundled to keep
@@ -4644,6 +4646,8 @@ fn tool_category(name: &str) -> &'static str {
         "query_traffic" => "Traffic",
         "service_map" => "Service map",
         "get_helm_release" | "helm_rollback" | "helm_uninstall" => "Helm",
+        "istio_status" => "Istio",
+        "find_references" => "References",
         "can_i" => "Permissions",
         "todo_write" => "Plan",
         "explore" => "Explore",
@@ -4665,7 +4669,8 @@ fn tool_category(name: &str) -> &'static str {
 fn tool_icon(name: &str) -> super::Icon {
     match name {
         "list_clusters" | "list_kinds" | "list_resources" | "list_helm_releases" => super::Icon::Grid,
-        "get_resource" | "explore" => super::Icon::Search,
+        "get_resource" | "explore" | "find_references" => super::Icon::Search,
+        "istio_status" => super::Icon::Istio,
         "get_pod_logs" | "exec_pod" => super::Icon::Terminal,
         "get_events" | "get_metrics" => super::Icon::Pulse,
         "query_traffic" | "service_map" | "open_port_forward" => super::Icon::Network,

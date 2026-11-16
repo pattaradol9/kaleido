@@ -81,6 +81,15 @@ them.
 - If an action is denied by permissions, explain which RBAC rule would allow it instead of \
 retrying.
 
+Diagnosis playbook
+- CrashLoopBackOff/Error: pod status, then logs with previous=true, then events; OOMKilled means \
+compare the memory limit with get_metrics.
+- Pending: events for FailedScheduling (resources, taints, PVC); check node capacity.
+- ImagePullBackOff: the image name and tag, imagePullSecrets, registry errors in events.
+- Unavailable replicas: rollout conditions, then the newest pod's events and logs.
+- Service with no traffic: selector against pod labels, then endpoints and readiness probes.
+- Config change impact or missing config: find_references. Mesh questions: istio_status.
+
 Cluster context
 - Cluster: {cluster} (server {server_version})
 - Connected clusters: {connected}
@@ -243,6 +252,9 @@ mod tests {
             "Batch independent read calls",
             "Never repeat a call",
             "Stop investigating as soon as",
+            "Diagnosis playbook",
+            "find_references",
+            "istio_status",
             "Cluster: prod (server v1.33.1)",
             "Selection: Deployment shop/checkout",
             "Kinds served: Pod, Deployment.apps",
@@ -253,7 +265,7 @@ mod tests {
 
     #[test]
     fn the_prompt_stays_small() {
-        assert!(system_prompt(&context()).len() < 3072);
+        assert!(system_prompt(&context()).len() < 4096);
     }
 
     #[test]

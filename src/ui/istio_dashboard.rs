@@ -64,7 +64,14 @@ fn snapshot(poller: &Poller) -> Snapshot {
     })
 }
 
-pub fn show(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Arc<Connection>, p: &Palette, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    view: &mut ClusterView,
+    conn: &Arc<Connection>,
+    settings: &crate::settings::Settings,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
     let state = &mut view.istio_dashboard;
     let key = istio::fingerprint(conn);
     if state.key != Some(key) {
@@ -72,7 +79,7 @@ pub fn show(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Arc<Connection>, p
         state.key = Some(key);
     }
     if state.mesh.planes.is_empty() {
-        super::istio::istio_install_guide(ui, p);
+        super::istio::istio_install_guide(ui, conn, settings, p, actions);
         return;
     }
     state.poller.ensure(conn, ui.ctx());
