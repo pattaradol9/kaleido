@@ -165,6 +165,96 @@ pub fn shell(ctx: &egui::Context, area: egui::Rect, id: egui::Id, p: &Palette, a
                 add(ui);
             });
         });
+    remember_for_close(ctx, id, width, slide >= 1.0);
+}
+
+/// What the closing slide replays: the drawer's last painted shapes, since its contents can no
+/// longer be built once the selection is gone.
+#[derive(Clone)]
+struct Snapshot {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    width: f32,
+    frame: u64,
+}
+
+fn drawers_id() -> egui::Id {
+    egui::Id::new("details-drawer-ids")
+}
+
+/// Called after a drawer was drawn this frame: reset its closing slide and, once it has slid in
+/// fully, keep a copy of what it painted.
+fn remember_for_close(ctx: &egui::Context, id: egui::Id, width: f32, settled: bool) {
+    ctx.data_mut(|d| d.insert_temp(id.with("ghosting"), false));
+    let out = id.with("out");
+    ctx.animate_bool_with_time_and_easing(out, false, 0.0, egui::emath::easing::cubic_in_out);
+    let mut ids: Vec<egui::Id> = ctx.data(|d| d.get_temp(drawers_id())).unwrap_or_default();
+    if !ids.contains(&id) {
+        ids.push(id);
+        ctx.data_mut(|d| d.insert_temp(drawers_id(), ids));
+    }
+    let frame = ctx.cumulative_frame_nr();
+    if !settled {
+        // Mid-slide shapes are offset; keep the previous copy but mark it as current.
+        ctx.data_mut(|d| {
+            if let Some(mut snap) = d.get_temp::<Snapshot>(id.with("snap")) {
+                snap.frame = frame;
+                d.insert_temp(id.with("snap"), snap);
+            }
+        });
+        return;
+    }
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    let shapes = ctx.graphics(|g| g.get(layer).map(|list| list.all_entries().cloned().collect::<Vec<_>>()));
+    if let Some(shapes) = shapes {
+        ctx.data_mut(|d| d.insert_temp(id.with("snap"), Snapshot { shapes, width, frame }));
+    }
+}
+
+/// Slides out any drawer that was drawn last frame and is gone this one, by replaying its last
+/// painted shapes. Call it every frame after the drawers.
+pub fn closing_slides(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let ids: Vec<egui::Id> = ctx.data(|d| d.get_temp(drawers_id())).unwrap_or_default();
+    for id in ids {
+        let snap_id = id.with("snap");
+        let Some(snap) = ctx.data(|d| d.get_temp::<Snapshot>(snap_id)) else { continue };
+        if snap.frame == frame {
+            continue; // drawn this frame
+        }
+        let ghosting_id = id.with("ghosting");
+        let ghosting = ctx.data(|d| d.get_temp::<bool>(ghosting_id)).unwrap_or(false);
+        if !ghosting {
+            if frame.saturating_sub(snap.frame) > 1 {
+                // Gone for a while (another cluster or page): nothing to slide out.
+                ctx.data_mut(|d| d.remove::<Snapshot>(snap_id));
+                continue;
+            }
+            ctx.data_mut(|d| d.insert_temp(ghosting_id, true));
+        }
+        let t = ctx.animate_bool_with_time_and_easing(
+            id.with("out"),
+            true,
+            SLIDE_SECS,
+            egui::emath::easing::cubic_in_out,
+        );
+        if t >= 1.0 {
+            ctx.data_mut(|d| {
+                d.remove::<Snapshot>(snap_id);
+                d.insert_temp(ghosting_id, false);
+            });
+            continue;
+        }
+        let delta = egui::vec2(t * (snap.width + SHADOW_REACH), 0.0);
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            for clipped in &snap.shapes {
+                let mut shape = clipped.shape.clone();
+                shape.translate(delta);
+                list.add(clipped.clip_rect.translate(delta), shape);
+            }
+        });
+    }
 }
 
 /// How far the drawer's shadow reaches to its left.
