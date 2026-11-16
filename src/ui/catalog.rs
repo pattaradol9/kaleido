@@ -479,6 +479,11 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
     let pinned = app.settings.hotbar.contains(&c.id);
     let path = c.kubeconfig.display().to_string();
 
+    // Where the star sits, and whether its own widget saw the click. The card-wide click area below
+    // is registered after the star, so egui hands it the click first; the card checks the
+    // pointer against this rect and toggles the pin instead of connecting.
+    let mut star_rect = egui::Rect::NOTHING;
+    let mut star_clicked = false;
     let inner = super::card_frame(p).show(ui, |ui| {
         // The frame adds its margin and border around this, so take those off both sizes. Set from
         // the card's width, not from what is left of the row, so every card in a row matches.
@@ -522,7 +527,10 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
             } else {
                 (super::Icon::Star, "Pin to hotbar")
             };
-            if super::icon_button(ui, icon, tip, p).clicked() {
+            let star = super::icon_button(ui, icon, tip, p);
+            star_rect = star.rect;
+            if star.clicked() {
+                star_clicked = true;
                 actions.push(if pinned {
                     Action::Unpin(c.id.clone())
                 } else {
@@ -542,8 +550,13 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
         .response
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
-        actions.push(Action::Connect(c.id.clone()));
+    if response.clicked() && !star_clicked {
+        let on_star = response.interact_pointer_pos().is_some_and(|pos| star_rect.contains(pos));
+        actions.push(match (on_star, pinned) {
+            (false, _) => Action::Connect(c.id.clone()),
+            (true, true) => Action::Unpin(c.id.clone()),
+            (true, false) => Action::Pin(c.id.clone()),
+        });
     }
     if ready || response.hovered() {
         let stroke = if ready {
