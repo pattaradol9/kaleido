@@ -2244,6 +2244,7 @@ fn start_compaction(chat: &mut ChatState, ctx: &egui::Context, inputs: &Inputs) 
             key,
             crate::ai::agent::compaction_prompt(),
             dump,
+            crate::ai::AGENT_MAX_TOKENS,
         )
         .await
     }));

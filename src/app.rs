@@ -782,6 +782,11 @@ impl App {
         if self.tray.is_none() {
             return ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
+        // Wayland cannot hide a window, and it cannot restore a minimized one either: the tray's
+        // Show does nothing there. So keep the window on screen rather than minimize it for good.
+        if !crate::tray::can_hide_window() {
+            return self.toast("Hiding to the tray isn't available on Wayland", false);
+        }
         self.hidden = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         // Wayland cannot hide a window (winit ignores `Visible` there), so minimizing is what
@@ -2688,6 +2693,12 @@ impl eframe::App for App {
     // Runs even while the window is hidden, when `ui` does not: the only place that can read the
     // tray and show the window again.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if crate::reopen::take_restore() && ctx.input(|i| i.viewport().minimized == Some(true)) {
+            // eframe caches Minimized(true) on macOS even after the Dock restores the window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.request_repaint();
+        }
         self.window_events(ctx);
         self.pump_mcp(ctx);
         self.fit_display(ctx);

@@ -547,7 +547,7 @@ fn suggest_query_sync(
 }
 
 /// The token budget for agent turns and one-shot completions.
-const AGENT_MAX_TOKENS: u32 = 2048;
+pub(crate) const AGENT_MAX_TOKENS: u32 = 2048;
 /// The agent's tools can take a while, but a hung provider must not wedge the chat page forever.
 const AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// How many times one request may try, counting the first send: a rate-limit blip or a dropped
@@ -649,8 +649,9 @@ pub async fn complete(
     key: String,
     system: String,
     question: String,
+    max_tokens: u32,
 ) -> anyhow::Result<String> {
-    tokio::task::spawn_blocking(move || complete_sync(provider, endpoint, model, key, system, question))
+    tokio::task::spawn_blocking(move || complete_sync(provider, endpoint, model, key, system, question, max_tokens))
         .await
         .context("AI request task failed")?
 }
@@ -1223,6 +1224,7 @@ fn complete_sync(
     key: String,
     system: String,
     question: String,
+    max_tokens: u32,
 ) -> anyhow::Result<String> {
     let endpoint = endpoint.trim().trim_end_matches('/');
     let (url, request_body) = match provider.api() {
@@ -1230,7 +1232,7 @@ fn complete_sync(
             format!("{endpoint}/chat/completions"),
             json!({
                 "model": model,
-                "max_tokens": AGENT_MAX_TOKENS,
+                "max_tokens": max_tokens,
                 "messages": [
                     {"role":"system","content":system},
                     {"role":"user","content":question}
@@ -1241,7 +1243,7 @@ fn complete_sync(
             format!("{}/v1/messages", endpoint.trim_end_matches("/v1")),
             json!({
                 "model": model,
-                "max_tokens": AGENT_MAX_TOKENS,
+                "max_tokens": max_tokens,
                 "system": system,
                 "messages": [{"role":"user","content":question}]
             }),
@@ -1252,7 +1254,7 @@ fn complete_sync(
                 "model": model,
                 "input": question,
                 "system_instruction": system,
-                "generation_config":{"max_output_tokens":AGENT_MAX_TOKENS},
+                "generation_config":{"max_output_tokens":max_tokens},
                 "store": false
             }),
         ),
@@ -1303,7 +1305,21 @@ fn complete_sync(
     .unwrap_or_default()
     .trim()
     .to_string();
-    ensure!(!answer.is_empty(), "AI provider returned an empty response");
+    // The stop reason says why the answer ended. A reasoning model can spend its whole output
+    // budget before writing any text, or be cut off mid-answer; either way the text is not usable,
+    // and the stop reason says so where a bare error would look like a broken provider.
+    let stop = match provider.api() {
+        Api::OpenAiCompatible => body["choices"][0]["finish_reason"].as_str(),
+        Api::Anthropic => body["stop_reason"].as_str(),
+        Api::Gemini => body["status"].as_str(),
+    }
+    .unwrap_or("unknown");
+    if matches!(stop, "length" | "max_tokens") {
+        anyhow::bail!("AI provider stopped at its output limit before finishing (stop reason: {stop})");
+    }
+    if answer.is_empty() {
+        anyhow::bail!("AI provider returned an empty response (stop reason: {stop})");
+    }
     Ok(answer)
 }
 

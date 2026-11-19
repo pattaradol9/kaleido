@@ -17,6 +17,7 @@ pub mod istio_dashboard;
 pub mod list;
 pub mod network;
 pub mod overview;
+pub mod probes;
 pub mod palette;
 pub mod prefs;
 pub mod service_map;

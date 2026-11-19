@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::{chips, kv, space};
 use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns;
+use crate::settings::Settings;
 use crate::k8s::conn::Connection;
 use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::refs::{self, Reference};
@@ -25,6 +26,8 @@ pub enum Tab {
     Overview,
     /// The form for workloads; see [`super::configure`].
     Configure,
+    /// The health probes of a workload's containers, with the AI advisor; see [`super::probes`].
+    Probes,
     /// The config maps a workload's pods read; shown only when there are some.
     ConfigMaps,
     /// The secrets a workload's pods read; shown only when there are some.
@@ -40,6 +43,7 @@ pub struct DetailsView {
     /// Every annotation is listed, not only the first few.
     pub all_annotations: bool,
     pub configure: Option<super::configure::Editor>,
+    pub probes: super::probes::State,
 }
 
 /// The drawer is never narrower than this.
@@ -74,11 +78,13 @@ pub fn area_id() -> egui::Id {
 /// beyond), so opening it never squeezes the list. Its left edge drags to resize; the width is
 /// remembered. Opening the logs or the YAML editor from here closes the drawer, so the dock is not
 /// left sharing the screen with it.
+#[allow(clippy::too_many_arguments)]
 pub fn drawer(
     ctx: &egui::Context,
     area: egui::Rect,
     view: &mut ClusterView,
     conn: &Arc<Connection>,
+    settings: &Settings,
     p: &Palette,
     forwards: &[Forward],
     actions: &mut Vec<Action>,
@@ -90,7 +96,7 @@ pub fn drawer(
 
     let before = actions.len();
     shell(ctx, area, area_id(), p, |ui| {
-        contents(ui, view, conn, &target, obj, p, forwards, actions);
+        contents(ui, view, conn, &target, obj, settings, p, forwards, actions);
     });
     // The logs or YAML open in the dock, so the drawer gives way to it.
     let opens_dock = actions[before..]
@@ -287,14 +293,17 @@ fn contents(
     conn: &Arc<Connection>,
     target: &ObjRef,
     obj: Option<Arc<DynamicObject>>,
+    settings: &Settings,
     p: &Palette,
     forwards: &[Forward],
     actions: &mut Vec<Action>,
 ) {
     let configurable = super::configure::supports(conn, &target.key);
+    let probeable = configurable && super::probes::supports(&target.key);
     let refs = obj.as_deref().map(refs::references).unwrap_or_default();
     let tab = view.details_view.tab;
     if (!configurable && tab == Tab::Configure)
+        || (!probeable && tab == Tab::Probes)
         || (refs.config_maps.is_empty() && tab == Tab::ConfigMaps)
         || (refs.secrets.is_empty() && tab == Tab::Secrets)
     {
@@ -329,6 +338,9 @@ fn contents(
         if configurable {
             tabs.push((Tab::Configure, "Configure"));
         }
+        if probeable {
+            tabs.push((Tab::Probes, "Probes"));
+        }
         let config_maps = format!("ConfigMaps ({})", refs.config_maps.len());
         let secrets = format!("Secrets ({})", refs.secrets.len());
         if !refs.config_maps.is_empty() {
@@ -354,6 +366,24 @@ fn contents(
             .configure
             .get_or_insert_with(|| super::configure::Editor::new(&target.key, &obj));
         super::configure::show(ui, editor, target, &obj, p, actions);
+        return;
+    }
+    if view.details_view.tab == Tab::Probes {
+        let selector = util::get(&obj, "/spec/selector/matchLabels");
+        let pods = selector
+            .map(|selector| matching_pods(conn, util::namespace(&obj), selector))
+            .unwrap_or_default();
+        super::probes::show(
+            ui,
+            &mut view.details_view.probes,
+            conn,
+            target,
+            &obj,
+            &pods,
+            settings,
+            p,
+            actions,
+        );
         return;
     }
 
@@ -396,7 +426,7 @@ fn contents(
                         }
                         events(ui, conn, &target.key, &obj, p);
                     }
-                    Tab::Configure => {}
+                    Tab::Configure | Tab::Probes => {}
                     Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
                     Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
                     Tab::Yaml => {

@@ -63,6 +63,8 @@ fn main() -> Result<()> {
         "kaleido",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            kaleido::reopen::watch(&cc.egui_ctx);
             if demo {
                 let mut app = app::App::demo(&cc.egui_ctx)?;
                 app.set_replacement_request(replacement_request);
@@ -71,8 +73,6 @@ fn main() -> Result<()> {
                 return Ok(Box::new(app));
             }
             tray::wake_on_events(&cc.egui_ctx);
-            #[cfg(target_os = "macos")]
-            kaleido::reopen::watch(&cc.egui_ctx);
             let mut app = app::App::new(cc);
             app.set_replacement_request(replacement_request);
             match tray::Tray::new() {

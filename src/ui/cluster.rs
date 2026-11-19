@@ -92,7 +92,7 @@ pub fn show(
             Page::Chat => super::chat::page(ui, view, &conn, settings, ai_models, p, actions),
         });
     if view.details.is_some() {
-        super::details::drawer(root.ctx(), content, view, &conn, p, forwards, actions);
+        super::details::drawer(root.ctx(), content, view, &conn, settings, p, forwards, actions);
     }
     super::details::closing_slides(root.ctx());
     super::create::show(root.ctx(), view, &conn, p, actions);

@@ -922,13 +922,13 @@ fn reference(from: Option<&Value>) -> String {
     }
 }
 
-fn label(ui: &mut egui::Ui, text: &str, p: &Palette) {
+pub(super) fn label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(RichText::new(text).size(12.5).semibold().color(p.muted));
     ui.add_space(space::XXS);
 }
 
 /// A single-line text field `width` wide, as tall as the other controls.
-fn field(
+pub(super) fn field(
     ui: &mut egui::Ui,
     text: &mut String,
     hint: &str,
@@ -944,7 +944,7 @@ fn field(
 }
 
 /// An accent outline around a control whose value differs from the cluster's.
-fn changed_mark(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
+pub(super) fn changed_mark(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
     ui.painter().rect_stroke(
         rect,
         super::radius::M,
