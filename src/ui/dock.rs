@@ -3,7 +3,7 @@
 use super::{margin_xy, space};
 use std::sync::Arc;
 
-use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Layout, Margin, RichText};
 use kube::api::DynamicObject;
 
 use crate::app::{Action, ClusterView, ObjRef};
@@ -372,9 +372,13 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
             return;
         }
         let active = dock.active;
+        let body_rect = ui.available_rect_before_wrap();
+        // Keep tab content overflow from changing the bottom panel's reported bounds.
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+        body.shrink_clip_rect(body_rect);
         egui::Frame::new()
             .inner_margin(margin_xy(space::M, space::S))
-            .show(ui, |ui| {
+            .show(&mut body, |ui| {
                 let tab = &mut dock.tabs[active];
                 match &mut tab.kind {
                     DockKind::Terminal(t) => terminal_tab(ui, t, settings, p),
@@ -395,17 +399,22 @@ fn dock_tab(ui: &mut egui::Ui, icon: super::Icon, title: &str, selected: bool, p
     let width = galley.size().x + 64.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
     let painter = ui.painter();
+    let corners = egui::CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
+    };
     if selected {
-        painter.rect_filled(rect, 0.0, p.panel);
+        painter.rect_filled(rect, corners, p.accent);
         painter.rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.0)),
-            0.0,
-            p.accent,
+            egui::Rect::from_min_max(rect.min + egui::vec2(0.0, 2.0), rect.max),
+            corners,
+            p.panel,
         );
     } else if response.hovered() {
-        painter.rect_filled(rect, 0.0, p.tint(p.text, p.sidebar, 0.05));
+        painter.rect_filled(rect, corners, p.tint(p.text, p.sidebar, 0.05));
     }
-    painter.vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.border));
     icon.paint(
         painter,
         rect.left_center() + egui::vec2(16.0, 0.0),
@@ -580,16 +589,19 @@ fn logs_tab(
         });
     });
     ui.add_space(space::XS);
-    ui.horizontal_wrapped(|ui| {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = super::size::CONTROL;
         ui.spacing_mut().item_spacing = egui::vec2(space::L, space::XS);
-        super::checkbox(ui, &mut l.query.follow, "Follow", p);
-        super::checkbox(ui, &mut l.query.timestamps, "Timestamps", p);
-        super::checkbox(ui, &mut l.query.previous, "Previous container", p);
-        super::checkbox(ui, &mut l.wrap, "Wrap", p);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S;
-            ui.label(RichText::new("Tail").color(p.muted));
-            super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
+        ui.horizontal_wrapped(|ui| {
+            super::checkbox(ui, &mut l.query.follow, "Follow", p);
+            super::checkbox(ui, &mut l.query.timestamps, "Timestamps", p);
+            super::checkbox(ui, &mut l.query.previous, "Previous container", p);
+            super::checkbox(ui, &mut l.wrap, "Wrap", p);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                ui.label(RichText::new("Tail").color(p.muted));
+                super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
+            });
         });
     });
     if l.query != l.started {
@@ -624,6 +636,11 @@ fn logs_tab(
         .corner_radius(6)
         .inner_margin(margin_xy(space::M, space::S))
         .show(ui, |ui| {
+            if lines.is_empty() && buffer.finished && buffer.error.is_none() {
+                ui.set_min_size(ui.available_size());
+                ui.label(RichText::new("No logs").color(p.muted));
+                return;
+            }
             let font = egui::FontId::monospace(font_size);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));
             // The box has the dock's margin on its right, so the bar sits in from the box's edge by that.
@@ -655,9 +672,6 @@ fn logs_tab(
                         }
                     })
                 });
-            }
-            if lines.is_empty() && buffer.finished && buffer.error.is_none() {
-                ui.label(RichText::new("No logs").color(p.muted));
             }
         });
 }
