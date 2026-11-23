@@ -931,32 +931,39 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                     }
                     ui.vertical(|ui| {
                         ui.label(RichText::new("FIELD").size(10.0).semibold().color(p.muted));
-                        egui::ComboBox::from_id_salt("traffic-filter-field")
-                            .selected_text(fields[state.filter_builder_field].name)
-                            .width(136.0)
-                            .show_ui(ui, |ui| {
+                        ui.push_id("traffic-filter-field", |ui| {
+                            super::select(ui, fields[state.filter_builder_field].name, 136.0, p, |ui| {
                                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                                     for (index, field) in fields.iter().enumerate() {
-                                        ui.selectable_value(&mut state.filter_builder_field, index, field.name)
-                                            .on_hover_text(field.help);
+                                        if ui
+                                            .selectable_label(state.filter_builder_field == index, field.name)
+                                            .on_hover_text(field.help)
+                                            .clicked()
+                                        {
+                                            state.filter_builder_field = index;
+                                            ui.close();
+                                        }
                                     }
                                 });
                             });
+                        });
                     });
                     ui.vertical(|ui| {
                         ui.label(RichText::new("MATCH").size(10.0).semibold().color(p.muted));
-                        egui::ComboBox::from_id_salt("traffic-filter-match")
-                            .selected_text(
-                                ["contains", "exactly", "greater than", "less than"][state.filter_builder_match.min(3)],
-                            )
-                            .width(136.0)
-                            .show_ui(ui, |ui| {
-                                for (index, label) in
-                                    ["contains", "exactly", "greater than", "less than"].iter().enumerate()
-                                {
-                                    ui.selectable_value(&mut state.filter_builder_match, index, *label);
+                        const MATCHES: [&str; 4] = ["contains", "exactly", "greater than", "less than"];
+                        ui.push_id("traffic-filter-match", |ui| {
+                            super::select(ui, MATCHES[state.filter_builder_match.min(3)], 136.0, p, |ui| {
+                                for (index, label) in MATCHES.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(state.filter_builder_match == index, *label)
+                                        .clicked()
+                                    {
+                                        state.filter_builder_match = index;
+                                        ui.close();
+                                    }
                                 }
                             });
+                        });
                     });
                     let input_width = (ui.available_width() - 112.0).clamp(160.0, 380.0);
                     ui.vertical(|ui| {
@@ -1130,23 +1137,22 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         if clicked || (enter && can_ask) {
             state.ai_error = None;
             state.ai_proposal = None;
-            let provider = settings.ai_provider;
-            let key = crate::ai::read_key(provider);
-            match key {
-                Ok(Some(key)) => {
-                    let endpoint = settings.ai_endpoint.clone();
-                    let model = settings.ai_model.clone();
-                    let question = state.ai_question.trim().to_string();
-                    let context = ai_context(feed.as_ref(), resolver.as_ref().map(|(_, r)| r), &state.query);
-                    state.ai_task = Some(Task::spawn(&ctx, async move {
-                        crate::ai::suggest_query(provider, endpoint, model, key, question, context).await
-                    }));
-                }
-                Ok(None) => {
-                    state.ai_error = Some(format!("Set a {} API key in Preferences > AI first.", provider.name()))
-                }
-                Err(error) => state.ai_error = Some(format!("Couldn't read API key: {error:#}")),
-            }
+            let connections = settings.ai_attempts();
+            let question = state.ai_question.trim().to_string();
+            let context = ai_context(feed.as_ref(), resolver.as_ref().map(|(_, r)| r), &state.query);
+            state.ai_task = Some(Task::spawn(&ctx, async move {
+                crate::ai::with_failover(connections, |connection, key| {
+                    crate::ai::suggest_query(
+                        connection.provider,
+                        connection.endpoint,
+                        connection.model,
+                        key,
+                        question.clone(),
+                        context.clone(),
+                    )
+                })
+                .await
+            }));
         }
         if state.ai_task.is_some() {
             ui.add(egui::Spinner::new());
@@ -1156,7 +1162,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Suggested:").color(p.muted));
             ui.label(RichText::new(&proposal).monospace().color(p.accent));
-            if ui.add(super::Button::new("Use query", p).small().primary()).clicked() {
+            if ui.add(super::Button::new("Use query", p).primary()).clicked() {
                 state.set_query(&proposal);
                 state.ai_proposal = None;
             }

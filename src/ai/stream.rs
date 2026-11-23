@@ -86,29 +86,72 @@ pub struct StreamedTurn {
     pub cancelled: bool,
 }
 
-/// One turn of the agent loop, streamed: sends the conversation so far plus the tool catalogue
-/// and reports deltas as they arrive, then returns the assembled turn.
-// The signature mirrors the non-streaming `agent_turn` one for one, so both request paths stay
-// comparable; a parameter struct would only relocate the arity, not reduce it.
-#[allow(clippy::too_many_arguments)]
+/// Stream one agent turn, trying another connection only before any output reaches the UI.
 pub async fn agent_turn_stream(
-    provider: Provider,
-    endpoint: String,
-    model: String,
-    key: String,
+    connections: Vec<super::Connection>,
     system: String,
-    turns: &[ChatTurn],
-    tools: &[ToolDef],
+    turns: Vec<ChatTurn>,
+    tools: Vec<ToolDef>,
     events: Sender<StreamEvent>,
     cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<StreamedTurn> {
-    let turns = turns.to_vec();
-    let tools = tools.to_vec();
-    tokio::task::spawn_blocking(move || {
-        agent_turn_stream_sync(provider, endpoint, model, key, system, &turns, &tools, events, cancel)
+    let input = Arc::new((system, turns, tools));
+    super::with_failover(connections, |connection, key| {
+        let input = input.clone();
+        let events = events.clone();
+        let cancel = cancel.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(StreamedTurn {
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
+                let model = connection.chat_model().to_owned();
+                let mut published = false;
+                let mut send = |event| {
+                    // The task result delivers provider errors after the retry decision.
+                    if matches!(event, StreamEvent::Error(_)) {
+                        return Ok(());
+                    }
+                    published = true;
+                    events.send(event)
+                };
+                let result = agent_turn_stream_sync(
+                    connection.provider,
+                    connection.endpoint,
+                    model,
+                    key,
+                    &input.0,
+                    &input.1,
+                    &input.2,
+                    &mut send,
+                    &cancel,
+                );
+                if published || cancel.load(Ordering::Relaxed) {
+                    return result.map_err(|error| super::StopFailover(error).into());
+                }
+                result
+            })
+            .await
+            .context("AI agent task failed")?
+        }
     })
     .await
-    .context("AI agent task failed")?
+}
+
+trait EventSink {
+    fn send_event(&mut self, event: StreamEvent) -> Result<(), std::sync::mpsc::SendError<StreamEvent>>;
+}
+
+impl<F> EventSink for F
+where
+    F: FnMut(StreamEvent) -> Result<(), std::sync::mpsc::SendError<StreamEvent>>,
+{
+    fn send_event(&mut self, event: StreamEvent) -> Result<(), std::sync::mpsc::SendError<StreamEvent>> {
+        self(event)
+    }
 }
 
 /// The blocking body of [`agent_turn_stream`]: one request, one SSE body, read to its end.
@@ -119,14 +162,14 @@ fn agent_turn_stream_sync(
     endpoint: String,
     model: String,
     key: String,
-    system: String,
+    system: &str,
     turns: &[ChatTurn],
     tools: &[ToolDef],
-    events: Sender<StreamEvent>,
-    cancel: Arc<AtomicBool>,
+    events: &mut impl EventSink,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<StreamedTurn> {
     let endpoint = endpoint.trim().trim_end_matches('/');
-    let (url, request_body) = stream_request(provider, endpoint, &model, &system, turns, tools);
+    let (url, request_body) = stream_request(provider, endpoint, &model, system, turns, tools);
     let api = provider.api();
     let mut attempt = 0;
     let mut response = loop {
@@ -221,7 +264,7 @@ fn agent_turn_stream_sync(
             // A blank line closes the frame; empty frames (leading blank lines, comments) carry
             // nothing to parse.
             let payload = std::mem::take(&mut frame);
-            if !dispatch(api, &mut state, &mut turn, &events, &payload, &mut stream_error)? {
+            if !dispatch(api, &mut state, &mut turn, events, &payload, &mut stream_error)? {
                 break;
             }
             continue;
@@ -245,11 +288,18 @@ fn agent_turn_stream_sync(
     // A provider may end the body without a trailing blank line; the last frame still counts.
     if !frame.is_empty() {
         let payload = std::mem::take(&mut frame);
-        dispatch(api, &mut state, &mut turn, &events, &payload, &mut stream_error)?;
+        dispatch(api, &mut state, &mut turn, events, &payload, &mut stream_error)?;
+        if let Some(message) = stream_error {
+            anyhow::bail!("AI provider returned an error: {message}");
+        }
     }
-    commit_open_calls(&mut state, &mut turn, &events)?;
+    commit_open_calls(&mut state, &mut turn, events)?;
+    anyhow::ensure!(
+        !turn.text.trim().is_empty() || !turn.reasoning.trim().is_empty() || !turn.calls.is_empty(),
+        "the AI provider stream returned no reply"
+    );
     emit(
-        &events,
+        events,
         &mut turn,
         StreamEvent::Finish {
             usage: state.usage,
@@ -393,7 +443,7 @@ fn dispatch(
     api: Api,
     state: &mut StreamState,
     turn: &mut StreamedTurn,
-    events: &Sender<StreamEvent>,
+    events: &mut impl EventSink,
     payload: &str,
     stream_error: &mut Option<String>,
 ) -> anyhow::Result<bool> {
@@ -418,7 +468,7 @@ fn dispatch(
                 *stream_error = Some(message.clone());
                 // Best effort: the receiver may already be gone, and the error still reaches
                 // the caller through the future's Result.
-                let _ = events.send(StreamEvent::Error(message));
+                let _ = events.send_event(StreamEvent::Error(message));
                 return Ok(false);
             }
             event => emit(events, turn, event)?,
@@ -429,7 +479,7 @@ fn dispatch(
 
 /// Forwards one event to the UI and folds it into the returned turn summary. A closed channel
 /// means the chat page is gone; the turn stops instead of streaming on for nobody.
-fn emit(events: &Sender<StreamEvent>, turn: &mut StreamedTurn, event: StreamEvent) -> anyhow::Result<()> {
+fn emit(events: &mut impl EventSink, turn: &mut StreamedTurn, event: StreamEvent) -> anyhow::Result<()> {
     match &event {
         StreamEvent::TextDelta { delta } => turn.text.push_str(delta),
         StreamEvent::ReasoningDelta { delta } => turn.reasoning.push_str(delta),
@@ -444,7 +494,7 @@ fn emit(events: &Sender<StreamEvent>, turn: &mut StreamedTurn, event: StreamEven
         | StreamEvent::Error(_) => {}
     }
     events
-        .send(event)
+        .send_event(event)
         .map_err(|_| anyhow::anyhow!("the chat page closed its streaming event channel"))
 }
 
@@ -453,7 +503,7 @@ fn emit(events: &Sender<StreamEvent>, turn: &mut StreamedTurn, event: StreamEven
 fn commit_open_calls(
     state: &mut StreamState,
     turn: &mut StreamedTurn,
-    events: &Sender<StreamEvent>,
+    events: &mut impl EventSink,
 ) -> anyhow::Result<()> {
     for id in state.calls.open_ids() {
         emit(events, turn, StreamEvent::ToolInputEnd { id: id.clone() })?;
@@ -846,12 +896,20 @@ mod tests {
             } else {
                 payload.to_string()
             };
-            dispatch(api, &mut state, &mut turn, &sender, &wire, &mut stream_error).unwrap();
+            dispatch(
+                api,
+                &mut state,
+                &mut turn,
+                &mut |event| sender.send(event),
+                &wire,
+                &mut stream_error,
+            )
+            .unwrap();
         }
         if stream_error.is_none() {
-            commit_open_calls(&mut state, &mut turn, &sender).unwrap();
+            commit_open_calls(&mut state, &mut turn, &mut |event| sender.send(event)).unwrap();
             emit(
-                &sender,
+                &mut |event| sender.send(event),
                 &mut turn,
                 StreamEvent::Finish {
                     usage: state.usage,
@@ -1107,7 +1165,7 @@ mod tests {
                 Api::OpenAiCompatible,
                 &mut state,
                 &mut turn,
-                &sender,
+                &mut |event| sender.send(event),
                 &payload.to_string(),
                 &mut stream_error,
             )
@@ -1120,7 +1178,7 @@ mod tests {
         assert_eq!(state.calls.open_ids(), vec!["call_1".to_string(), "call_2".to_string()]);
         // What the driver did commit before the cancel stays on the wire for the UI.
         let call = state.calls.end("call_2").unwrap();
-        emit(&sender, &mut turn, StreamEvent::ToolCall(call)).unwrap();
+        emit(&mut |event| sender.send(event), &mut turn, StreamEvent::ToolCall(call)).unwrap();
         assert_eq!(turn.calls.len(), 1);
         assert_eq!(turn.calls[0].id, "call_2");
     }
@@ -1137,7 +1195,7 @@ mod tests {
                 Api::OpenAiCompatible,
                 &mut state,
                 &mut turn,
-                &sender,
+                &mut |event| sender.send(event),
                 "{}",
                 &mut stream_error
             )
@@ -1149,7 +1207,7 @@ mod tests {
                 Api::OpenAiCompatible,
                 &mut state,
                 &mut turn,
-                &sender,
+                &mut |event| sender.send(event),
                 "{oops",
                 &mut stream_error
             )
@@ -1160,7 +1218,7 @@ mod tests {
                 Api::OpenAiCompatible,
                 &mut state,
                 &mut turn,
-                &sender,
+                &mut |event| sender.send(event),
                 "[DONE]",
                 &mut stream_error
             )

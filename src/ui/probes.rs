@@ -74,7 +74,9 @@ impl Which {
 
     fn blurb(self) -> &'static str {
         match self {
-            Which::Startup => "Holds liveness and readiness until the app has started. Restarts the container if it never does.",
+            Which::Startup => {
+                "Holds liveness and readiness until the app has started. Restarts the container if it never does."
+            }
             Which::Liveness => "Restarts the container when the app is stuck. Never check a dependency here.",
             Which::Readiness => "Takes the pod out of Service endpoints while it fails. Never restarts it.",
         }
@@ -581,8 +583,7 @@ fn parse_advice(text: &str) -> anyhow::Result<Advice> {
     if end < start {
         anyhow::bail!("The advisor's answer had no JSON in it");
     }
-    let value: Value =
-        serde_json::from_str(&text[start..=end]).context("The advisor's answer wasn't valid JSON")?;
+    let value: Value = serde_json::from_str(&text[start..=end]).context("The advisor's answer wasn't valid JSON")?;
     let containers = varr(&value, "/containers")
         .iter()
         .map(|c| Suggestion {
@@ -606,8 +607,12 @@ fn parse_advice(text: &str) -> anyhow::Result<Advice> {
 
 /// Puts a suggestion's probes into the form. Unsupported probes stay as they are.
 fn use_suggestion(editor: &mut Editor, advice: &Advice, name: &str) {
-    let Some(suggestion) = advice.containers.iter().find(|s| s.name == name) else { return };
-    let Some(container) = editor.form.iter_mut().find(|c| c.name == name) else { return };
+    let Some(suggestion) = advice.containers.iter().find(|s| s.name == name) else {
+        return;
+    };
+    let Some(container) = editor.form.iter_mut().find(|c| c.name == name) else {
+        return;
+    };
     for i in 0..3 {
         if !matches!(container.slots[i], Slot::Unsupported) {
             container.slots[i] = suggestion.slots[i].clone();
@@ -617,7 +622,9 @@ fn use_suggestion(editor: &mut Editor, advice: &Advice, name: &str) {
 
 /// Events from the workload's pods and the workload itself that are warnings, newest first.
 fn warning_events(conn: &Connection, obj: &DynamicObject, pods: &[Arc<DynamicObject>]) -> Vec<Arc<DynamicObject>> {
-    let Some(store) = conn.store("Event") else { return Vec::new() };
+    let Some(store) = conn.store("Event") else {
+        return Vec::new();
+    };
     let mut uids: Vec<&str> = pods.iter().map(|pod| util::uid(pod)).collect();
     uids.push(util::uid(obj));
     let mut events: Vec<Arc<DynamicObject>> = store
@@ -723,36 +730,30 @@ fn ask_advisor(
     obj: &DynamicObject,
     pods: &[Arc<DynamicObject>],
 ) {
-    let provider = settings.ai_provider;
-    let key = match ai::read_key(provider) {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            state.error = Some(format!("Set a {} API key in Preferences > AI first.", provider.name()));
-            return;
-        }
-        Err(error) => {
-            state.error = Some(format!("Couldn't read API key: {error:#}"));
-            return;
-        }
-    };
+    let connections = settings.ai_attempts();
+    if connections.is_empty() {
+        state.error = Some("Add an AI connection and API key in Preferences > AI.".into());
+        return;
+    }
     let events = warning_events(conn, obj, pods);
     let question = format!(
         "Review this workload and propose its probes.\n\n{}",
         serde_json::to_string(&context(obj, pods, &events)).unwrap_or_default()
     );
-    let (endpoint, model) = (settings.ai_endpoint.clone(), settings.ai_model.clone());
     state.error = None;
     state.advice = None;
     state.task = Some(Task::spawn(ctx, async move {
-        ai::complete(
-            provider,
-            endpoint,
-            model,
-            key,
-            ADVISOR_PROMPT.to_string(),
-            question,
-            ADVISOR_MAX_TOKENS,
-        )
+        ai::with_failover(connections, |connection, key| {
+            ai::complete(
+                connection.provider,
+                connection.endpoint,
+                connection.model,
+                key,
+                ADVISOR_PROMPT.to_string(),
+                question.clone(),
+                ADVISOR_MAX_TOKENS,
+            )
+        })
         .await
     }));
 }
@@ -997,7 +998,15 @@ fn body(
             .iter()
             .find(|b| b.name == c.name)
             .map(|b| b.slots[which.index()].clone());
-        probe_card(ui, which, &mut c.slots[which.index()], was.as_ref(), &ports, (ci, which.index()), p);
+        probe_card(
+            ui,
+            which,
+            &mut c.slots[which.index()],
+            was.as_ref(),
+            &ports,
+            (ci, which.index()),
+            p,
+        );
     }
     clicks
 }
@@ -1020,7 +1029,11 @@ fn suggestion_strip(ui: &mut egui::Ui, summary: &str, s: &Suggestion, p: &Palett
     super::card_rows(ui, p, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Suggested").semibold().color(p.accent));
-            ui.label(RichText::new(format!("{} confidence", s.confidence)).size(12.5).color(p.muted));
+            ui.label(
+                RichText::new(format!("{} confidence", s.confidence))
+                    .size(12.5)
+                    .color(p.muted),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if super::tool_button(ui, "Dismiss", p).clicked() {
                     clicks.dismiss = true;
@@ -1053,8 +1066,12 @@ fn suggestion_strip(ui: &mut egui::Ui, summary: &str, s: &Suggestion, p: &Palett
                 if !s.verify.is_empty() {
                     ui.add_space(space::XS);
                     ui.add(
-                        egui::Label::new(RichText::new(format!("Check first: {}", s.verify)).size(12.5).color(p.warning))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(format!("Check first: {}", s.verify))
+                                .size(12.5)
+                                .color(p.warning),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -1100,7 +1117,10 @@ fn probe_card(
         });
         if toggled {
             *slot = if on {
-                Slot::On(Probe::new(which, ports.first().cloned().unwrap_or_else(|| "8080".into())))
+                Slot::On(Probe::new(
+                    which,
+                    ports.first().cloned().unwrap_or_else(|| "8080".into()),
+                ))
             } else {
                 Slot::Off
             };
@@ -1125,15 +1145,42 @@ fn probe_card(
                 match probe.kind {
                     Kind::Http => {
                         let changed = old.is_none_or(|o| o.path != probe.path);
-                        text_input(ui, "Path", &mut probe.path, "/healthz", 240.0, (id, which.index(), "path"), changed, p);
+                        text_input(
+                            ui,
+                            "Path",
+                            &mut probe.path,
+                            "/healthz",
+                            240.0,
+                            (id, which.index(), "path"),
+                            changed,
+                            p,
+                        );
                         let changed = old.is_none_or(|o| o.port != probe.port);
-                        text_input(ui, "Port", &mut probe.port, "8080", 100.0, (id, which.index(), "port"), changed, p);
+                        text_input(
+                            ui,
+                            "Port",
+                            &mut probe.port,
+                            "8080",
+                            100.0,
+                            (id, which.index(), "port"),
+                            changed,
+                            p,
+                        );
                         ui.add_space(space::S);
                         super::checkbox(ui, &mut probe.https, "HTTPS", p);
                     }
                     Kind::Tcp => {
                         let changed = old.is_none_or(|o| o.port != probe.port);
-                        text_input(ui, "Port", &mut probe.port, "8080", 100.0, (id, which.index(), "port"), changed, p);
+                        text_input(
+                            ui,
+                            "Port",
+                            &mut probe.port,
+                            "8080",
+                            100.0,
+                            (id, which.index(), "port"),
+                            changed,
+                            p,
+                        );
                     }
                     Kind::Exec => {
                         let changed = old.is_none_or(|o| o.command != probe.command);
@@ -1150,7 +1197,16 @@ fn probe_card(
                     }
                     Kind::Grpc => {
                         let changed = old.is_none_or(|o| o.port != probe.port);
-                        text_input(ui, "Port", &mut probe.port, "9090", 100.0, (id, which.index(), "port"), changed, p);
+                        text_input(
+                            ui,
+                            "Port",
+                            &mut probe.port,
+                            "9090",
+                            100.0,
+                            (id, which.index(), "port"),
+                            changed,
+                            p,
+                        );
                         let changed = old.is_none_or(|o| o.service != probe.service);
                         text_input(
                             ui,
@@ -1175,7 +1231,14 @@ fn probe_card(
             ];
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::M, space::S);
-                timing(ui, "Initial delay (s)", &mut probe.initial_delay, 0..=3600, changed[0], p);
+                timing(
+                    ui,
+                    "Initial delay (s)",
+                    &mut probe.initial_delay,
+                    0..=3600,
+                    changed[0],
+                    p,
+                );
                 timing(ui, "Period (s)", &mut probe.period, 1..=3600, changed[1], p);
                 timing(ui, "Timeout (s)", &mut probe.timeout, 1..=600, changed[2], p);
                 timing(ui, "Success", &mut probe.success, 1..=10, changed[3], p);
@@ -1276,7 +1339,10 @@ mod tests {
         let problems = probe.problems(Which::Startup);
         assert!(problems.iter().any(|m| m.contains("path")), "{problems:?}");
         assert!(problems.iter().any(|m| m.contains("period")), "{problems:?}");
-        assert!(problems.iter().any(|m| m.contains("success threshold must be 1")), "{problems:?}");
+        assert!(
+            problems.iter().any(|m| m.contains("success threshold must be 1")),
+            "{problems:?}"
+        );
 
         let mut probe = Probe::new(Which::Liveness, "9090".into());
         probe.timeout = 15;

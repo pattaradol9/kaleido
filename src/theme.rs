@@ -5,6 +5,8 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
 use crate::k8s::util::Health;
 
+mod system_fonts;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     /// Main content background (the editor area in VS Code terms).
@@ -926,7 +928,7 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     use egui::{FontFamily::Proportional, FontId, TextStyle};
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, Proportional)),
-        // Inter runs wider and taller than egui's default font, so the same size reads larger.
+        // Keep interface text and controls at the same scale.
         (TextStyle::Body, FontId::new(13.0, Proportional)),
         (TextStyle::Button, FontId::new(13.0, Proportional)),
         (TextStyle::Heading, FontId::new(20.0, Proportional)),
@@ -958,8 +960,63 @@ pub fn initials(name: &str) -> String {
     out.to_uppercase()
 }
 
-/// The interface typeface: Inter, a variable font, so one file gives every weight.
+pub const DEFAULT_UI_FONT: &str = "Open Sans";
+pub const DEFAULT_TERMINAL_FONT: &str = "Roboto Mono";
+
+pub fn font_families(terminal: bool) -> &'static [String] {
+    static UI_FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static TERMINAL_FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let (cache, default) = if terminal {
+        (&TERMINAL_FONTS, DEFAULT_TERMINAL_FONT)
+    } else {
+        (&UI_FONTS, DEFAULT_UI_FONT)
+    };
+    cache.get_or_init(|| {
+        let mut choices = system_fonts::names(terminal);
+        let alternative = if terminal { "Hack" } else { "Inter" };
+        choices.retain(|name| name != default && name != alternative);
+        choices.insert(0, alternative.into());
+        choices.insert(0, default.into());
+        choices
+    })
+}
+
+fn terminal_family() -> egui::FontFamily {
+    egui::FontFamily::Name("terminal".into())
+}
+
+pub fn terminal_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, terminal_family())
+}
+
+fn with_terminal_family(fonts: &mut egui::FontDefinitions) {
+    fonts.font_data.insert(
+        "roboto-mono".into(),
+        std::sync::Arc::new(egui::FontData::from_static(ROBOTO_MONO)),
+    );
+    let mut chain = fonts.families[&egui::FontFamily::Monospace].clone();
+    chain.insert(0, "roboto-mono".into());
+    fonts.families.insert(terminal_family(), chain);
+}
+
+const OPEN_SANS: &[u8] = include_bytes!("../assets/fonts/OpenSans.ttf");
+const ROBOTO_MONO: &[u8] = include_bytes!("../assets/fonts/RobotoMono.ttf");
 const INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
+
+pub fn chat_family() -> egui::FontFamily {
+    egui::FontFamily::Name("ai-chat".into())
+}
+
+pub fn chat_semibold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("ai-chat-semibold".into())
+}
+
+fn variable_font(bytes: &'static [u8], weight: f32) -> egui::FontData {
+    egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+        coords: egui::epaint::text::VariationCoords::new([(b"wght", weight)]),
+        ..Default::default()
+    })
+}
 
 /// The font family for medium-weight text (500): buttons, pills, the selected sidebar row.
 pub fn medium() -> egui::FontFamily {
@@ -972,7 +1029,7 @@ pub fn semibold() -> egui::FontFamily {
 }
 
 /// Real weights for [`egui::RichText`]. egui's `strong()` only brightens the colour, which a
-/// single-weight font can't do better; with Inter it can be bold as well.
+/// single-weight font can't do better. These helpers choose a distinct weight.
 pub trait Weight {
     /// [`medium`] weight.
     fn medium(self) -> Self;
@@ -990,8 +1047,7 @@ impl Weight for egui::RichText {
     }
 }
 
-/// egui's fonts with Inter in front for proportional text, plus the [`medium`] and [`semibold`]
-/// families. egui's own fonts stay behind Inter for the symbols and emoji it lacks.
+/// Open Sans for proportional text, with egui's symbol and emoji fonts as fallbacks.
 fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let fallbacks = fonts
@@ -1000,18 +1056,13 @@ fn font_definitions() -> egui::FontDefinitions {
         .cloned()
         .unwrap_or_default();
     for (name, weight, family) in [
-        ("inter", 400.0, egui::FontFamily::Proportional),
-        ("inter-medium", 500.0, medium()),
-        ("inter-semibold", 600.0, semibold()),
+        ("open-sans", 400.0, egui::FontFamily::Proportional),
+        ("open-sans-medium", 500.0, medium()),
+        ("open-sans-semibold", 600.0, semibold()),
     ] {
-        let tweak = egui::FontTweak {
-            coords: egui::epaint::text::VariationCoords::new([(b"wght", weight)]),
-            ..Default::default()
-        };
-        fonts.font_data.insert(
-            name.into(),
-            std::sync::Arc::new(egui::FontData::from_static(INTER).tweak(tweak)),
-        );
+        fonts
+            .font_data
+            .insert(name.into(), std::sync::Arc::new(variable_font(OPEN_SANS, weight)));
         let mut chain = vec![name.to_string()];
         chain.extend(fallbacks.iter().cloned());
         fonts.families.insert(family, chain);
@@ -1022,7 +1073,9 @@ fn font_definitions() -> egui::FontDefinitions {
 /// Installs the interface fonts without looking at the system's, so text renders the same on
 /// every machine: for the demo and UI tests.
 pub fn install_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(font_definitions());
+    let mut fonts = font_definitions();
+    with_terminal_family(&mut fonts);
+    ctx.set_fonts(fonts);
 }
 
 /// A system font that supplies the glyphs of one writing system the interface font lacks.
@@ -1059,6 +1112,60 @@ const SCRIPT_FALLBACKS: &[ScriptFont] = &[
 /// Nerd Font for the powerline and icon glyphs shell prompts use, DejaVu Sans Mono for box
 /// drawing, and a Thai and a CJK font for those scripts (see [`SCRIPT_FALLBACKS`]).
 pub fn install_fallback_fonts(ctx: &egui::Context) {
+    install_selected_fonts(ctx, &crate::settings::Settings::default());
+}
+
+pub fn install_selected_fonts(ctx: &egui::Context, settings: &crate::settings::Settings) {
+    static DEFAULTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+    let mut fonts = DEFAULTS.get_or_init(fonts_with_system_fallbacks).clone();
+    if settings.ui_font_family != DEFAULT_UI_FONT {
+        for (id, family, weight) in [
+            ("ui-regular", egui::FontFamily::Proportional, 400.0),
+            ("ui-medium", medium(), 500.0),
+            ("ui-semibold", semibold(), 600.0),
+        ] {
+            if let Some(font) = load_proportional(&settings.ui_font_family, weight) {
+                prepend_font(&mut fonts, id, family, font);
+            }
+        }
+    }
+    if settings.terminal_font_family == "Hack" {
+        let chain = fonts.families[&egui::FontFamily::Monospace].clone();
+        fonts.families.insert(terminal_family(), chain);
+    } else if settings.terminal_font_family != DEFAULT_TERMINAL_FONT
+        && let Some(font) = system_fonts::load(&settings.terminal_font_family, 400.0, true)
+    {
+        prepend_font(&mut fonts, "terminal-selected", terminal_family(), font);
+    }
+    if let Some(name) = &settings.ai_chat_font_family {
+        for (id, family, fallback, weight) in [
+            ("chat-regular", chat_family(), egui::FontFamily::Proportional, 400.0),
+            ("chat-semibold", chat_semibold_family(), semibold(), 600.0),
+        ] {
+            let chain = fonts.families[&fallback].clone();
+            fonts.families.insert(family.clone(), chain);
+            if let Some(font) = load_proportional(name, weight) {
+                prepend_font(&mut fonts, id, family, font);
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn load_proportional(family: &str, weight: f32) -> Option<egui::FontData> {
+    match family {
+        "Inter" => Some(variable_font(INTER, weight)),
+        DEFAULT_UI_FONT => Some(variable_font(OPEN_SANS, weight)),
+        _ => system_fonts::load(family, weight, false),
+    }
+}
+
+fn prepend_font(fonts: &mut egui::FontDefinitions, id: &str, family: egui::FontFamily, font: egui::FontData) {
+    fonts.font_data.insert(id.into(), std::sync::Arc::new(font));
+    fonts.families.entry(family).or_default().insert(0, id.into());
+}
+
+fn fonts_with_system_fallbacks() -> egui::FontDefinitions {
     let listing = std::process::Command::new("fc-list")
         .args([":", "file", "family", "style"])
         .output()
@@ -1107,7 +1214,8 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
             fonts.families.entry(family).or_default().push(name.into());
         }
     }
-    ctx.set_fonts(fonts);
+    with_terminal_family(&mut fonts);
+    fonts
 }
 
 /// Whether egui can use `bytes` as a font. It panics on one it can't parse, and a fallback font is
@@ -1133,6 +1241,8 @@ fn find_font(listing: &str, families: &[&str]) -> Option<String> {
 
 /// Font files in the system and user font folders of platforms without fontconfig.
 fn font_files() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+
     let mut folders = Vec::new();
     if cfg!(windows) {
         let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
@@ -1152,12 +1262,33 @@ fn font_files() -> Vec<std::path::PathBuf> {
             folders.push(home.join("Library").join("Fonts"));
         }
     }
-    folders
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect()
+    if cfg!(target_os = "linux") {
+        folders.extend([
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+        ]);
+        if let Some(data) = dirs::data_dir() {
+            folders.push(data.join("fonts"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            folders.push(home.join(".fonts"));
+        }
+    }
+
+    let mut paths = Vec::new();
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            } else {
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths
 }
 
 /// The first regular-weight .ttf, .otf or .ttc file whose name, lowercased without spaces, dashes or
@@ -1282,14 +1413,17 @@ mod tests {
         let fonts = font_definitions();
         for family in [egui::FontFamily::Proportional, medium(), semibold()] {
             let chain = &fonts.families[&family];
-            assert!(chain[0].starts_with("inter"), "{family:?} starts with Inter: {chain:?}");
+            assert!(
+                chain[0].starts_with("open-sans"),
+                "{family:?} starts with Open Sans: {chain:?}"
+            );
             assert!(
                 chain.len() > 1,
-                "{family:?} keeps egui's fonts behind Inter for symbols"
+                "{family:?} keeps egui's fonts behind Open Sans for symbols"
             );
         }
-        // Each weight is Inter at its own point on the weight axis (the UI snapshots render them).
-        let weights: Vec<String> = ["inter", "inter-medium", "inter-semibold"]
+        // Each weight is Open Sans at its own point on the weight axis (the UI snapshots render them).
+        let weights: Vec<String> = ["open-sans", "open-sans-medium", "open-sans-semibold"]
             .iter()
             .map(|name| format!("{:?}", fonts.font_data[*name].tweak.coords))
             .collect();

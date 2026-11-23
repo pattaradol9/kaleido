@@ -499,10 +499,7 @@ impl Draft {
         if let (false, Some(number)) = (probe_path.is_empty(), port(&w.port)) {
             let probe = |delay: i64| -> Yaml {
                 Map::new()
-                    .set(
-                        "httpGet",
-                        Map::new().set("path", probe_path).set("port", number),
-                    )
+                    .set("httpGet", Map::new().set("path", probe_path).set("port", number))
                     .set("initialDelaySeconds", delay)
                     .set("periodSeconds", 10)
                     .into()
@@ -553,10 +550,9 @@ impl Draft {
             // A new pod is ready before an old one goes.
             spec = spec.set(
                 "strategy",
-                Map::new().set("type", "RollingUpdate").set(
-                    "rollingUpdate",
-                    Map::new().set("maxUnavailable", 0).set("maxSurge", 1),
-                ),
+                Map::new()
+                    .set("type", "RollingUpdate")
+                    .set("rollingUpdate", Map::new().set("maxUnavailable", 0).set("maxSurge", 1)),
             );
         }
         self.head("apps/v1", "Deployment", labels).set("spec", spec).into()
@@ -570,7 +566,9 @@ impl Draft {
                 "ports",
                 vec![Yaml::from(Map::new().set("port", port).set("targetPort", port))],
             );
-        self.head_with("v1", "Service", self.app_labels(), Mapping::new()).set("spec", spec).into()
+        self.head_with("v1", "Service", self.app_labels(), Mapping::new())
+            .set("spec", spec)
+            .into()
     }
 
     fn job_spec(&self) -> Map {
@@ -1175,7 +1173,7 @@ pub(super) fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
             ui.label(RichText::new("YAML").size(12.0).medium().color(p.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(super::Button::new("Copy", p).small().icon(Icon::Copy))
+                    .add(super::Button::new("Copy", p).icon(Icon::Copy))
                     .on_hover_text("Copy the YAML")
                     .clicked()
                 {
@@ -1198,9 +1196,7 @@ pub(super) fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
                 egui::ScrollArea::both().id_salt("smart-form-preview"),
                 |area, ui| {
                     // The same read-only view as the Yaml tab, with its line numbers.
-                    area.show(ui, |ui| {
-                        super::yaml::view_with_height(ui, yaml, fill, p)
-                    })
+                    area.show(ui, |ui| super::yaml::view_with_height(ui, yaml, fill, p))
                 },
             );
         });
@@ -1413,14 +1409,10 @@ fn tab_bar(ui: &mut egui::Ui, names: &[&str], current: &mut usize, p: &Palette) 
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(galley.size().x, size::CONTROL), egui::Sense::click());
             let color = if !selected && response.hovered() { p.text } else { color };
-            ui.painter()
-                .galley(rect.center() - galley.size() / 2.0, galley, color);
+            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
             if selected {
-                ui.painter().hline(
-                    rect.x_range(),
-                    rect.bottom() + 2.0,
-                    Stroke::new(2.0, p.accent),
-                );
+                ui.painter()
+                    .hline(rect.x_range(), rect.bottom() + 2.0, Stroke::new(2.0, p.accent));
             }
             if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 *current = i;
@@ -1435,7 +1427,14 @@ fn tab_bar(ui: &mut egui::Ui, names: &[&str], current: &mut usize, p: &Palette) 
 }
 
 /// A selectable tile with a title and a line under it, as Rancher picks a secret's type.
-pub(super) fn type_card(ui: &mut egui::Ui, width: f32, title: &str, blurb: &str, selected: bool, p: &Palette) -> egui::Response {
+pub(super) fn type_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    blurb: &str,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title));
     if ui.is_rect_visible(rect) {
@@ -1446,12 +1445,19 @@ pub(super) fn type_card(ui: &mut egui::Ui, width: f32, title: &str, blurb: &str,
         } else {
             (egui::Color32::TRANSPARENT, p.border)
         };
-        ui.painter()
-            .rect(rect, radius::M, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            radius::M,
+            fill,
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
         let color = if selected { p.accent } else { p.text };
-        let title = ui
-            .painter()
-            .layout_no_wrap(title.to_string(), egui::FontId::new(13.0, crate::theme::medium()), color);
+        let title = ui.painter().layout_no_wrap(
+            title.to_string(),
+            egui::FontId::new(13.0, crate::theme::medium()),
+            color,
+        );
         let blurb = ui
             .painter()
             .layout_no_wrap(blurb.to_string(), egui::FontId::proportional(12.0), p.muted);
@@ -1469,10 +1475,14 @@ fn columns(ui: &mut egui::Ui, key: &str, value: &str, p: &Palette) {
     let key_width = ((width - size::CONTROL - 2.0 * space::S) * 0.42).floor();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
-        ui.allocate_ui_with_layout(egui::vec2(key_width, 16.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_width(key_width);
-            caption(ui, key, p);
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(key_width, 16.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_width(key_width);
+                caption(ui, key, p);
+            },
+        );
         caption(ui, value, p);
     });
 }
@@ -1481,171 +1491,168 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: 
     let kind = d.kind;
     let w = &mut d.workload;
     if t == "General" {
-    field(ui, width, "Image", p, |ui| {
-        combo(ui, "image", &mut w.image, "e.g. nginx:1.27", width, &h.images, true, p);
-    });
-    if kind == FormKind::Deployment {
-        row(ui, |ui| {
-            field(ui, half, "Replicas", p, |ui| {
-                super::number_field(ui, &mut w.replicas, 0..=1000, 0.1, half, p);
-            });
-            field(ui, half, "Container port", p, |ui| {
-                combo(ui, "port", &mut w.port, "none", half, &fixed(PORTS), true, p);
-            });
+        field(ui, width, "Image", p, |ui| {
+            combo(ui, "image", &mut w.image, "e.g. nginx:1.27", width, &h.images, true, p);
         });
-    } else {
-        field(ui, width, "Command", p, |ui| {
-            text(
-                ui,
-                "command",
-                &mut w.command,
-                "run with sh -c, e.g. echo hello",
-                width,
-                true,
-            );
-        });
+        if kind == FormKind::Deployment {
+            row(ui, |ui| {
+                field(ui, half, "Replicas", p, |ui| {
+                    super::number_field(ui, &mut w.replicas, 0..=1000, 0.1, half, p);
+                });
+                field(ui, half, "Container port", p, |ui| {
+                    combo(ui, "port", &mut w.port, "none", half, &fixed(PORTS), true, p);
+                });
+            });
+        } else {
+            field(ui, width, "Command", p, |ui| {
+                text(
+                    ui,
+                    "command",
+                    &mut w.command,
+                    "run with sh -c, e.g. echo hello",
+                    width,
+                    true,
+                );
+            });
+        }
+        if kind == FormKind::CronJob {
+            row(ui, |ui| {
+                field(ui, half, "Schedule", p, |ui| {
+                    combo(
+                        ui,
+                        "schedule",
+                        &mut w.schedule,
+                        "0 * * * *",
+                        half,
+                        &fixed(SCHEDULES),
+                        true,
+                        p,
+                    );
+                });
+                field(ui, half, "If the last run is still going", p, |ui| {
+                    choice(ui, &mut w.concurrency, CONCURRENCY, half, p);
+                });
+            });
+            if let Some((_, said)) = SCHEDULES.iter().find(|(s, _)| *s == w.schedule.trim()) {
+                note(ui, &format!("Runs {}", said.to_lowercase()), p);
+            }
+        }
+        if kind != FormKind::Deployment {
+            row(ui, |ui| {
+                field(ui, half, "When it fails", p, |ui| {
+                    choice(ui, &mut w.restart, RESTART, half, p)
+                });
+                field(ui, half, "Retries", p, |ui| {
+                    super::number_field(ui, &mut w.backoff, 0..=100, 0.1, half, p);
+                });
+            });
+        }
     }
-    if kind == FormKind::CronJob {
+    if t == "Resources" {
         row(ui, |ui| {
-            field(ui, half, "Schedule", p, |ui| {
+            field(ui, half, "CPU request", p, |ui| {
+                combo(ui, "cpu", &mut w.cpu, "e.g. 100m", half, &fixed(CPUS), true, p);
+            });
+            field(ui, half, "Memory request", p, |ui| {
+                combo(ui, "memory", &mut w.memory, "e.g. 128Mi", half, &fixed(MEMORY), true, p);
+            });
+        });
+        row(ui, |ui| {
+            field(ui, half, "CPU limit", p, |ui| {
+                combo(ui, "cpu-limit", &mut w.cpu_limit, "none", half, &fixed(CPUS), true, p);
+            });
+            field(ui, half, "Memory limit", p, |ui| {
                 combo(
                     ui,
-                    "schedule",
-                    &mut w.schedule,
-                    "0 * * * *",
+                    "memory-limit",
+                    &mut w.memory_limit,
+                    "none",
                     half,
-                    &fixed(SCHEDULES),
+                    &fixed(MEMORY),
                     true,
                     p,
                 );
             });
-            field(ui, half, "If the last run is still going", p, |ui| {
-                choice(ui, &mut w.concurrency, CONCURRENCY, half, p);
-            });
         });
-        if let Some((_, said)) = SCHEDULES.iter().find(|(s, _)| *s == w.schedule.trim()) {
-            note(ui, &format!("Runs {}", said.to_lowercase()), p);
-        }
-    }
-    if kind != FormKind::Deployment {
-        row(ui, |ui| {
-            field(ui, half, "When it fails", p, |ui| {
-                choice(ui, &mut w.restart, RESTART, half, p)
-            });
-            field(ui, half, "Retries", p, |ui| {
-                super::number_field(ui, &mut w.backoff, 0..=100, 0.1, half, p);
-            });
-        });
-    }
-
-    }
-    if t == "Resources" {
-    row(ui, |ui| {
-        field(ui, half, "CPU request", p, |ui| {
-            combo(ui, "cpu", &mut w.cpu, "e.g. 100m", half, &fixed(CPUS), true, p);
-        });
-        field(ui, half, "Memory request", p, |ui| {
-            combo(ui, "memory", &mut w.memory, "e.g. 128Mi", half, &fixed(MEMORY), true, p);
-        });
-    });
-    row(ui, |ui| {
-        field(ui, half, "CPU limit", p, |ui| {
-            combo(ui, "cpu-limit", &mut w.cpu_limit, "none", half, &fixed(CPUS), true, p);
-        });
-        field(ui, half, "Memory limit", p, |ui| {
-            combo(
-                ui,
-                "memory-limit",
-                &mut w.memory_limit,
-                "none",
-                half,
-                &fixed(MEMORY),
-                true,
-                p,
-            );
-        });
-    });
-
     }
     if t == "Environment" {
-    pair_rows(ui, "env", &mut w.env, ("NAME", "value"), &[], true, p);
-    let config_maps = h.config_maps.clone();
-    let secrets = h.secret_hints(|ty| ty == "Opaque");
-    let mut remove = None;
-    for (i, from) in w.env_from.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        pair_rows(ui, "env", &mut w.env, ("NAME", "value"), &[], true, p);
+        let config_maps = h.config_maps.clone();
+        let secrets = h.secret_hints(|ty| ty == "Opaque");
+        let mut remove = None;
+        for (i, from) in w.env_from.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                let source = if from.secret {
+                    "All keys of secret"
+                } else {
+                    "All keys of config map"
+                };
+                let lead = 150.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(lead, size::CONTROL),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(lead);
+                        ui.label(RichText::new(source).size(12.5).color(p.muted));
+                    },
+                );
+                let room = (ui.available_width() - size::CONTROL - space::S).max(80.0);
+                let hints = if from.secret { &secrets } else { &config_maps };
+                combo(ui, ("env-from", i), &mut from.name, "name", room, hints, false, p);
+                if super::icon_button(ui, Icon::Close, "Remove", p).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            w.env_from.remove(i);
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = space::S;
-            let source = if from.secret {
-                "All keys of secret"
-            } else {
-                "All keys of config map"
-            };
-            let lead = 150.0;
-            ui.allocate_ui_with_layout(
-                egui::vec2(lead, size::CONTROL),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(lead);
-                    ui.label(RichText::new(source).size(12.5).color(p.muted));
-                },
-            );
-            let room = (ui.available_width() - size::CONTROL - space::S).max(80.0);
-            let hints = if from.secret { &secrets } else { &config_maps };
-            combo(ui, ("env-from", i), &mut from.name, "name", room, hints, false, p);
-            if super::icon_button(ui, Icon::Close, "Remove", p).clicked() {
-                remove = Some(i);
+            if add_button(ui, "Add variable", p) {
+                w.env.push(Pair::default());
+            }
+            if add_button(ui, "Load a config map", p) {
+                w.env_from.push(EnvFrom::default());
+            }
+            if add_button(ui, "Load a secret", p) {
+                w.env_from.push(EnvFrom {
+                    secret: true,
+                    name: String::new(),
+                });
             }
         });
     }
-    if let Some(i) = remove {
-        w.env_from.remove(i);
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S;
-        if add_button(ui, "Add variable", p) {
-            w.env.push(Pair::default());
-        }
-        if add_button(ui, "Load a config map", p) {
-            w.env_from.push(EnvFrom::default());
-        }
-        if add_button(ui, "Load a secret", p) {
-            w.env_from.push(EnvFrom {
-                secret: true,
-                name: String::new(),
-            });
-        }
-    });
-
-    }
     if t == "Pod" {
-    let pull_secrets = h.secret_hints(|ty| ty == "kubernetes.io/dockerconfigjson" || ty == "kubernetes.io/dockercfg");
-    row(ui, |ui| {
-        field(ui, half, "Service account", p, |ui| {
-            combo(
-                ui,
-                "service-account",
-                &mut w.service_account,
-                "default",
-                half,
-                &h.service_accounts,
-                false,
-                p,
-            );
+        let pull_secrets =
+            h.secret_hints(|ty| ty == "kubernetes.io/dockerconfigjson" || ty == "kubernetes.io/dockercfg");
+        row(ui, |ui| {
+            field(ui, half, "Service account", p, |ui| {
+                combo(
+                    ui,
+                    "service-account",
+                    &mut w.service_account,
+                    "default",
+                    half,
+                    &h.service_accounts,
+                    false,
+                    p,
+                );
+            });
+            field(ui, half, "Image pull secret", p, |ui| {
+                combo(
+                    ui,
+                    "pull-secret",
+                    &mut w.pull_secret,
+                    "none",
+                    half,
+                    &pull_secrets,
+                    false,
+                    p,
+                );
+            });
         });
-        field(ui, half, "Image pull secret", p, |ui| {
-            combo(
-                ui,
-                "pull-secret",
-                &mut w.pull_secret,
-                "none",
-                half,
-                &pull_secrets,
-                false,
-                p,
-            );
-        });
-    });
-
     }
     if kind == FormKind::Deployment && t == "General" {
         ui.add_space(space::M);
@@ -1669,230 +1676,229 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: 
 fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let s = &mut d.service;
     if t == "Traffic" {
-    let workloads = h.workload_hints();
-    row(ui, |ui| {
-        field(ui, half, "Send to the pods of", p, |ui| {
-            let picked = combo(ui, "target", &mut s.target, "a workload", half, &workloads, false, p).picked;
-            if let Some(i) = picked {
-                use_workload(s, &h.workloads[i]);
-                if d.name.trim().is_empty() {
-                    d.name = h.workloads[i].name.clone();
+        let workloads = h.workload_hints();
+        row(ui, |ui| {
+            field(ui, half, "Send to the pods of", p, |ui| {
+                let picked = combo(ui, "target", &mut s.target, "a workload", half, &workloads, false, p).picked;
+                if let Some(i) = picked {
+                    use_workload(s, &h.workloads[i]);
+                    if d.name.trim().is_empty() {
+                        d.name = h.workloads[i].name.clone();
+                    }
                 }
-            }
+            });
+            field(ui, half, "Type", p, |ui| {
+                choice(ui, &mut s.kind, SERVICE_TYPES, half, p)
+            });
         });
-        field(ui, half, "Type", p, |ui| {
-            choice(ui, &mut s.kind, SERVICE_TYPES, half, p)
-        });
-    });
-    ui.add_space(space::XS);
-    caption(ui, "Selector", p);
-    pair_rows(ui, "selector", &mut s.selector, ("label", "value"), &[], true, p);
-    if add_button(ui, "Add label", p) {
-        s.selector.push(Pair::default());
-    }
-
+        ui.add_space(space::XS);
+        caption(ui, "Selector", p);
+        pair_rows(ui, "selector", &mut s.selector, ("label", "value"), &[], true, p);
+        if add_button(ui, "Add label", p) {
+            s.selector.push(Pair::default());
+        }
     }
     if t == "Ports" {
-    let target_ports = h
-        .workloads
-        .iter()
-        .find(|w| w.name == s.target.trim())
-        .map(|w| w.port_hints())
-        .unwrap_or_default();
-    let remove_width = size::CONTROL;
-    let column = ((width - remove_width - 3.0 * space::S) / 3.0).floor();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S;
-        for title in ["Name", "Port", "Sends to container port"] {
-            ui.allocate_ui_with_layout(egui::vec2(column, 16.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_width(column);
-                caption(ui, title, p);
-            });
-        }
-    });
-    let mut remove = None;
-    for (i, port_row) in s.ports.iter_mut().enumerate() {
+        let target_ports = h
+            .workloads
+            .iter()
+            .find(|w| w.name == s.target.trim())
+            .map(|w| w.port_hints())
+            .unwrap_or_default();
+        let remove_width = size::CONTROL;
+        let column = ((width - remove_width - 3.0 * space::S) / 3.0).floor();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S;
-            text(ui, ("port-name", i), &mut port_row.name, "http", column, true);
-            text(ui, ("port", i), &mut port_row.port, "80", column, true);
-            let hint = if port_row.port.trim().is_empty() {
-                "same as port"
-            } else {
-                port_row.port.trim()
-            };
-            combo(
-                ui,
-                ("target-port", i),
-                &mut port_row.target,
-                hint,
-                column,
-                &target_ports,
-                true,
-                p,
-            );
-            if super::icon_button(ui, Icon::Close, "Remove this port", p).clicked() {
-                remove = Some(i);
+            for title in ["Name", "Port", "Sends to container port"] {
+                ui.allocate_ui_with_layout(egui::vec2(column, 16.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_width(column);
+                    caption(ui, title, p);
+                });
             }
         });
-    }
-    if let Some(i) = remove {
-        s.ports.remove(i);
-    }
-    if add_button(ui, "Add port", p) {
-        s.ports.push(PortRow::default());
-    }
+        let mut remove = None;
+        for (i, port_row) in s.ports.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                text(ui, ("port-name", i), &mut port_row.name, "http", column, true);
+                text(ui, ("port", i), &mut port_row.port, "80", column, true);
+                let hint = if port_row.port.trim().is_empty() {
+                    "same as port"
+                } else {
+                    port_row.port.trim()
+                };
+                combo(
+                    ui,
+                    ("target-port", i),
+                    &mut port_row.target,
+                    hint,
+                    column,
+                    &target_ports,
+                    true,
+                    p,
+                );
+                if super::icon_button(ui, Icon::Close, "Remove this port", p).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            s.ports.remove(i);
+        }
+        if add_button(ui, "Add port", p) {
+            s.ports.push(PortRow::default());
+        }
     }
 }
 
 fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let i = &mut d.ingress;
     if t == "Route" {
-    row(ui, |ui| {
-        field(ui, half, "Host", p, |ui| {
-            text(ui, "host", &mut i.host, "any host, or app.example.com", half, true);
+        row(ui, |ui| {
+            field(ui, half, "Host", p, |ui| {
+                text(ui, "host", &mut i.host, "any host, or app.example.com", half, true);
+            });
+            let class_hint = match &h.default_ingress_class {
+                Some(name) => format!("cluster default ({name})"),
+                None => "cluster default".into(),
+            };
+            field(ui, half, "Ingress class", p, |ui| {
+                combo(
+                    ui,
+                    "ingress-class",
+                    &mut i.class,
+                    &class_hint,
+                    half,
+                    &h.ingress_classes,
+                    false,
+                    p,
+                );
+            });
         });
-        let class_hint = match &h.default_ingress_class {
-            Some(name) => format!("cluster default ({name})"),
-            None => "cluster default".into(),
-        };
-        field(ui, half, "Ingress class", p, |ui| {
+        row(ui, |ui| {
+            field(ui, half, "Path", p, |ui| text(ui, "path", &mut i.path, "/", half, true));
+            field(ui, half, "Path matches", p, |ui| {
+                choice(ui, &mut i.path_type, PATH_TYPES, half, p)
+            });
+        });
+        let services = h.service_hints();
+        let ports = h
+            .services
+            .iter()
+            .find(|s| s.name == i.service.trim())
+            .map(|s| s.port_hints())
+            .unwrap_or_default();
+        row(ui, |ui| {
+            field(ui, half, "Service", p, |ui| {
+                let picked = combo(ui, "backend", &mut i.service, "a service", half, &services, false, p).picked;
+                if let Some(n) = picked {
+                    use_service(i, &h.services[n]);
+                    if d.name.trim().is_empty() {
+                        d.name = h.services[n].name.clone();
+                    }
+                }
+            });
+            field(ui, half, "Service port", p, |ui| {
+                combo(ui, "backend-port", &mut i.port, "80", half, &ports, true, p);
+            });
+        });
+    }
+    if t == "TLS" {
+        let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
+        field(ui, width, "Certificate secret", p, |ui| {
             combo(
                 ui,
-                "ingress-class",
-                &mut i.class,
-                &class_hint,
-                half,
-                &h.ingress_classes,
+                "tls-secret",
+                &mut i.tls_secret,
+                "none: plain HTTP",
+                width,
+                &tls,
                 false,
                 p,
             );
         });
-    });
-    row(ui, |ui| {
-        field(ui, half, "Path", p, |ui| text(ui, "path", &mut i.path, "/", half, true));
-        field(ui, half, "Path matches", p, |ui| {
-            choice(ui, &mut i.path_type, PATH_TYPES, half, p)
-        });
-    });
-    let services = h.service_hints();
-    let ports = h
-        .services
-        .iter()
-        .find(|s| s.name == i.service.trim())
-        .map(|s| s.port_hints())
-        .unwrap_or_default();
-    row(ui, |ui| {
-        field(ui, half, "Service", p, |ui| {
-            let picked = combo(ui, "backend", &mut i.service, "a service", half, &services, false, p).picked;
-            if let Some(n) = picked {
-                use_service(i, &h.services[n]);
-                if d.name.trim().is_empty() {
-                    d.name = h.services[n].name.clone();
-                }
-            }
-        });
-        field(ui, half, "Service port", p, |ui| {
-            combo(ui, "backend-port", &mut i.port, "80", half, &ports, true, p);
-        });
-    });
-    }
-    if t == "TLS" {
-    let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
-    field(ui, width, "Certificate secret", p, |ui| {
-        combo(
-            ui,
-            "tls-secret",
-            &mut i.tls_secret,
-            "none: plain HTTP",
-            width,
-            &tls,
-            false,
-            p,
-        );
-    });
     }
 }
 
 fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
     let s = &mut d.secret;
     if t == "Contents" {
-    caption(ui, "Type", p);
-    let gap = space::S;
-    let card = ((width - gap) / 2.0).floor();
-    for pair in SecretType::ALL.chunks(2) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for ty in pair {
-                if type_card(ui, card, ty.label(), ty.blurb(), s.ty == *ty, p).clicked() {
-                    s.ty = *ty;
+        caption(ui, "Type", p);
+        let gap = space::S;
+        let card = ((width - gap) / 2.0).floor();
+        for pair in SecretType::ALL.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for ty in pair {
+                    if type_card(ui, card, ty.label(), ty.blurb(), s.ty == *ty, p).clicked() {
+                        s.ty = *ty;
+                    }
+                }
+            });
+            ui.add_space(gap - space::XS);
+        }
+        ui.add_space(space::S);
+        match s.ty {
+            SecretType::Opaque => {
+                data_rows(ui, "secret", &mut s.data, true, p);
+                if add_button(ui, "Add key", p) {
+                    s.data.push(Pair::default());
                 }
             }
-        });
-        ui.add_space(gap - space::XS);
-    }
-    ui.add_space(space::S);
-    match s.ty {
-        SecretType::Opaque => {
-            data_rows(ui, "secret", &mut s.data, true, p);
-            if add_button(ui, "Add key", p) {
-                s.data.push(Pair::default());
+            SecretType::Registry => {
+                row(ui, |ui| {
+                    field(ui, half, "Registry", p, |ui| {
+                        combo(
+                            ui,
+                            "registry",
+                            &mut s.server,
+                            "Docker Hub",
+                            half,
+                            &h.registries,
+                            true,
+                            p,
+                        );
+                    });
+                    field(ui, half, "Email", p, |ui| {
+                        text(ui, "email", &mut s.email, "optional", half, false)
+                    });
+                });
+                row(ui, |ui| {
+                    field(ui, half, "Username", p, |ui| {
+                        text(ui, "username", &mut s.username, "user", half, false)
+                    });
+                    field(ui, half, "Password or token", p, |ui| {
+                        ui.add(
+                            super::text_edit(&mut s.password, "password", half)
+                                .id_salt("password")
+                                .password(true),
+                        );
+                    });
+                });
+            }
+            SecretType::Tls => {
+                field(ui, width, "Certificate", p, |ui| {
+                    pem(ui, "cert", &mut s.cert, "-----BEGIN CERTIFICATE-----");
+                });
+                field(ui, width, "Private key", p, |ui| {
+                    pem(ui, "key", &mut s.key, "-----BEGIN PRIVATE KEY-----");
+                });
+            }
+            SecretType::BasicAuth => {
+                row(ui, |ui| {
+                    field(ui, half, "Username", p, |ui| {
+                        text(ui, "username", &mut s.username, "user", half, false)
+                    });
+                    field(ui, half, "Password", p, |ui| {
+                        ui.add(
+                            super::text_edit(&mut s.password, "password", half)
+                                .id_salt("password")
+                                .password(true),
+                        );
+                    });
+                });
             }
         }
-        SecretType::Registry => {
-            row(ui, |ui| {
-                field(ui, half, "Registry", p, |ui| {
-                    combo(
-                        ui,
-                        "registry",
-                        &mut s.server,
-                        "Docker Hub",
-                        half,
-                        &h.registries,
-                        true,
-                        p,
-                    );
-                });
-                field(ui, half, "Email", p, |ui| {
-                    text(ui, "email", &mut s.email, "optional", half, false)
-                });
-            });
-            row(ui, |ui| {
-                field(ui, half, "Username", p, |ui| {
-                    text(ui, "username", &mut s.username, "user", half, false)
-                });
-                field(ui, half, "Password or token", p, |ui| {
-                    ui.add(
-                        super::text_edit(&mut s.password, "password", half)
-                            .id_salt("password")
-                            .password(true),
-                    );
-                });
-            });
-        }
-        SecretType::Tls => {
-            field(ui, width, "Certificate", p, |ui| {
-                pem(ui, "cert", &mut s.cert, "-----BEGIN CERTIFICATE-----");
-            });
-            field(ui, width, "Private key", p, |ui| {
-                pem(ui, "key", &mut s.key, "-----BEGIN PRIVATE KEY-----");
-            });
-        }
-        SecretType::BasicAuth => {
-            row(ui, |ui| {
-                field(ui, half, "Username", p, |ui| {
-                    text(ui, "username", &mut s.username, "user", half, false)
-                });
-                field(ui, half, "Password", p, |ui| {
-                    ui.add(
-                        super::text_edit(&mut s.password, "password", half)
-                            .id_salt("password")
-                            .password(true),
-                    );
-                });
-            });
-        }
-    }
     }
 }
 
@@ -1966,7 +1972,7 @@ pub(super) fn note(ui: &mut egui::Ui, text: &str, p: &Palette) {
 }
 
 pub(super) fn add_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> bool {
-    ui.add(super::Button::new(label, p).small().icon(Icon::Plus)).clicked()
+    ui.add(super::Button::new(label, p).icon(Icon::Plus)).clicked()
 }
 
 pub(super) fn text(

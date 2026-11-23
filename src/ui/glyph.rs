@@ -452,7 +452,9 @@ pub fn provider(ui: &mut egui::Ui, provider: crate::ai::Provider, size: f32, col
     }
     let (name, svg, multicolor) = match provider {
         Provider::OpenAi => ("openai", include_str!("../../assets/brands/ai/openai.svg"), false),
-        Provider::Anthropic => ("anthropic", include_str!("../../assets/brands/ai/anthropic.svg"), false),
+        Provider::Anthropic | Provider::CustomClaude => {
+            ("anthropic", include_str!("../../assets/brands/ai/anthropic.svg"), false)
+        }
         Provider::Gemini => ("gemini", include_str!("../../assets/brands/ai/gemini-color.svg"), true),
         Provider::Xai => ("xai", include_str!("../../assets/brands/ai/xai.svg"), false),
         Provider::DeepSeek => (

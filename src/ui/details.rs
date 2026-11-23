@@ -12,11 +12,11 @@ use serde_json::Value;
 use super::{chips, kv, space};
 use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns;
-use crate::settings::Settings;
 use crate::k8s::conn::Connection;
 use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::refs::{self, Reference};
 use crate::k8s::util::{self, Health, arr_at, str_at, varr, vi64, vstr};
+use crate::settings::Settings;
 use crate::theme::Palette;
 use crate::theme::Weight as _;
 
@@ -223,7 +223,9 @@ pub fn closing_slides(ctx: &egui::Context) {
     let ids: Vec<egui::Id> = ctx.data(|d| d.get_temp(drawers_id())).unwrap_or_default();
     for id in ids {
         let snap_id = id.with("snap");
-        let Some(snap) = ctx.data(|d| d.get_temp::<Snapshot>(snap_id)) else { continue };
+        let Some(snap) = ctx.data(|d| d.get_temp::<Snapshot>(snap_id)) else {
+            continue;
+        };
         if snap.frame == frame {
             continue; // drawn this frame
         }
@@ -237,12 +239,8 @@ pub fn closing_slides(ctx: &egui::Context) {
             }
             ctx.data_mut(|d| d.insert_temp(ghosting_id, true));
         }
-        let t = ctx.animate_bool_with_time_and_easing(
-            id.with("out"),
-            true,
-            SLIDE_SECS,
-            egui::emath::easing::cubic_in_out,
-        );
+        let t =
+            ctx.animate_bool_with_time_and_easing(id.with("out"), true, SLIDE_SECS, egui::emath::easing::cubic_in_out);
         if t >= 1.0 {
             ctx.data_mut(|d| {
                 d.remove::<Snapshot>(snap_id);
@@ -1005,7 +1003,7 @@ fn istio_labels(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &P
                 let target = options.iter().find(|(l, _)| *l == chosen).map(|(_, t)| t.clone());
                 let changed = target.is_some() && target != current;
                 if ui
-                    .add_enabled(changed, super::Button::new("Apply", p).small())
+                    .add_enabled(changed, super::Button::new("Apply", p))
                     .on_disabled_hover_text("Already labelled this way")
                     .clicked()
                     && let Some(target) = target
@@ -1248,14 +1246,14 @@ fn container(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::small_button(ui, "Logs", p).clicked() {
+                    if ui.add(super::Button::new("Logs", p)).clicked() {
                         actions.push(Action::OpenLogs {
                             namespace: ns.into(),
                             pod: pod_name.into(),
                             container: Some(name.into()),
                         });
                     }
-                    if main && super::small_button(ui, "Shell", p).clicked() {
+                    if main && ui.add(super::Button::new("Shell", p)).clicked() {
                         actions.push(Action::OpenShell {
                             namespace: ns.into(),
                             pod: pod_name.into(),
@@ -1557,7 +1555,7 @@ fn forward_button(
             if link(ui, &url, p) {
                 actions.push(Action::OpenUrl(url));
             }
-            if super::small_button(ui, "Pause", p).clicked() {
+            if ui.add(super::Button::new("Pause", p)).clicked() {
                 actions.push(Action::PauseForward(
                     forwards[i].cluster_id.clone(),
                     forwards[i].local_port,
@@ -1565,7 +1563,7 @@ fn forward_button(
             }
         }
         None => {
-            if super::small_button(ui, "Forward…", p).clicked() {
+            if ui.add(super::Button::new("Forward…", p)).clicked() {
                 actions.push(Action::ForwardDialog {
                     target,
                     namespace: ns.into(),
@@ -2109,7 +2107,10 @@ fn secret_data(
     data_card(ui, p, items.into_iter(), None, |ui, key| {
         let id = format!("{scope}{key}");
         let shown = revealed.contains(&id);
-        if super::small_button(ui, if shown { "Hide" } else { "Show" }, p).clicked() {
+        if ui
+            .add(super::Button::new(if shown { "Hide" } else { "Show" }, p))
+            .clicked()
+        {
             if shown {
                 revealed.remove(&id);
             } else {

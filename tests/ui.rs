@@ -325,6 +325,13 @@ fn hotbar_button_opens_the_assistant() {
     h.get_by_label_contains("AI Assistant (").click();
     settle(&mut h);
     assert_eq!(page(&h), Page::Chat);
+    assert!(h.query_by_label("Set up AI Assistant").is_some());
+    for label in ["Chat history", "New chat", "Clear"] {
+        assert!(h.query_by_label(label).is_none(), "unexpected chat action {label}");
+    }
+    h.get_by_label("Open AI Preferences").click();
+    settle(&mut h);
+    assert!(matches!(h.state().screen, Screen::Preferences));
 }
 
 /// The hotbar's assistant button sits right above the command palette.
@@ -348,6 +355,9 @@ fn hotbar_assistant_sits_above_the_command_palette() {
 #[test]
 fn the_chat_header_buttons_sit_centered_beside_the_title() {
     let mut h = harness(1440.0, 900.0);
+    let mut connection = kaleido::ai::Connection::new(kaleido::ai::Provider::OpenAi);
+    connection.has_key = true;
+    h.state_mut().settings.ai_connections = Some(vec![connection]);
     go(&mut h, Page::Chat);
     let clear = h.get_by_label("Clear").rect();
     let history = h.get_by_label("Chat history").rect();
@@ -594,6 +604,71 @@ fn resource_usage_lists_what_the_app_holds() {
 }
 
 #[test]
+fn appearance_terminal_and_chat_apply_font_families_independently() {
+    use kaleido::theme;
+
+    let mut h = harness(1280.0, 800.0);
+    h.state_mut().screen = Screen::Preferences;
+    settle(&mut h);
+    for terminal in [false, true] {
+        if terminal {
+            open_prefs_section(&mut h, "Terminal");
+        }
+        let choices = theme::font_families(terminal);
+        let default = &choices[0];
+        let family = if terminal {
+            theme::terminal_font(13.0).family
+        } else {
+            egui::FontFamily::Proportional
+        };
+        let choice = &choices[1];
+        h.get_by_label(default).click();
+        settle(&mut h);
+        h.get_by(|node| node.placeholder() == Some("Search fonts…"))
+            .type_text(choice);
+        settle(&mut h);
+        h.get_by_label(choice).click();
+        settle(&mut h);
+        let settings = &h.state().settings;
+        assert_eq!(
+            if terminal {
+                &settings.terminal_font_family
+            } else {
+                &settings.ui_font_family
+            },
+            choice
+        );
+        let selected = if terminal { "Hack" } else { "ui-regular" };
+        h.ctx.fonts(|fonts| {
+            let families = &fonts.definitions().families;
+            assert_eq!(families[&family][0], selected);
+            assert_eq!(families[&egui::FontFamily::Monospace][0], "Hack");
+            if !terminal {
+                assert_eq!(families[&theme::terminal_font(13.0).family][0], "roboto-mono");
+            }
+        });
+    }
+
+    open_prefs_section(&mut h, "AI");
+    h.get_by_label("Use Appearance font").click();
+    settle(&mut h);
+    h.get_by_label("Open Sans").click();
+    settle(&mut h);
+    assert_eq!(h.state().settings.ai_chat_font_family.as_deref(), Some("Open Sans"));
+    assert_eq!(h.state().settings.ui_font_family, "Inter");
+    assert_eq!(h.state().settings.terminal_font_family, "Hack");
+    h.ctx.fonts(|fonts| {
+        let families = &fonts.definitions().families;
+        assert_eq!(families[&theme::chat_family()][0], "chat-regular");
+        assert_eq!(families[&egui::FontFamily::Proportional][0], "ui-regular");
+    });
+
+    h.state_mut().screen = Screen::Cluster(kaleido::demo::CLUSTER_ID.into());
+    go(&mut h, Page::Chat);
+    assert!(h.query_by_label("Set up AI Assistant").is_some());
+}
+
+#[test]
 fn the_display_scale_can_be_picked_or_typed() {
     let mut h = harness(1280.0, 800.0);
     // Appearance is the page Preferences opens on.
@@ -619,6 +694,41 @@ fn the_display_scale_can_be_picked_or_typed() {
         h.query_by_label("150%").is_some(),
         "the list should show the chosen scale"
     );
+}
+
+#[test]
+fn ai_add_connection_requires_testing_before_creating() {
+    let mut h = harness(1280.0, 800.0);
+    open_prefs_section(&mut h, "AI");
+
+    assert!(h.query_by_label("Create connection").is_none());
+    h.get_by_label("Add connection").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Add AI connection").is_some());
+    assert!(h.get_by_label("Test").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Chat model").is_none());
+    h.get_all_by_role(Role::ComboBox)
+        .find(|node| node.accesskit_node().value().as_deref() == Some("OpenAI"))
+        .expect("provider selector")
+        .click();
+    settle(&mut h);
+    for label in [
+        "Custom endpoints",
+        "Custom OpenAI-compatible",
+        "Custom Claude-compatible",
+        "Hosted providers",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "missing {label}");
+    }
+    h.get_by_label("Anthropic").click();
+    settle(&mut h);
+    assert!(h.get_by_label("Create connection").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Default model").is_none());
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+
+    assert!(h.state().settings.ai_connections().is_empty());
+    assert!(h.query_by_label("Create connection").is_none());
 }
 
 #[test]

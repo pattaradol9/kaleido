@@ -91,7 +91,10 @@ pub fn platform(version: &str, provider_id: &str, labels: &BTreeMap<String, Stri
     if let Some((_, name)) = known.iter().find(|(suffix, _)| v.contains(suffix)) {
         return (*name).into();
     }
-    if labels.get("node.kubernetes.io/instance-type").is_some_and(|t| t == "k3s") {
+    if labels
+        .get("node.kubernetes.io/instance-type")
+        .is_some_and(|t| t == "k3s")
+    {
         return "k3s".into();
     }
     match provider_id.split("://").next().unwrap_or("") {
@@ -108,10 +111,10 @@ impl Env {
     pub fn detect(conn: &Connection) -> Self {
         let nodes = items(conn, "Node");
         let first = nodes.first();
-        let provider = first.map(|n| util::str_at(n, "/spec/providerID").to_string()).unwrap_or_default();
-        let labels = first
-            .and_then(|n| n.metadata.labels.clone())
+        let provider = first
+            .map(|n| util::str_at(n, "/spec/providerID").to_string())
             .unwrap_or_default();
+        let labels = first.and_then(|n| n.metadata.labels.clone()).unwrap_or_default();
         let version = conn.server_version.clone();
         let platform = platform(&version, &provider, &labels);
 
@@ -171,7 +174,10 @@ impl Env {
 
     /// How a namespace's pods join the mesh, read from its labels.
     pub fn dataplane(conn: &Connection, namespace: &str) -> Dataplane {
-        let Some(ns) = items(conn, "Namespace").into_iter().find(|n| util::name(n) == namespace) else {
+        let Some(ns) = items(conn, "Namespace")
+            .into_iter()
+            .find(|n| util::name(n) == namespace)
+        else {
             return Dataplane::None;
         };
         let labels = ns.metadata.labels.clone().unwrap_or_default();
@@ -424,14 +430,24 @@ impl State {
     fn config_map(&self) -> Draft {
         let mut d = self.draft(FormKind::ConfigMap);
         d.name = format!("{}-config", self.name.trim());
-        d.config = self.config.iter().filter(|p| !p.key.trim().is_empty()).cloned().collect();
+        d.config = self
+            .config
+            .iter()
+            .filter(|p| !p.key.trim().is_empty())
+            .cloned()
+            .collect();
         d
     }
 
     fn secret_draft(&self) -> Draft {
         let mut d = self.draft(FormKind::Secret);
         d.name = format!("{}-secret", self.name.trim());
-        d.secret.data = self.secret.iter().filter(|p| !p.key.trim().is_empty()).cloned().collect();
+        d.secret.data = self
+            .secret
+            .iter()
+            .filter(|p| !p.key.trim().is_empty())
+            .cloned()
+            .collect();
         d
     }
 
@@ -504,7 +520,11 @@ impl State {
         docs.push(Doc {
             kind: "Service",
             name: name.into(),
-            why: format!("Port {} to the pods' port {}", self.service_port.trim(), self.port.trim()),
+            why: format!(
+                "Port {} to the pods' port {}",
+                self.service_port.trim(),
+                self.port.trim()
+            ),
             yaml: first(self.service()),
         });
         if self.pdb_on(env) {
@@ -524,17 +544,16 @@ impl State {
             });
         }
         if self.hpa_on(env) {
-            let target = Map::new().set("type", "Utilization").set("averageUtilization", self.hpa_cpu);
+            let target = Map::new()
+                .set("type", "Utilization")
+                .set("averageUtilization", self.hpa_cpu);
             let metric = Map::new()
                 .set("type", "Resource")
                 .set("resource", Map::new().set("name", "cpu").set("target", target));
             docs.push(Doc {
                 kind: "HorizontalPodAutoscaler",
                 name: name.into(),
-                why: format!(
-                    "{} to {} pods at {}% CPU",
-                    self.hpa_min, self.hpa_max, self.hpa_cpu
-                ),
+                why: format!("{} to {} pods at {}% CPU", self.hpa_min, self.hpa_max, self.hpa_cpu),
                 yaml: Map::new()
                     .set("apiVersion", "autoscaling/v2")
                     .set("kind", "HorizontalPodAutoscaler")
@@ -559,16 +578,14 @@ impl State {
         let exposure = self.exposure(env, hints);
         if env.mesh() {
             if self.destination_rule && !env.destination_rule.is_empty() {
-                let policy = Map::new()
-                    .set("tls", Map::new().set("mode", "ISTIO_MUTUAL"))
-                    .set(
-                        "outlierDetection",
-                        Map::new()
-                            .set("consecutive5xxErrors", 5)
-                            .set("interval", "30s")
-                            .set("baseEjectionTime", "30s")
-                            .set("maxEjectionPercent", 50),
-                    );
+                let policy = Map::new().set("tls", Map::new().set("mode", "ISTIO_MUTUAL")).set(
+                    "outlierDetection",
+                    Map::new()
+                        .set("consecutive5xxErrors", 5)
+                        .set("interval", "30s")
+                        .set("baseEjectionTime", "30s")
+                        .set("maxEjectionPercent", 50),
+                );
                 docs.push(Doc {
                     kind: "DestinationRule",
                     name: name.into(),
@@ -577,10 +594,7 @@ impl State {
                         .set("apiVersion", env.destination_rule.as_str())
                         .set("kind", "DestinationRule")
                         .set("metadata", meta(name, ns))
-                        .set(
-                            "spec",
-                            Map::new().set("host", name).set("trafficPolicy", policy),
-                        )
+                        .set("spec", Map::new().set("host", name).set("trafficPolicy", policy))
                         .into(),
                 });
             }
@@ -618,10 +632,7 @@ impl State {
                     "port",
                     Map::new().set("number", self.service_port.trim().parse::<i64>().unwrap_or(80)),
                 );
-                route = route.set(
-                    "route",
-                    vec![Yaml::from(Map::new().set("destination", destination))],
-                );
+                route = route.set("route", vec![Yaml::from(Map::new().set("destination", destination))]);
                 if self.traffic_policy {
                     route = route.set("timeout", "30s").set(
                         "retries",
@@ -886,8 +897,10 @@ fn header(ui: &mut egui::Ui, env: &Env, p: &Palette) -> bool {
     });
     ui.add_space(space::XS);
     ui.label(
-        RichText::new("Answer a few questions. The wizard adds what this cluster needs to run the app and reach it from outside.")
-            .color(p.muted),
+        RichText::new(
+            "Answer a few questions. The wizard adds what this cluster needs to run the app and reach it from outside.",
+        )
+        .color(p.muted),
     );
     ui.add_space(space::M);
     ui.horizontal_wrapped(|ui| {
@@ -896,10 +909,20 @@ fn header(ui: &mut egui::Ui, env: &Env, p: &Palette) -> bool {
             chip(ui, "Reading the cluster…", false, p);
             return;
         }
-        chip(ui, &format!("Kubernetes {}", env.version.split('+').next().unwrap_or(&env.version)), true, p);
+        chip(
+            ui,
+            &format!("Kubernetes {}", env.version.split('+').next().unwrap_or(&env.version)),
+            true,
+            p,
+        );
         chip(ui, &env.platform, true, p);
         if env.nodes > 0 {
-            chip(ui, &format!("{} node{}", env.nodes, if env.nodes == 1 { "" } else { "s" }), true, p);
+            chip(
+                ui,
+                &format!("{} node{}", env.nodes, if env.nodes == 1 { "" } else { "s" }),
+                true,
+                p,
+            );
         }
         match &env.istio {
             Some(i) if i.version.is_empty() => chip(ui, "Istio", true, p),
@@ -907,7 +930,16 @@ fn header(ui: &mut egui::Ui, env: &Env, p: &Palette) -> bool {
             None => chip(ui, "No service mesh", false, p),
         }
         if !env.gateways.is_empty() {
-            chip(ui, &format!("{} gateway{}", env.gateways.len(), if env.gateways.len() == 1 { "" } else { "s" }), true, p);
+            chip(
+                ui,
+                &format!(
+                    "{} gateway{}",
+                    env.gateways.len(),
+                    if env.gateways.len() == 1 { "" } else { "s" }
+                ),
+                true,
+                p,
+            );
         }
         chip(ui, if env.metrics { "Metrics" } else { "No metrics" }, env.metrics, p);
         if !env.issuers.is_empty() {
@@ -934,8 +966,7 @@ fn chip(ui: &mut egui::Ui, label: &str, on: bool, p: &Palette) {
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
     );
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
 }
 
 fn stepper_list(ui: &mut egui::Ui, w: &mut AppWizard, steps: &[Step], p: &Palette) {
@@ -944,13 +975,20 @@ fn stepper_list(ui: &mut egui::Ui, w: &mut AppWizard, steps: &[Step], p: &Palett
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
         let selected = *step == w.step;
         if selected {
-            ui.painter().rect_filled(rect, radius::M, p.tint(p.accent, p.panel, 0.12));
+            ui.painter()
+                .rect_filled(rect, radius::M, p.tint(p.accent, p.panel, 0.12));
         } else if response.hovered() {
             ui.painter().rect_filled(rect, radius::M, p.hover());
         }
         let centre = egui::pos2(rect.left() + 17.0, rect.center().y);
         let done = i < current;
-        let color = if selected { p.accent } else if done { p.ok } else { p.muted };
+        let color = if selected {
+            p.accent
+        } else if done {
+            p.ok
+        } else {
+            p.muted
+        };
         ui.painter().circle_stroke(centre, 9.0, Stroke::new(1.2, color));
         if done {
             Icon::Check.paint(ui.painter(), centre, 11.0, color);
@@ -1013,7 +1051,16 @@ fn workload(ui: &mut egui::Ui, s: &mut State, h: &Hints, focus: &mut bool, width
         });
     });
     field(ui, width, "Image", p, |ui| {
-        combo(ui, "w-image", &mut s.image, "e.g. ghcr.io/acme/web:1.4.2", width, &h.images, true, p);
+        combo(
+            ui,
+            "w-image",
+            &mut s.image,
+            "e.g. ghcr.io/acme/web:1.4.2",
+            width,
+            &h.images,
+            true,
+            p,
+        );
     });
     row(ui, |ui| {
         field(ui, half, "Port the app listens on", p, |ui| {
@@ -1024,27 +1071,71 @@ fn workload(ui: &mut egui::Ui, s: &mut State, h: &Hints, focus: &mut bool, width
         });
     });
     if s.replicas < 2 {
-        note(ui, "One replica means downtime whenever the pod restarts or its node drains. Two is the usual floor.", p);
+        note(
+            ui,
+            "One replica means downtime whenever the pod restarts or its node drains. Two is the usual floor.",
+            p,
+        );
     }
     ui.add_space(space::S);
     caption(ui, "Resources", p);
     row(ui, |ui| {
         field(ui, half, "CPU request", p, |ui| {
-            combo(ui, "w-cpu", &mut s.cpu, "e.g. 100m", half, &fixed(create::CPUS), true, p);
+            combo(
+                ui,
+                "w-cpu",
+                &mut s.cpu,
+                "e.g. 100m",
+                half,
+                &fixed(create::CPUS),
+                true,
+                p,
+            );
         });
         field(ui, half, "Memory request", p, |ui| {
-            combo(ui, "w-mem", &mut s.memory, "e.g. 128Mi", half, &fixed(create::MEMORY), true, p);
+            combo(
+                ui,
+                "w-mem",
+                &mut s.memory,
+                "e.g. 128Mi",
+                half,
+                &fixed(create::MEMORY),
+                true,
+                p,
+            );
         });
     });
     row(ui, |ui| {
         field(ui, half, "CPU limit", p, |ui| {
-            combo(ui, "w-cpu-limit", &mut s.cpu_limit, "none", half, &fixed(create::CPUS), true, p);
+            combo(
+                ui,
+                "w-cpu-limit",
+                &mut s.cpu_limit,
+                "none",
+                half,
+                &fixed(create::CPUS),
+                true,
+                p,
+            );
         });
         field(ui, half, "Memory limit", p, |ui| {
-            combo(ui, "w-mem-limit", &mut s.memory_limit, "none", half, &fixed(create::MEMORY), true, p);
+            combo(
+                ui,
+                "w-mem-limit",
+                &mut s.memory_limit,
+                "none",
+                half,
+                &fixed(create::MEMORY),
+                true,
+                p,
+            );
         });
     });
-    note(ui, "Requests reserve capacity and drive autoscaling. A memory limit stops a leak from taking the node; a CPU limit mostly just throttles, so it is left off.", p);
+    note(
+        ui,
+        "Requests reserve capacity and drive autoscaling. A memory limit stops a leak from taking the node; a CPU limit mostly just throttles, so it is left off.",
+        p,
+    );
     ui.add_space(space::S);
     super::checkbox(ui, &mut s.probes, "Health probes", p);
     if s.probes {
@@ -1053,11 +1144,20 @@ fn workload(ui: &mut egui::Ui, s: &mut State, h: &Hints, focus: &mut bool, width
         });
     }
     super::checkbox(ui, &mut s.harden, "Harden the pod", p);
-    note(ui, "Runs as non-root with no privilege escalation, drops every capability, and rolls out a new pod before removing an old one. Images that need root, like stock nginx, won't start; turn it off for those.", p);
+    note(
+        ui,
+        "Runs as non-root with no privilege escalation, drops every capability, and rolls out a new pod before removing an old one. Images that need root, like stock nginx, won't start; turn it off for those.",
+        p,
+    );
 }
 
 fn config(ui: &mut egui::Ui, s: &mut State, _h: &Hints, _width: f32, p: &Palette) {
-    ui.label(RichText::new("Environment variables").size(13.0).semibold().color(p.text));
+    ui.label(
+        RichText::new("Environment variables")
+            .size(13.0)
+            .semibold()
+            .color(p.text),
+    );
     pair_rows(ui, "w-env", &mut s.env, ("NAME", "value"), &[], true, p);
     if add_button(ui, "Add variable", p) {
         s.env.push(Pair::default());
@@ -1065,7 +1165,11 @@ fn config(ui: &mut egui::Ui, s: &mut State, _h: &Hints, _width: f32, p: &Palette
     ui.add_space(space::L);
     super::checkbox(ui, &mut s.config_on, "Keep settings in a config map", p);
     if s.config_on {
-        note(ui, &format!("{}-config, loaded into the container's environment.", name_or(s)), p);
+        note(
+            ui,
+            &format!("{}-config, loaded into the container's environment.", name_or(s)),
+            p,
+        );
         data_rows(ui, "w-config", &mut s.config, false, p);
         if add_button(ui, "Add key", p) {
             s.config.push(Pair::default());
@@ -1074,7 +1178,14 @@ fn config(ui: &mut egui::Ui, s: &mut State, _h: &Hints, _width: f32, p: &Palette
     ui.add_space(space::L);
     super::checkbox(ui, &mut s.secret_on, "The app has secret values", p);
     if s.secret_on {
-        note(ui, &format!("{}-secret, loaded the same way. Secrets are only base64 in the cluster; restrict who can read them.", name_or(s)), p);
+        note(
+            ui,
+            &format!(
+                "{}-secret, loaded the same way. Secrets are only base64 in the cluster; restrict who can read them.",
+                name_or(s)
+            ),
+            p,
+        );
         data_rows(ui, "w-secret", &mut s.secret, true, p);
         if add_button(ui, "Add key", p) {
             s.secret.push(Pair::default());
@@ -1083,19 +1194,36 @@ fn config(ui: &mut egui::Ui, s: &mut State, _h: &Hints, _width: f32, p: &Palette
 }
 
 fn name_or(s: &State) -> String {
-    if s.name.trim().is_empty() { "<name>".into() } else { s.name.trim().to_string() }
+    if s.name.trim().is_empty() {
+        "<name>".into()
+    } else {
+        s.name.trim().to_string()
+    }
 }
 
 fn service(ui: &mut egui::Ui, s: &mut State, half: f32, p: &Palette) {
     row(ui, |ui| {
         field(ui, half, "Service port", p, |ui| {
-            combo(ui, "w-svc-port", &mut s.service_port, "80", half, &fixed(create::PORTS), true, p);
+            combo(
+                ui,
+                "w-svc-port",
+                &mut s.service_port,
+                "80",
+                half,
+                &fixed(create::PORTS),
+                true,
+                p,
+            );
         });
         field(ui, half, "Sends to the pods' port", p, |ui| {
             ui.add_enabled(false, super::text_edit(&mut s.port.clone(), "", half));
         });
     });
-    note(ui, "A ClusterIP Service: reachable inside the cluster only. Public access is the last step. The port is named http, which is how Istio knows to treat it as HTTP.", p);
+    note(
+        ui,
+        "A ClusterIP Service: reachable inside the cluster only. Public access is the last step. The port is named http, which is how Istio knows to treat it as HTTP.",
+        p,
+    );
 }
 
 fn scaling(ui: &mut egui::Ui, s: &mut State, env: &Env, half: f32, p: &Palette) {
@@ -1109,7 +1237,11 @@ fn scaling(ui: &mut egui::Ui, s: &mut State, env: &Env, half: f32, p: &Palette) 
     if !env.hpa {
         note(ui, "This cluster doesn't serve the autoscaling API.", p);
     } else if !env.metrics {
-        note(ui, "There is no metrics API (metrics-server), so an autoscaler would have nothing to read.", p);
+        note(
+            ui,
+            "There is no metrics API (metrics-server), so an autoscaler would have nothing to read.",
+            p,
+        );
     } else if hpa {
         row(ui, |ui| {
             field(ui, half, "Fewest pods", p, |ui| {
@@ -1130,13 +1262,25 @@ fn scaling(ui: &mut egui::Ui, s: &mut State, env: &Env, half: f32, p: &Palette) 
             s.pdb = Some(pdb);
         }
     });
-    note(ui, "A disruption budget lets a drain or upgrade take down one pod at a time. With a single replica it would block drains, so it is off by default then.", p);
+    note(
+        ui,
+        "A disruption budget lets a drain or upgrade take down one pod at a time. With a single replica it would block drains, so it is off by default then.",
+        p,
+    );
 }
 
 fn mesh(ui: &mut egui::Ui, s: &mut State, env: &Env, dataplane: Dataplane, p: &Palette) {
     match dataplane {
-        Dataplane::Sidecar => note(ui, &format!("✓ {} is in the mesh: its pods get a sidecar.", s.namespace.trim()), p),
-        Dataplane::Ambient => note(ui, &format!("✓ {} runs in ambient mode: no sidecar needed.", s.namespace.trim()), p),
+        Dataplane::Sidecar => note(
+            ui,
+            &format!("✓ {} is in the mesh: its pods get a sidecar.", s.namespace.trim()),
+            p,
+        ),
+        Dataplane::Ambient => note(
+            ui,
+            &format!("✓ {} runs in ambient mode: no sidecar needed.", s.namespace.trim()),
+            p,
+        ),
         Dataplane::None => {
             ui.label(
                 RichText::new(format!(
@@ -1151,14 +1295,26 @@ fn mesh(ui: &mut egui::Ui, s: &mut State, env: &Env, dataplane: Dataplane, p: &P
     ui.add_space(space::S);
     if !env.destination_rule.is_empty() {
         super::checkbox(ui, &mut s.destination_rule, "Mutual TLS and outlier detection", p);
-        note(ui, "A DestinationRule: callers encrypt traffic to the app, and a pod returning repeated 5xx is set aside for 30s.", p);
+        note(
+            ui,
+            "A DestinationRule: callers encrypt traffic to the app, and a pod returning repeated 5xx is set aside for 30s.",
+            p,
+        );
     }
     if !env.peer_authentication.is_empty() {
         super::checkbox(ui, &mut s.peer_auth, "Accept only mutual TLS", p);
-        note(ui, "A PeerAuthentication for this app's pods. Off by default: callers outside the mesh, like a plain Ingress, would be refused.", p);
+        note(
+            ui,
+            "A PeerAuthentication for this app's pods. Off by default: callers outside the mesh, like a plain Ingress, would be refused.",
+            p,
+        );
     }
     super::checkbox(ui, &mut s.traffic_policy, "Timeouts and retries", p);
-    note(ui, "A VirtualService with a 30s timeout and 3 retries on 5xx, reset and connection failures.", p);
+    note(
+        ui,
+        "A VirtualService with a 30s timeout and 3 retries on 5xx, reset and connection failures.",
+        p,
+    );
 }
 
 fn expose(ui: &mut egui::Ui, s: &mut State, env: &Env, h: &Hints, width: f32, half: f32, p: &Palette) {
@@ -1183,7 +1339,11 @@ fn expose(ui: &mut egui::Ui, s: &mut State, env: &Env, h: &Hints, width: f32, ha
         ui.add_space(space::XS);
     }
     if options.len() == 1 {
-        note(ui, "The cluster has no ingress class and no Istio gateway to route through. Install an ingress controller, or create a Gateway, and come back.", p);
+        note(
+            ui,
+            "The cluster has no ingress class and no Istio gateway to route through. Install an ingress controller, or create a Gateway, and come back.",
+            p,
+        );
     }
     if current == Expose::Internal {
         return;
@@ -1194,7 +1354,13 @@ fn expose(ui: &mut egui::Ui, s: &mut State, env: &Env, h: &Hints, width: f32, ha
             env.gateways
                 .iter()
                 .find(|g| g.reference == s.gateway(env))
-                .map(|g| g.hosts.iter().filter(|h| *h != "*").map(|h| Hint::new(h, "gateway host")).collect())
+                .map(|g| {
+                    g.hosts
+                        .iter()
+                        .filter(|h| *h != "*")
+                        .map(|h| Hint::new(h, "gateway host"))
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -1202,27 +1368,55 @@ fn expose(ui: &mut egui::Ui, s: &mut State, env: &Env, h: &Hints, width: f32, ha
         field(ui, half, "Host", p, |ui| {
             combo(ui, "w-host", &mut s.host, "app.example.com", half, &hosts, true, p);
         });
-        field(ui, half, "Path prefix", p, |ui| text(ui, "w-path", &mut s.path, "/", half, true));
+        field(ui, half, "Path prefix", p, |ui| {
+            text(ui, "w-path", &mut s.path, "/", half, true)
+        });
     });
     if current == Expose::Gateway {
         let gateway = s.gateway(env).to_string();
         let options: Vec<(String, String)> = env
             .gateways
             .iter()
-            .map(|g| (g.reference.clone(), format!("{}{}", g.reference, if g.tls { "  (HTTPS)" } else { "" })))
+            .map(|g| {
+                (
+                    g.reference.clone(),
+                    format!("{}{}", g.reference, if g.tls { "  (HTTPS)" } else { "" }),
+                )
+            })
             .collect();
         let view: Vec<(&str, &str)> = options.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let mut picked = gateway;
         field(ui, width, "Gateway", p, |ui| choice(ui, &mut picked, &view, width, p));
         s.gateway = picked;
-        if env.gateways.iter().find(|g| g.reference == s.gateway(env)).is_some_and(|g| !g.tls) {
-            note(ui, "This gateway has no HTTPS server, so the app would be served over plain HTTP.", p);
+        if env
+            .gateways
+            .iter()
+            .find(|g| g.reference == s.gateway(env))
+            .is_some_and(|g| !g.tls)
+        {
+            note(
+                ui,
+                "This gateway has no HTTPS server, so the app would be served over plain HTTP.",
+                p,
+            );
         }
     } else {
-        let class_hint = h.default_ingress_class.clone().unwrap_or_else(|| "ingress class".into());
+        let class_hint = h
+            .default_ingress_class
+            .clone()
+            .unwrap_or_else(|| "ingress class".into());
         field(ui, width, "Ingress class", p, |ui| {
             let mut class = s.class(h).to_string();
-            combo(ui, "w-class", &mut class, &class_hint, width, &h.ingress_classes, false, p);
+            combo(
+                ui,
+                "w-class",
+                &mut class,
+                &class_hint,
+                width,
+                &h.ingress_classes,
+                false,
+                p,
+            );
             s.class = class;
         });
         ui.add_space(space::S);
@@ -1230,13 +1424,28 @@ fn expose(ui: &mut egui::Ui, s: &mut State, env: &Env, h: &Hints, width: f32, ha
         if env.issuers.is_empty() {
             let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
             field(ui, width, "Certificate secret", p, |ui| {
-                combo(ui, "w-tls", &mut s.tls_secret, "none: plain HTTP", width, &tls, false, p);
+                combo(
+                    ui,
+                    "w-tls",
+                    &mut s.tls_secret,
+                    "none: plain HTTP",
+                    width,
+                    &tls,
+                    false,
+                    p,
+                );
             });
         } else {
             let mut options: Vec<(String, String)> = vec![(String::new(), "No certificate: plain HTTP".into())];
-            options.extend(env.issuers.iter().map(|i| (i.clone(), format!("Issue one with cert-manager ({i})"))));
+            options.extend(
+                env.issuers
+                    .iter()
+                    .map(|i| (i.clone(), format!("Issue one with cert-manager ({i})"))),
+            );
             let view: Vec<(&str, &str)> = options.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-            field(ui, width, "Certificate", p, |ui| choice(ui, &mut s.issuer, &view, width, p));
+            field(ui, width, "Certificate", p, |ui| {
+                choice(ui, &mut s.issuer, &view, width, p)
+            });
             if !s.issuer.is_empty() {
                 note(ui, &format!("cert-manager stores it in {}.", s.tls_name()), p);
             }
@@ -1274,7 +1483,14 @@ fn review(ui: &mut egui::Ui, s: &State, env: &Env, h: &Hints, p: &Palette) {
     }
 }
 
-fn footer(ui: &mut egui::Ui, w: &mut AppWizard, conn: &Arc<Connection>, steps: &[Step], manifest: &str, p: &Palette) -> bool {
+fn footer(
+    ui: &mut egui::Ui,
+    w: &mut AppWizard,
+    conn: &Arc<Connection>,
+    steps: &[Step],
+    manifest: &str,
+    p: &Palette,
+) -> bool {
     let problems = w.state.problems(&w.env, &w.hints);
     let at = steps.iter().position(|s| *s == w.step).unwrap_or(0);
     let last = at + 1 == steps.len();
@@ -1343,7 +1559,9 @@ mod tests {
             metrics: true,
             hpa: true,
             pdb: true,
-            istio: Some(IstioEnv { version: "1.31.3".into() }),
+            istio: Some(IstioEnv {
+                version: "1.31.3".into(),
+            }),
             gateways: vec![GatewayInfo {
                 reference: "istio-system/public".into(),
                 hosts: vec!["*".into()],
@@ -1363,9 +1581,15 @@ mod tests {
             image: "ghcr.io/acme/web:1.0".into(),
             host: "web.example.com".into(),
             config_on: true,
-            config: vec![Pair { key: "LOG".into(), value: "info".into() }],
+            config: vec![Pair {
+                key: "LOG".into(),
+                value: "info".into(),
+            }],
             secret_on: true,
-            secret: vec![Pair { key: "TOKEN".into(), value: "x".into() }],
+            secret: vec![Pair {
+                key: "TOKEN".into(),
+                value: "x".into(),
+            }],
             ..State::default()
         }
     }
@@ -1377,18 +1601,39 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                "ConfigMap", "Secret", "Deployment", "Service", "PodDisruptionBudget",
-                "HorizontalPodAutoscaler", "DestinationRule", "VirtualService"
+                "ConfigMap",
+                "Secret",
+                "Deployment",
+                "Service",
+                "PodDisruptionBudget",
+                "HorizontalPodAutoscaler",
+                "DestinationRule",
+                "VirtualService"
             ]
         );
-        assert!(state().problems(&env, &hints).is_empty(), "{:?}", state().problems(&env, &hints));
+        assert!(
+            state().problems(&env, &hints).is_empty(),
+            "{:?}",
+            state().problems(&env, &hints)
+        );
     }
 
     #[test]
     fn without_a_mesh_or_ingress_class_the_app_stays_inside() {
-        let env = Env { hpa: true, pdb: true, ..Env::default() };
-        let kinds: Vec<_> = state().documents(&env, &Hints::default()).iter().map(|d| d.kind).collect();
-        assert_eq!(kinds, ["ConfigMap", "Secret", "Deployment", "Service", "PodDisruptionBudget"]);
+        let env = Env {
+            hpa: true,
+            pdb: true,
+            ..Env::default()
+        };
+        let kinds: Vec<_> = state()
+            .documents(&env, &Hints::default())
+            .iter()
+            .map(|d| d.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            ["ConfigMap", "Secret", "Deployment", "Service", "PodDisruptionBudget"]
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub struct TermView {
 }
 
 pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palette: &Palette, font_size: f32) {
-    let font = FontId::monospace(font_size);
+    let font = crate::theme::terminal_font(font_size);
     let (char_w, row_h) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
 
     let available = ui.available_size();

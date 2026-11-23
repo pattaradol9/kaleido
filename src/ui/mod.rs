@@ -17,9 +17,9 @@ pub mod istio_dashboard;
 pub mod list;
 pub mod network;
 pub mod overview;
-pub mod probes;
 pub mod palette;
 pub mod prefs;
+pub mod probes;
 pub mod service_map;
 pub mod terminal;
 pub mod titlebar;
@@ -36,6 +36,9 @@ use crate::theme::Weight as _;
 
 /// Spacing scale in logical points. Margins, gaps and padding all come from this scale, so
 /// screens line up with each other; avoid one-off numbers.
+#[cfg(test)]
+mod design_rules;
+
 pub mod space {
     /// Hairline gaps between tightly stacked lines.
     pub const XXS: f32 = 2.0;
@@ -854,12 +857,11 @@ pub enum Variant {
 /// corner radius and hover, press and disabled states. egui's own button drops its hover state
 /// as soon as it is given a fill, which every styled button needs.
 ///
-/// Normal buttons are [`size::CONTROL`] tall, for toolbars, forms and dialogs; [`Button::small`]
-/// ones are [`size::CONTROL_S`], for actions inside rows and cards.
+/// Every button is [`size::CONTROL`] tall, in toolbars, forms, dialogs, rows and cards alike.
+/// There is deliberately no smaller variant: see `docs/design.md`.
 pub struct Button<'p> {
     label: String,
     variant: Variant,
-    small: bool,
     min_width: f32,
     chevron: bool,
     icon: Option<Icon>,
@@ -872,7 +874,6 @@ impl<'p> Button<'p> {
         Self {
             label: label.into(),
             variant: Variant::Secondary,
-            small: false,
             min_width: 0.0,
             chevron: false,
             icon: None,
@@ -903,11 +904,6 @@ impl<'p> Button<'p> {
         self
     }
 
-    pub fn small(mut self) -> Self {
-        self.small = true;
-        self
-    }
-
     pub fn min_width(mut self, width: f32) -> Self {
         self.min_width = width;
         self
@@ -923,15 +919,7 @@ impl<'p> Button<'p> {
 impl egui::Widget for Button<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let p = self.p;
-        let (height, pad, font) = if self.small {
-            (
-                size::CONTROL_S,
-                space::M,
-                egui::FontId::new(12.5, crate::theme::medium()),
-            )
-        } else {
-            (size::CONTROL, space::M, egui::FontId::new(13.0, crate::theme::medium()))
-        };
+        let (height, pad, font) = (size::CONTROL, space::M, egui::FontId::new(13.0, crate::theme::medium()));
         let (base, border, text) = match self.variant {
             Variant::Secondary => (p.tint(p.text, p.panel, 0.06), p.border, p.text),
             Variant::Primary => (p.solid(p.accent, p.on_accent), Color32::TRANSPARENT, p.on_accent),
@@ -1029,11 +1017,6 @@ pub fn danger_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> egui::Respo
     ui.add(Button::new(label, p).danger())
 }
 
-/// A small secondary [`Button`], for actions inside rows and cards.
-pub fn small_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> egui::Response {
-    ui.add(Button::new(label, p).small())
-}
-
 /// A secondary [`Button`] with a chevron that opens a menu of `add`'s items.
 pub fn menu_button(ui: &mut egui::Ui, label: &str, p: &Palette, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     let response = ui.add(Button::new(label, p).chevron());
@@ -1123,14 +1106,15 @@ fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Pale
         right -= 13.0 + space::S;
     }
     if !detail.is_empty() {
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            detail.to_string(),
-            egui::FontId::proportional(11.5),
-            p.muted,
-        );
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
         job.wrap = egui::text::TextWrapping::truncate_at_width(((right - rect.left()) * 0.45).max(0.0));
         let galley = painter.layout_job(job);
-        painter.galley(egui::pos2(right - galley.size().x, mid - galley.size().y / 2.0), galley.clone(), p.muted);
+        painter.galley(
+            egui::pos2(right - galley.size().x, mid - galley.size().y / 2.0),
+            galley.clone(),
+            p.muted,
+        );
         right -= galley.size().x + space::M;
     }
     let left = rect.left() + space::M;

@@ -815,7 +815,11 @@ fn data_section(ui: &mut egui::Ui, data: &mut DataForm, was: &DataForm, shown: &
                     if super::icon_button(ui, Icon::Close, "Remove this key", p).clicked() {
                         remove = Some(i);
                     }
-                    if secret && !e.binary && super::small_button(ui, if clear { "Hide" } else { "Show" }, p).clicked()
+                    if secret
+                        && !e.binary
+                        && ui
+                            .add(super::Button::new(if clear { "Hide" } else { "Show" }, p))
+                            .clicked()
                     {
                         if clear {
                             shown.remove(&i);

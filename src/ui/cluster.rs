@@ -24,7 +24,6 @@ pub fn show(
     p: &Palette,
     forwards: &[Forward],
     update: &crate::update::State,
-    ai_models: &[String],
     actions: &mut Vec<Action>,
 ) {
     // The whole cluster frame, which the lost-connection overlay covers.
@@ -89,7 +88,7 @@ pub fn show(
             Page::HelmReleases => super::helm::releases(ui, view, &conn, settings, p, actions),
             Page::IstioDashboard => super::istio_dashboard::show(ui, view, &conn, settings, p, actions),
             Page::IstioUpgrade => super::istio::show(ui, view, &conn, settings, p, actions),
-            Page::Chat => super::chat::page(ui, view, &conn, settings, ai_models, p, actions),
+            Page::Chat => super::chat::page(ui, view, &conn, settings, p, actions),
         });
     if view.details.is_some() {
         super::details::drawer(root.ctx(), content, view, &conn, settings, p, forwards, actions);
@@ -539,7 +538,13 @@ fn istio_status(
             let (revision, found) = crate::k8s::istio::planes_in(conn)?;
             let planes: Vec<(String, String, bool)> = found
                 .iter()
-                .map(|c| (c.revision.clone(), c.version.clone(), c.ready >= c.replicas && c.replicas > 0))
+                .map(|c| {
+                    (
+                        c.revision.clone(),
+                        c.version.clone(),
+                        c.ready >= c.replicas && c.replicas > 0,
+                    )
+                })
                 .collect();
             ctx.data_mut(|d| d.insert_temp::<Cached>(id, (revision, planes.clone())));
             planes
@@ -549,7 +554,13 @@ fn istio_status(
         return None;
     }
     let healthy = planes.iter().all(|(_, _, ok)| *ok);
-    let shown = |v: &str| if v.is_empty() { "unknown".to_string() } else { v.to_string() };
+    let shown = |v: &str| {
+        if v.is_empty() {
+            "unknown".to_string()
+        } else {
+            v.to_string()
+        }
+    };
     let text = match planes.as_slice() {
         [(_, version, _)] => format!("Istio {}", shown(version)),
         many => {

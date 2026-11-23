@@ -551,7 +551,9 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
         .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() && !star_clicked {
-        let on_star = response.interact_pointer_pos().is_some_and(|pos| star_rect.contains(pos));
+        let on_star = response
+            .interact_pointer_pos()
+            .is_some_and(|pos| star_rect.contains(pos));
         actions.push(match (on_star, pinned) {
             (false, _) => Action::Connect(c.id.clone()),
             (true, true) => Action::Unpin(c.id.clone()),
@@ -690,7 +692,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                 });
             });
             ui.add_space(space::M);
-            if super::small_button(ui, "Automatic colour", &p).clicked() {
+            if ui.add(super::Button::new("Automatic colour", &p)).clicked() {
                 actions.push(Action::SetClusterColor(id.clone(), None));
             }
 
@@ -713,7 +715,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                             if super::tool_button(ui, "Upload…", &p).clicked() {
                                 actions.push(Action::PickClusterImage(id.clone()));
                             }
-                            if current.image.is_some() && super::small_button(ui, "Remove", &p).clicked() {
+                            if current.image.is_some() && ui.add(super::Button::new("Remove", &p)).clicked() {
                                 actions.push(Action::ClearClusterImage(id.clone()));
                             }
                         });

@@ -128,7 +128,12 @@ impl DockKind {
     }
 
     /// A local terminal that starts by running `command`, as if it had been typed and entered.
-    pub fn local_terminal_running(entry: &ClusterEntry, shell: &str, command: Option<&str>, ctx: &egui::Context) -> Self {
+    pub fn local_terminal_running(
+        entry: &ClusterEntry,
+        shell: &str,
+        command: Option<&str>,
+        ctx: &egui::Context,
+    ) -> Self {
         let result = catalog::kubeconfig_env(entry).and_then(|kubeconfig| {
             let envs = vec![("KUBECONFIG".to_string(), kubeconfig)];
             TermSession::local(shell, &envs, ctx.clone())

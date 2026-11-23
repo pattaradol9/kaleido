@@ -598,7 +598,10 @@ pub fn show(
     });
 
     if *confirm_uninstall {
-        let plan = istio::uninstall_plan(mesh, releases.value.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[], |r| r));
+        let plan = istio::uninstall_plan(
+            mesh,
+            releases.value.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[], |r| r),
+        );
         let version = mesh.planes.first().map(|pl| pl.version.clone()).unwrap_or_default();
         let mut start = false;
         let mut cancel = false;
@@ -855,7 +858,9 @@ impl Default for InstallForm {
 fn is_dns_label(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 63
-        && text.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !text.starts_with('-')
         && !text.ends_with('-')
 }
@@ -887,7 +892,11 @@ impl InstallForm {
     /// The Istio version this install is for.
     fn version(&self) -> String {
         match self.method {
-            Method::Istioctl => self.tools().get(self.tool).map(|t| t.version.clone()).unwrap_or_default(),
+            Method::Istioctl => self
+                .tools()
+                .get(self.tool)
+                .map(|t| t.version.clone())
+                .unwrap_or_default(),
             Method::Helm => self.chart.clone(),
         }
     }
@@ -933,7 +942,10 @@ impl InstallForm {
             profile: self.profile.clone(),
             revision: self.revision.trim().to_string(),
             cni: self.cni_on(),
-            platform: self.check.chart_platform.filter(|_| self.cni_on() || self.profile_has_cni()),
+            platform: self
+                .check
+                .chart_platform
+                .filter(|_| self.cni_on() || self.profile_has_cni()),
         }
     }
 
@@ -946,11 +958,14 @@ impl InstallForm {
                 .as_object_mut()
                 .ok_or_else(|| format!("{key} must be a mapping"))
         }
-        let root = doc.as_object_mut().ok_or_else(|| "The manifest must be a mapping.".to_string())?;
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| "The manifest must be a mapping.".to_string())?;
         let snap = self.snapshot();
         match self.method {
             Method::Istioctl => {
-                root.entry("apiVersion").or_insert_with(|| json!("install.istio.io/v1alpha1"));
+                root.entry("apiVersion")
+                    .or_insert_with(|| json!("install.istio.io/v1alpha1"));
                 root.entry("kind").or_insert_with(|| json!("IstioOperator"));
                 let spec = child(root, "spec")?;
                 spec.insert("profile".into(), json!(snap.profile));
@@ -1044,7 +1059,11 @@ impl InstallForm {
         if self.revision_edited {
             self.filled_from = self.version();
         }
-        self.cni = if self.profile_has_cni() { None } else { Some(cni.unwrap_or(false)) };
+        self.cni = if self.profile_has_cni() {
+            None
+        } else {
+            Some(cni.unwrap_or(false))
+        };
         self.snap = Some(self.snapshot());
     }
 
@@ -1078,7 +1097,11 @@ impl InstallForm {
     /// Writes [`manifest`](Self::manifest) to a file for the command to read.
     fn write_manifest(&self) -> Option<std::path::PathBuf> {
         let yaml = self.manifest().ok()?;
-        let name = if self.method == Method::Helm { "values" } else { "istiooperator" };
+        let name = if self.method == Method::Helm {
+            "values"
+        } else {
+            "istiooperator"
+        };
         let path = std::env::temp_dir().join(format!("kaleido-istio-{name}-{}.yaml", std::process::id()));
         std::fs::write(&path, yaml).ok().map(|()| path)
     }
@@ -1110,7 +1133,11 @@ impl InstallForm {
                 );
                 let ambient = self.profile == "ambient";
                 if self.cni_on() || self.profile_has_cni() {
-                    let cni_ns = if ambient && self.check.chart_platform != Some("gke") { ns } else { "kube-system" };
+                    let cni_ns = if ambient && self.check.chart_platform != Some("gke") {
+                        ns
+                    } else {
+                        "kube-system"
+                    };
                     command.push_str(&format!(
                         " && {helm} upgrade --install istio-cni {repo}/cni -n {cni_ns} --version {version} --wait"
                     ));
@@ -1225,7 +1252,11 @@ fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Pal
     });
     if form.method == Method::Istioctl && form.tools().is_empty() && !form.tools.loading() {
         ui.add_space(space::XS);
-        ui.label(RichText::new("Install an istioctl in Preferences > Istio.").size(12.0).color(p.muted));
+        ui.label(
+            RichText::new("Install an istioctl in Preferences > Istio.")
+                .size(12.0)
+                .color(p.muted),
+        );
     }
 
     super::section(ui, "Revision", p);
@@ -1251,12 +1282,15 @@ fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Pal
     } else if form.tag.trim().is_empty() {
         format!("Namespaces opt in with istio.io/rev={rev}. Set a tag to point them at a stable name instead.")
     } else {
-        format!("Namespaces opt in with istio.io/rev={}, which follows revision {rev}.", form.tag.trim())
+        format!(
+            "Namespaces opt in with istio.io/rev={}, which follows revision {rev}.",
+            form.tag.trim()
+        )
     };
     ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.muted)).wrap());
     if form.revision_edited
         && ui
-            .add(super::Button::new("Fill from version", p).small())
+            .add(super::Button::new("Fill from version", p))
             .on_hover_text("Name the revision after the chosen version again")
             .clicked()
     {
@@ -1281,14 +1315,14 @@ fn install_preview(ui: &mut egui::Ui, form: &mut InstallForm, conn: &Connection,
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add(super::Button::new("Copy", p).small().icon(super::Icon::Copy))
+                .add(super::Button::new("Copy", p).icon(super::Icon::Copy))
                 .on_hover_text("Copy the YAML")
                 .clicked()
             {
                 super::copy(ui.ctx(), form.doc.clone(), "YAML");
             }
             if ui
-                .add(super::Button::new("Insert template", p).small())
+                .add(super::Button::new("Insert template", p))
                 .on_hover_text("Start from an example; the choices on the left are kept")
                 .clicked()
             {
@@ -1482,7 +1516,7 @@ fn cni_panel(ui: &mut egui::Ui, form: &mut InstallForm, p: &Palette) {
         }
         if form.check.openshift && form.profile != "openshift" {
             ui.add_space(space::S);
-            if ui.add(super::Button::new("Use the openshift profile", p).small()).clicked() {
+            if ui.add(super::Button::new("Use the openshift profile", p)).clicked() {
                 form.profile = "openshift".into();
             }
         }
@@ -1513,9 +1547,7 @@ pub(super) fn istio_install_guide(
         let has_path = explicit != "istioctl";
         form.tools.start(&ctx, async move {
             let mut found = Vec::new();
-            if has_path
-                && let Some(version) = crate::k8s::istioctl::probe(std::path::Path::new(&explicit)).await
-            {
+            if has_path && let Some(version) = crate::k8s::istioctl::probe(std::path::Path::new(&explicit)).await {
                 found.push(crate::k8s::istioctl::Found {
                     path: explicit.into(),
                     version,
@@ -1692,17 +1724,17 @@ fn control_planes(
                     }
                     if confirm.as_deref() == Some(plane.revision.as_str()) {
                         ui.horizontal(|ui| {
-                            if ui.add(super::Button::new("Confirm", p).danger().small()).clicked() {
+                            if ui.add(super::Button::new("Confirm", p).danger()).clicked() {
                                 requests.push(plane.revision.clone());
                             }
-                            if ui.add(super::Button::new("Cancel", p).small()).clicked() {
+                            if ui.add(super::Button::new("Cancel", p)).clicked() {
                                 *confirm = None;
                             }
                         });
                         return;
                     }
                     let blocker = istio::removal_blocker(mesh, plane);
-                    let button = ui.add_enabled(blocker.is_none(), super::Button::new("Delete", p).small());
+                    let button = ui.add_enabled(blocker.is_none(), super::Button::new("Delete", p));
                     let button = match &blocker {
                         Some(reason) => button.on_disabled_hover_text(format!("Can't delete yet: {reason}")),
                         None => button.on_hover_text("Removes this control plane. Nothing uses it now."),
@@ -1820,7 +1852,7 @@ fn namespaces(
                                 },
                             ),
                         };
-                        let button = ui.add_enabled(enabled, super::Button::new("Rollout", p).small());
+                        let button = ui.add_enabled(enabled, super::Button::new("Rollout", p));
                         let button = if enabled {
                             button.on_hover_text(hover)
                         } else {
@@ -1914,12 +1946,12 @@ fn history_section(
                 _ => {
                     ui.horizontal(|ui| {
                         let label = if record.terminal() { "Open" } else { "Resume" };
-                        if ui.add(super::Button::new(label, p).small()).clicked() {
+                        if ui.add(super::Button::new(label, p)).clicked() {
                             requests.push(HistoryRequest::Open(record.clone()));
                         }
                         if matches!(record.config.mode, Mode::Canary | Mode::InPlace) {
                             let reason = downgrade_blocker(record, mesh);
-                            let button = ui.add_enabled(reason.is_none(), super::Button::new("Downgrade", p).small());
+                            let button = ui.add_enabled(reason.is_none(), super::Button::new("Downgrade", p));
                             let button = match &reason {
                                 Some(reason) => button.on_disabled_hover_text(reason.clone()),
                                 None => button.on_hover_text(
@@ -2026,7 +2058,7 @@ fn wizard_ui(
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;
             }
-            if super::small_button(ui, "History", p).clicked() {
+            if ui.add(super::Button::new("History", p)).clicked() {
                 *show_history = true;
             }
         });
@@ -2595,7 +2627,7 @@ fn review_yaml(ui: &mut egui::Ui, title: &str, text: &str, expanded: bool, p: &P
     egui::CollapsingHeader::new(title)
         .default_open(expanded)
         .show(ui, |ui| {
-            if super::small_button(ui, "Copy YAML", p).clicked() {
+            if ui.add(super::Button::new("Copy YAML", p)).clicked() {
                 super::copy(ui.ctx(), text, "YAML");
             }
             ui.add_space(space::XS);
@@ -2664,7 +2696,7 @@ fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offl
         }
         if let Some(Err(error)) = &w.review_values.value {
             ui.add(egui::Label::new(RichText::new(error).color(p.error)).wrap());
-            retry_values = super::small_button(ui, "Retry reading values", p).clicked();
+            retry_values = ui.add(super::Button::new("Retry reading values", p)).clicked();
         }
         for (index, step) in plan.steps.iter().enumerate() {
             super::section(ui, &format!("{}. {}", index + 1, step.title), p);
@@ -2908,10 +2940,10 @@ fn namespaces_section(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palett
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if super::small_button(ui, "All", p).clicked() {
+                        if ui.add(super::Button::new("All", p)).clicked() {
                             w.cfg.namespaces = injected.iter().map(|n| n.name.clone()).collect();
                         }
-                        if super::small_button(ui, "None", p).clicked() {
+                        if ui.add(super::Button::new("None", p)).clicked() {
                             w.cfg.namespaces.clear();
                         }
                     });
@@ -3043,7 +3075,7 @@ fn install_config(ui: &mut egui::Ui, w: &mut Wizard, p: &Palette) {
                     if edit.changed() {
                         w.overlay_edited = true;
                     }
-                    if super::small_button(ui, "Read again from the cluster", p).clicked() {
+                    if ui.add(super::Button::new("Read again from the cluster", p)).clicked() {
                         w.overlay_for = None;
                         w.overlay_edited = false;
                     }
@@ -3148,7 +3180,7 @@ fn version_select(ui: &mut egui::Ui, w: &mut Wizard, helm: &Helm, ctx: &egui::Co
     if let Some(e) = error {
         ui.horizontal(|ui| {
             ui.label(RichText::new(e).color(p.error).size(12.0));
-            if super::small_button(ui, "Retry", p).clicked() {
+            if ui.add(super::Button::new("Retry", p)).clicked() {
                 load_versions(w, helm, ctx);
             }
         });
@@ -3600,12 +3632,13 @@ fn step_body(
                 }
                 _ => false,
             };
-            if failed && needs_istioctl && ui.add(super::Button::new("Open Preferences", p).small()).clicked() {
+            if failed && needs_istioctl && ui.add(super::Button::new("Open Preferences", p)).clicked() {
                 actions.push(Action::ShowPreferences);
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if super::small_button(ui, "Copy", p)
+            if ui
+                .add(super::Button::new("Copy", p))
                 .on_hover_text("Copy the command")
                 .clicked()
             {

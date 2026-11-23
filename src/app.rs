@@ -571,7 +571,8 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        settings.migrate_ai_connections();
         theme::apply(&cc.egui_ctx, theme::theme(&settings.theme));
         // The factor the monitor gave last time, so the first frames are already the right size
         // rather than jumping once the window has measured its monitor.
@@ -585,7 +586,7 @@ impl App {
             &cc.egui_ctx,
             settings.ui_scale() * settings.display_scale.unwrap_or(display_factor).clamp(0.5, 4.0),
         );
-        theme::install_fallback_fonts(&cc.egui_ctx);
+        theme::install_selected_fonts(&cc.egui_ctx, &settings);
         let catalog = catalog::load(&settings.kubeconfigs);
         let fitted = settings.window_fitted;
         Self {
@@ -1474,8 +1475,16 @@ impl App {
                 }
             }
             Action::SetChatModel(model) => {
-                if self.settings.ai_chat_model != model {
-                    self.settings.ai_chat_model = model;
+                if let Some(id) = self.settings.default_ai_connection().map(|connection| connection.id)
+                    && let Some(connection) = self
+                        .settings
+                        .ai_connections
+                        .iter_mut()
+                        .flatten()
+                        .find(|connection| connection.id == id)
+                    && connection.chat_model != model
+                {
+                    connection.chat_model = model;
                     self.settings.save();
                 }
             }
@@ -3142,12 +3151,6 @@ impl App {
                 });
         }
 
-        // The cluster screens read the model list from the AI setup state; fill it from the
-        // cached catalog until the AI settings page refreshes it.
-        if self.ai_setup.models.is_empty() && !self.settings.ai_models.is_empty() {
-            self.ai_setup.models = self.settings.ai_models.clone();
-        }
-
         match &self.screen {
             Screen::Catalog => ui::catalog::show(root, self, &mut actions),
             Screen::Preferences => ui::prefs::show(root, self, &mut actions),
@@ -3155,19 +3158,10 @@ impl App {
                 let id = id.clone();
                 let (settings, palette, forwards) = (&mut self.settings, self.palette, &self.forwards);
                 let (textures, update) = (&self.icon_textures, &self.update);
-                let models = &self.ai_setup.models;
                 match self.clusters.get_mut(&id) {
-                    Some(view) => ui::cluster::show(
-                        root,
-                        view,
-                        settings,
-                        textures,
-                        &palette,
-                        forwards,
-                        update,
-                        models,
-                        &mut actions,
-                    ),
+                    Some(view) => {
+                        ui::cluster::show(root, view, settings, textures, &palette, forwards, update, &mut actions)
+                    }
                     None => self.screen = Screen::Catalog,
                 }
             }

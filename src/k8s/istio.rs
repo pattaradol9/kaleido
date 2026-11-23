@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use super::conn::{Connection, kind_key};
-use super::util;
 use super::helm::{Helm, Release, split_chart};
 use super::ops;
+use super::util;
 use crate::catalog::ClusterEntry;
 
 /// The Helm repository the Istio docs install the charts from.
@@ -966,7 +966,12 @@ pub fn uninstall_plan(mesh: &Mesh, releases: &[Release]) -> UninstallPlan {
             continue;
         };
         // Gateways live in application namespaces too; only the ones the mesh found are Istio's.
-        if rank == 0 && !mesh.gateways.iter().any(|g| g.name == r.name && g.namespace == r.namespace) {
+        if rank == 0
+            && !mesh
+                .gateways
+                .iter()
+                .any(|g| g.name == r.name && g.namespace == r.namespace)
+        {
             continue;
         }
         add(
@@ -1034,7 +1039,10 @@ pub async fn uninstall_all(
     }
     for release in &plan.releases {
         helm.clone().exec(uninstall_args(release)).await?;
-        log.push(format!("helm release {}/{} uninstalled", release.namespace, release.name));
+        log.push(format!(
+            "helm release {}/{} uninstalled",
+            release.namespace, release.name
+        ));
     }
     if plan.purge {
         istioctl
@@ -1994,9 +2002,23 @@ pub fn status_json(mesh: &Mesh) -> serde_json::Value {
         || proxies.len() > 100
         || outdated.len() > 100;
     let planes: Vec<_> = mesh.planes.iter().take(100).map(|p| json!({"revision":p.revision,"namespace":p.namespace,"version":p.version,"ready":p.ready,"replicas":p.replicas,"release":p.release})).collect();
-    let namespaces: Vec<_> = mesh.namespaces.iter().take(100).map(|n| json!({"name":n.name,"binding":n.binding.label(),"revision":n.revision})).collect();
-    let tags: Vec<_> = mesh.tags.iter().take(100).map(|(tag, revision)| json!({"tag":tag,"revision":revision})).collect();
-    let proxies: Vec<_> = proxies.iter().take(100).map(|(version, count)| json!({"version":version,"count":count})).collect();
+    let namespaces: Vec<_> = mesh
+        .namespaces
+        .iter()
+        .take(100)
+        .map(|n| json!({"name":n.name,"binding":n.binding.label(),"revision":n.revision}))
+        .collect();
+    let tags: Vec<_> = mesh
+        .tags
+        .iter()
+        .take(100)
+        .map(|(tag, revision)| json!({"tag":tag,"revision":revision}))
+        .collect();
+    let proxies: Vec<_> = proxies
+        .iter()
+        .take(100)
+        .map(|(version, count)| json!({"version":version,"count":count}))
+        .collect();
     json!({"planes":planes,"namespaces":namespaces,"tags":tags,"proxy_versions":proxies,"outdated_proxies":outdated.into_iter().take(100).collect::<Vec<_>>(),"truncated":truncated})
 }
 
@@ -2092,7 +2114,11 @@ pub fn check_cni(conn: &Connection) -> CniCheck {
     c.ready = true;
     let nodes = nodes.list();
     let node_label = |key: &str| nodes.iter().any(|n| labels(n).contains_key(key));
-    let provider = |prefix: &str| nodes.iter().any(|n| util::str_at(n, "/spec/providerID").starts_with(prefix));
+    let provider = |prefix: &str| {
+        nodes
+            .iter()
+            .any(|n| util::str_at(n, "/spec/providerID").starts_with(prefix))
+    };
     let kubelet = |needle: &str| {
         nodes
             .iter()
@@ -2133,19 +2159,34 @@ pub fn check_cni(conn: &Connection) -> CniCheck {
             );
         } else {
             c.platform = "GKE".into();
-            c.notes.push("On GKE istio-cni must be installed in kube-system: its priority class is only allowed there.".into());
+            c.notes.push(
+                "On GKE istio-cni must be installed in kube-system: its priority class is only allowed there.".into(),
+            );
         }
-    } else if node_label("eks.amazonaws.com/nodegroup") || node_label("eks.amazonaws.com/compute-type") || kubelet("-eks-") {
+    } else if node_label("eks.amazonaws.com/nodegroup")
+        || node_label("eks.amazonaws.com/compute-type")
+        || kubelet("-eks-")
+    {
         c.platform = "EKS".into();
-        if node_label("eks.amazonaws.com/compute-type") && nodes.iter().any(|n| labels(n).get("eks.amazonaws.com/compute-type").map(String::as_str) == Some("fargate")) {
+        if node_label("eks.amazonaws.com/compute-type")
+            && nodes
+                .iter()
+                .any(|n| labels(n).get("eks.amazonaws.com/compute-type").map(String::as_str) == Some("fargate"))
+        {
             c.notes.push("Fargate nodes run pods unprivileged: sidecars there need istio-cni, which can't run on Fargate itself, so mesh workloads are better kept on managed nodes.".into());
         }
     } else if node_label("kubernetes.azure.com/cluster") || provider("azure://") {
         c.platform = "AKS".into();
-    } else if kubelet("+k3s") || node_label("node.kubernetes.io/instance-type") && nodes.iter().any(|n| labels(n).get("node.kubernetes.io/instance-type").map(String::as_str) == Some("k3s")) {
+    } else if kubelet("+k3s")
+        || node_label("node.kubernetes.io/instance-type")
+            && nodes
+                .iter()
+                .any(|n| labels(n).get("node.kubernetes.io/instance-type").map(String::as_str) == Some("k3s"))
+    {
         c.platform = "k3s".into();
         c.chart_platform = Some("k3s");
-        c.notes.push("k3s keeps its CNI files in its own folders; istio-cni is told so with global.platform=k3s.".into());
+        c.notes
+            .push("k3s keeps its CNI files in its own folders; istio-cni is told so with global.platform=k3s.".into());
     } else if kubelet("+rke2") {
         c.platform = "RKE2".into();
     }
@@ -2166,7 +2207,9 @@ pub fn check_cni(conn: &Connection) -> CniCheck {
         if name == SYSTEM_NAMESPACE {
             raise(
                 CniNeed::Required,
-                format!("{SYSTEM_NAMESPACE} enforces the {level} Pod Security level, which rejects istio-init (NET_ADMIN, NET_RAW). Use istio-cni."),
+                format!(
+                    "{SYSTEM_NAMESPACE} enforces the {level} Pod Security level, which rejects istio-init (NET_ADMIN, NET_RAW). Use istio-cni."
+                ),
                 &mut c,
             );
         } else {
@@ -2175,7 +2218,11 @@ pub fn check_cni(conn: &Connection) -> CniCheck {
     }
     if !blocked.is_empty() {
         let shown: Vec<&str> = blocked.iter().take(4).map(String::as_str).collect();
-        let more = if blocked.len() > 4 { format!(" and {} more", blocked.len() - 4) } else { String::new() };
+        let more = if blocked.len() > 4 {
+            format!(" and {} more", blocked.len() - 4)
+        } else {
+            String::new()
+        };
         raise(
             CniNeed::Recommended,
             format!(
@@ -2202,7 +2249,8 @@ pub fn check_cni(conn: &Connection) -> CniCheck {
         let ds = |name: &str| list.iter().any(|d| d.metadata.name.as_deref() == Some(name));
         c.installed = ds("istio-cni-node");
         if ds("cilium") {
-            c.notes.push("Cilium is the CNI: istio-cni chains with it only when Cilium has cni.exclusive=false.".into());
+            c.notes
+                .push("Cilium is the CNI: istio-cni chains with it only when Cilium has cni.exclusive=false.".into());
         }
     }
     c

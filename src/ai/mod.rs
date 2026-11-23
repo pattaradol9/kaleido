@@ -40,6 +40,109 @@ pub enum Provider {
     Novita,
     GitHub,
     Custom,
+    CustomClaude,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Connection {
+    pub id: u64,
+    pub name: String,
+    pub provider: Provider,
+    pub endpoint: String,
+    pub model: String,
+    pub chat_model: Option<String>,
+    pub models: Vec<String>,
+    pub has_key: bool,
+}
+
+impl Connection {
+    pub fn new(provider: Provider) -> Self {
+        Self {
+            id: rand::random_range(1..=u64::MAX),
+            name: provider.name().into(),
+            provider,
+            endpoint: provider.endpoint().into(),
+            model: provider.model().into(),
+            chat_model: None,
+            models: Vec::new(),
+            has_key: false,
+        }
+    }
+
+    pub fn chat_model(&self) -> &str {
+        self.chat_model.as_deref().unwrap_or(&self.model)
+    }
+
+    fn key_entry(&self) -> anyhow::Result<keyring::Entry> {
+        keyring::Entry::new(SERVICE, &format!("ai-connection-{}", self.id)).context("open OS credential store")
+    }
+
+    pub fn read_key(&self) -> anyhow::Result<String> {
+        if self.id == 0 {
+            return read_key(self.provider)?.context("API key is missing");
+        }
+        self.key_entry()?
+            .get_password()
+            .context("read API key from OS credential store")
+    }
+
+    pub fn save_key(&self, key: &str) -> anyhow::Result<()> {
+        ensure!(!key.trim().is_empty(), "API key cannot be empty");
+        if self.id == 0 {
+            return save_key(self.provider, key);
+        }
+        self.key_entry()?
+            .set_password(key.trim())
+            .context("save API key to OS credential store")
+    }
+
+    pub fn delete_key(&self) -> anyhow::Result<()> {
+        if self.id == 0 {
+            return delete_key(self.provider);
+        }
+        delete_credential(&format!("ai-connection-{}", self.id))
+    }
+}
+
+#[derive(Debug)]
+struct StopFailover(anyhow::Error);
+
+impl std::fmt::Display for StopFailover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for StopFailover {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+pub async fn with_failover<T, F, Fut>(connections: Vec<Connection>, mut request: F) -> anyhow::Result<T>
+where
+    F: FnMut(Connection, String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut failures = Vec::new();
+    for connection in connections {
+        let name = connection.name.clone();
+        let key_connection = connection.clone();
+        let result = match tokio::task::spawn_blocking(move || key_connection.read_key()).await? {
+            Ok(key) => request(connection, key).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) if error.is::<StopFailover>() => return Err(error),
+            Err(error) => failures.push(format!("{name}: {error:#}")),
+        }
+    }
+    ensure!(
+        !failures.is_empty(),
+        "Add an AI connection and API key in Preferences > AI."
+    );
+    anyhow::bail!("{}", failures.join("\n"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,12 +153,13 @@ enum Api {
 }
 
 impl Provider {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Anthropic,
         Self::Cerebras,
         Self::Cloudflare,
         Self::Cohere,
         Self::Custom,
+        Self::CustomClaude,
         Self::DeepSeek,
         Self::Fireworks,
         Self::GitHub,
@@ -71,6 +175,8 @@ impl Provider {
         Self::Together,
         Self::Xai,
     ];
+
+    pub const CUSTOM_ENDPOINTS: [Self; 2] = [Self::Custom, Self::CustomClaude];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -93,6 +199,7 @@ impl Provider {
             Self::Novita => "Novita AI",
             Self::GitHub => "GitHub Models",
             Self::Custom => "Custom OpenAI-compatible",
+            Self::CustomClaude => "Custom Claude-compatible",
         }
     }
 
@@ -116,7 +223,7 @@ impl Provider {
             Self::Cloudflare => "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1",
             Self::Novita => "https://api.novita.ai/v3/openai",
             Self::GitHub => "https://models.github.ai/inference",
-            Self::Custom => "",
+            Self::Custom | Self::CustomClaude => "",
         }
     }
 
@@ -140,7 +247,7 @@ impl Provider {
             Self::Cloudflare => "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
             Self::Novita => "deepseek/deepseek-v3.1",
             Self::GitHub => "openai/gpt-4.1-mini",
-            Self::Custom => "model-name",
+            Self::Custom | Self::CustomClaude => "model-name",
         }
     }
 
@@ -165,12 +272,14 @@ impl Provider {
             Self::Novita => "novita",
             Self::GitHub => "github",
             Self::Custom => "custom",
+            Self::CustomClaude => "custom-claude",
         }
     }
 
     pub fn endpoint_hint(self) -> &'static str {
         match self {
             Self::Custom => "Base URL for an OpenAI-compatible API",
+            Self::CustomClaude => "Base URL for an Anthropic Messages-compatible API",
             Self::Cloudflare => "Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID",
             _ => "Provider API base URL",
         }
@@ -178,7 +287,7 @@ impl Provider {
 
     fn api(self) -> Api {
         match self {
-            Self::Anthropic => Api::Anthropic,
+            Self::Anthropic | Self::CustomClaude => Api::Anthropic,
             Self::Gemini => Api::Gemini,
             _ => Api::OpenAiCompatible,
         }
@@ -225,6 +334,9 @@ fn test_connection_sync(provider: Provider, endpoint: String, key: String) -> an
         Api::Gemini => request.header("x-goog-api-key", &key),
     };
     let response = request
+        .config()
+        .timeout_per_call(Some(std::time::Duration::from_secs(15)))
+        .build()
         .call()
         .context("connect to provider and request its model catalog")?;
     let body: Value = response
@@ -259,6 +371,76 @@ fn test_connection_sync(provider: Provider, endpoint: String, key: String) -> an
     Ok(models)
 }
 
+#[cfg(target_os = "macos")]
+const KEYCHAIN_ITEM_NOT_FOUND: i32 = -25300;
+
+#[cfg(target_os = "macos")]
+fn credential_query(
+    keychain: &security_framework::os::macos::keychain::SecKeychain,
+    account: &str,
+) -> security_framework::item::ItemSearchOptions {
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+
+    let mut query = ItemSearchOptions::new();
+    query
+        .keychains(std::slice::from_ref(keychain))
+        .class(ItemClass::generic_password())
+        .service(SERVICE)
+        .account(account);
+    query
+}
+
+#[cfg(target_os = "macos")]
+fn delete_keychain_credential(
+    keychain: &security_framework::os::macos::keychain::SecKeychain,
+    account: &str,
+) -> security_framework::base::Result<()> {
+    // Delete by attributes so macOS does not have to grant this build access to the password.
+    match credential_query(keychain, account).delete() {
+        Err(error) if error.code() == KEYCHAIN_ITEM_NOT_FOUND => Ok(()),
+        result => result,
+    }
+}
+
+fn delete_credential(account: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+
+        let keychain =
+            SecKeychain::default_for_domain(SecPreferencesDomain::User).context("open OS credential store")?;
+        delete_keychain_credential(&keychain, account).context("remove API key from OS credential store")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let entry = keyring::Entry::new(SERVICE, account).context("open OS credential store")?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error).context("remove API key from OS credential store"),
+        }
+    }
+}
+
+/// Check for the old provider credential without requesting its secret on macOS.
+pub fn has_legacy_key(provider: Provider) -> anyhow::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+
+        let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
+        let exists = |account: &str| match credential_query(&keychain, account).load_attributes(true).search() {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(error) if error.code() == KEYCHAIN_ITEM_NOT_FOUND => Ok(false),
+            Err(error) => Err(error),
+        };
+        Ok(exists(&provider.key_user())? || (provider == Provider::OpenAi && exists(LEGACY_USER)?))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(read_key(provider)?.is_some())
+    }
+}
+
 pub fn read_key(provider: Provider) -> anyhow::Result<Option<String>> {
     let entry = keyring::Entry::new(SERVICE, &provider.key_user()).context("open OS credential store")?;
     match entry.get_password() {
@@ -285,19 +467,11 @@ pub fn save_key(provider: Provider, key: &str) -> anyhow::Result<()> {
 }
 
 pub fn delete_key(provider: Provider) -> anyhow::Result<()> {
-    let entry = keyring::Entry::new(SERVICE, &provider.key_user()).context("open OS credential store")?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(error) => return Err(error).context("remove API key from OS credential store"),
-    }
+    let result = delete_credential(&provider.key_user());
     if provider == Provider::OpenAi {
-        let legacy = keyring::Entry::new(SERVICE, LEGACY_USER).context("open legacy OS credential")?;
-        match legacy.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(error) => return Err(error).context("remove legacy API key from OS credential store"),
-        }
+        return result.and(delete_credential(LEGACY_USER));
     }
-    Ok(())
+    result
 }
 
 /// Ask a provider to translate a request into a query. `context` says what the current capture
@@ -1325,6 +1499,39 @@ fn complete_sync(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_deletion_matches_only_the_requested_credential() {
+        use security_framework::os::macos::keychain::CreateOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let keychain = CreateOptions::new()
+            .password("temporary test keychain")
+            .create(dir.path().join("kaleido-test.keychain"))
+            .unwrap();
+        keychain.set_generic_password(SERVICE, "target", b"test-key").unwrap();
+        keychain.set_generic_password(SERVICE, "other", b"other-key").unwrap();
+
+        delete_keychain_credential(&keychain, "target").unwrap();
+        delete_keychain_credential(&keychain, "target").unwrap();
+        assert_eq!(
+            credential_query(&keychain, "target")
+                .load_attributes(true)
+                .search()
+                .unwrap_err()
+                .code(),
+            KEYCHAIN_ITEM_NOT_FOUND
+        );
+        assert_eq!(
+            credential_query(&keychain, "other")
+                .load_attributes(true)
+                .search()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     use super::*;
 
     #[test]

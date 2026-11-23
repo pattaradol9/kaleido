@@ -606,7 +606,7 @@ fn release_detail(
                                         .on_hover_text(&r.description);
                                     ui.label(&r.chart);
                                     ui.label(r.updated.split('.').next().unwrap_or(&r.updated));
-                                    if i > 0 && super::small_button(ui, "Rollback", p).clicked() {
+                                    if i > 0 && ui.add(super::Button::new("Rollback", p)).clicked() {
                                         actions.push(Action::Confirm {
                                             title: format!("Rollback {} to revision {}?", d.name, r.revision),
                                             message: format!(
@@ -752,7 +752,7 @@ pub fn charts(
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if super::small_button(ui, "Remove", p).clicked() && !state.repo_op.loading() {
+                                if ui.add(super::Button::new("Remove", p)).clicked() && !state.repo_op.loading() {
                                     state.repo_op.start(&ctx, h.clone().remove_repo(r.name.clone()));
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

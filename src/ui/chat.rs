@@ -985,9 +985,7 @@ fn safe_id(id: &str) -> String {
 
 /// The conversation's inputs, read once a frame so every cluster's chat runs against them.
 struct Inputs {
-    provider: Provider,
-    endpoint: String,
-    model: String,
+    connections: Vec<crate::ai::Connection>,
     reveal_secrets: bool,
     /// The connected clusters' labels, in label order.
     clusters: Vec<String>,
@@ -1003,13 +1001,7 @@ struct Inputs {
 pub fn poll(app: &mut App, ctx: &egui::Context) {
     let read_only = app.settings.read_only;
     let inputs = Inputs {
-        provider: app.settings.ai_provider,
-        endpoint: app.settings.ai_endpoint.clone(),
-        model: app
-            .settings
-            .ai_chat_model
-            .clone()
-            .unwrap_or_else(|| app.settings.ai_model.clone()),
+        connections: app.settings.ai_attempts(),
         reveal_secrets: app.settings.ai_reveal_secrets,
         clusters: connected(app).into_iter().map(|(_, label)| label).collect(),
         streaming: app.settings.ai_streaming,
@@ -1113,9 +1105,7 @@ fn poll_view(view: &mut ClusterView, ctx: &egui::Context, inputs: &Inputs, setti
         match result {
             Ok(turn) => commit_streamed(chat, ctx, &scene, inputs, settings, turn),
             Err(error) => {
-                // A provider error mid-stream also arrives as a StreamEvent::Error, which is
-                // deliberately ignored: the Err return is the one shown, so the failure never
-                // lands twice. Whatever already streamed stays on the transcript.
+                // Keep the partial reply when the provider has already started streaming.
                 if let Some(scratch) = chat.streaming.take()
                     && !scratch.text.trim().is_empty()
                 {
@@ -1507,20 +1497,10 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         chat.error = Some("Connect to a cluster first.".into());
         return false;
     };
-    let key = match crate::ai::read_key(inputs.provider) {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            chat.error = Some(format!(
-                "Set a {} API key in Preferences > AI first.",
-                inputs.provider.name()
-            ));
-            return false;
-        }
-        Err(error) => {
-            chat.error = Some(format!("Couldn't read API key: {error:#}"));
-            return false;
-        }
-    };
+    if inputs.connections.is_empty() {
+        chat.error = Some("Add an AI connection and API key in Preferences > AI.".into());
+        return false;
+    }
 
     let mut kinds: Vec<String> = conn
         .resources()
@@ -1579,7 +1559,11 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         );
     }
     let turns = build_turns(&chat.messages);
-    let tools = if wrap_up { Vec::new() } else { crate::ai::tools::registry() };
+    let tools = if wrap_up {
+        Vec::new()
+    } else {
+        crate::ai::tools::registry()
+    };
     // The context ring's popup: an honest estimate (characters over four) of what the request
     // carried per section, since providers report only the total. Computed while the parts are
     // at hand; the real total arrives with the turn's usage.
@@ -1611,7 +1595,7 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         tools_tokens: (tools_chars as f32 / 4.0).ceil() as u32,
         messages_tokens: (messages_chars as f32 / 4.0).ceil() as u32,
     });
-    let (provider, endpoint, model) = (inputs.provider, inputs.endpoint.clone(), inputs.model.clone());
+    let connections = inputs.connections.clone();
     chat.turn_started = Some(Instant::now());
     if inputs.streaming {
         // The sender moves into the task; the receiver stays here and is drained every frame.
@@ -1628,12 +1612,23 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
             started: Instant::now(),
         });
         chat.step_stream = Some(Task::spawn(ctx, async move {
-            crate::ai::stream::agent_turn_stream(provider, endpoint, model, key, system, &turns, &tools, sender, cancel)
-                .await
+            crate::ai::stream::agent_turn_stream(connections, system, turns, tools, sender, cancel).await
         }));
     } else {
         chat.step = Some(Task::spawn(ctx, async move {
-            crate::ai::agent_turn(provider, endpoint, model, key, system, &turns, &tools).await
+            crate::ai::with_failover(connections, |connection, key| {
+                let model = connection.chat_model().to_owned();
+                crate::ai::agent_turn(
+                    connection.provider,
+                    connection.endpoint,
+                    model,
+                    key,
+                    system.clone(),
+                    &turns,
+                    &tools,
+                )
+            })
+            .await
         }));
     }
     true
@@ -2050,39 +2045,43 @@ fn dispatch_call(
             reasoning: None,
             usage: None,
         });
-        let failure = if scene.conn.is_none() {
-            Some("the cluster disconnected".to_string())
-        } else {
-            match crate::ai::read_key(inputs.provider) {
-                Ok(Some(key)) => {
-                    let opts = ToolOptions {
-                        reveal_secrets: inputs.reveal_secrets,
-                        clusters: inputs.clusters.clone(),
-                    };
-                    let (provider, endpoint, model) = (inputs.provider, inputs.endpoint.clone(), inputs.model.clone());
-                    let args = call.arguments.clone();
-                    let progress = Arc::new(AtomicUsize::new(0));
-                    let flag = progress.clone();
-                    let conn = scene.conn.clone().expect("checked above");
-                    let run = Task::spawn(ctx, async move {
-                        let report =
-                            crate::ai::tools::run_explore(provider, endpoint, model, key, conn, &opts, &args, flag)
-                                .await?;
-                        Ok(ToolOutcome { ok: true, body: report })
-                    });
-                    chat.exploring.push((call, progress, run));
-                    return true;
-                }
-                Ok(None) => Some(format!(
-                    "Set a {} API key in Preferences > AI first.",
-                    inputs.provider.name()
-                )),
-                Err(error) => Some(format!("Couldn't read API key: {error:#}")),
-            }
-        };
+        if let Some(conn) = scene.conn.clone() {
+            let opts = ToolOptions {
+                reveal_secrets: inputs.reveal_secrets,
+                clusters: inputs.clusters.clone(),
+            };
+            let args = call.arguments.clone();
+            let progress = Arc::new(AtomicUsize::new(0));
+            let flag = progress.clone();
+            let connections = inputs.connections.clone();
+            let run = Task::spawn(ctx, async move {
+                let report = crate::ai::with_failover(connections, |connection, key| {
+                    let (conn, flag) = (conn.clone(), flag.clone());
+                    let (opts, args) = (&opts, &args);
+                    async move {
+                        let model = connection.chat_model().to_owned();
+                        crate::ai::tools::run_explore(
+                            connection.provider,
+                            connection.endpoint,
+                            model,
+                            key,
+                            conn,
+                            opts,
+                            args,
+                            flag,
+                        )
+                        .await
+                    }
+                })
+                .await?;
+                Ok(ToolOutcome { ok: true, body: report })
+            });
+            chat.exploring.push((call, progress, run));
+            return true;
+        }
         resolve_call(&mut chat.messages, &call.id, |msg| {
             msg.ok = Some(false);
-            msg.text = failure.expect("a failure is set whenever nothing was spawned");
+            msg.text = "the cluster disconnected".into();
         });
         chat.dirty = true;
         return false;
@@ -2216,36 +2215,21 @@ fn start_compaction(chat: &mut ChatState, ctx: &egui::Context, inputs: &Inputs) 
     if chat.compact.is_some() || chat.messages.is_empty() {
         return;
     }
-    let key = match crate::ai::read_key(inputs.provider) {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            // Counted as a failed attempt, so the idle gate stops re-asking every frame once
-            // the attempt budget is spent — without a spawn there is nothing else to observe.
-            chat.compact_failures += 1;
-            chat.error = Some(format!(
-                "Set a {} API key in Preferences > AI first.",
-                inputs.provider.name()
-            ));
-            return;
-        }
-        Err(error) => {
-            chat.compact_failures += 1;
-            chat.error = Some(format!("Couldn't read API key: {error:#}"));
-            return;
-        }
-    };
     let dump = compaction_dump(&chat.messages);
-    let (provider, endpoint, model) = (inputs.provider, inputs.endpoint.clone(), inputs.model.clone());
+    let connections = inputs.connections.clone();
     chat.compact = Some(Task::spawn(ctx, async move {
-        crate::ai::complete(
-            provider,
-            endpoint,
-            model,
-            key,
-            crate::ai::agent::compaction_prompt(),
-            dump,
-            crate::ai::AGENT_MAX_TOKENS,
-        )
+        crate::ai::with_failover(connections, |connection, key| {
+            let model = connection.chat_model().to_owned();
+            crate::ai::complete(
+                connection.provider,
+                connection.endpoint,
+                model,
+                key,
+                crate::ai::agent::compaction_prompt(),
+                dump.clone(),
+                crate::ai::AGENT_MAX_TOKENS,
+            )
+        })
         .await
     }));
 }
@@ -2351,14 +2335,42 @@ fn cap(text: &str, limit: usize) -> String {
 /// Suggestions offered while the transcript is empty: glyph, short title, and the full prompt
 /// that fills the composer when the card is clicked.
 const SUGGESTIONS: [(super::Icon, &str, &str); 8] = [
-    (super::Icon::Search, "Crashing pods", "Why are pods crashing in namespace X?"),
-    (super::Icon::Scale, "Unavailable replicas", "Which deployments have unavailable replicas?"),
+    (
+        super::Icon::Search,
+        "Crashing pods",
+        "Why are pods crashing in namespace X?",
+    ),
+    (
+        super::Icon::Scale,
+        "Unavailable replicas",
+        "Which deployments have unavailable replicas?",
+    ),
     (super::Icon::Pulse, "Warning events", "Show recent warning events"),
-    (super::Icon::Server, "Node pressure", "Which nodes have the most CPU pressure?"),
-    (super::Icon::Network, "Endpoint gaps", "Find services without ready endpoints"),
-    (super::Icon::Network, "Service traffic", "Summarize traffic to service X"),
-    (super::Icon::Istio, "Istio health", "Check Istio health and control plane versions"),
-    (super::Icon::Search, "Recent changes", "What changed in the cluster recently?"),
+    (
+        super::Icon::Server,
+        "Node pressure",
+        "Which nodes have the most CPU pressure?",
+    ),
+    (
+        super::Icon::Network,
+        "Endpoint gaps",
+        "Find services without ready endpoints",
+    ),
+    (
+        super::Icon::Network,
+        "Service traffic",
+        "Summarize traffic to service X",
+    ),
+    (
+        super::Icon::Istio,
+        "Istio health",
+        "Check Istio health and control plane versions",
+    ),
+    (
+        super::Icon::Search,
+        "Recent changes",
+        "What changed in the cluster recently?",
+    ),
 ];
 
 /// The Assistant page: the conversation with this cluster, filling the central panel, with the
@@ -2368,49 +2380,68 @@ pub fn page(
     view: &mut ClusterView,
     _conn: &Arc<Connection>,
     settings: &Settings,
-    models: &[String],
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    // Header: title, one-liner, History and Clear. The one-liner sits at the end of the
-    // right-aligned group, where it truncates into the width the buttons leave, and every widget
-    // centers on the same row band.
-    // Header: title, one-liner and the buttons on one vertically centered band — the row holds a
-    // fixed control height and every widget centers within it, so nothing hugs the rules above
-    // and below the band.
+    if settings.ai_chat_font_family.is_some() {
+        for font in ui.style_mut().text_styles.values_mut() {
+            if font.family == egui::FontFamily::Proportional {
+                font.family = crate::theme::chat_family();
+            }
+        }
+    }
+    let connection = settings.default_ai_connection();
     ui.horizontal(|ui| {
         ui.set_min_height(size::CONTROL);
         ui.spacing_mut().item_spacing.x = space::S;
         super::glyph::show(ui, super::Icon::Sparkle, 16.0, p.accent);
-        ui.label(RichText::new("AI Assistant").size(15.0).semibold().color(p.text));
+        ui.label(
+            RichText::new("AI Assistant")
+                .size(15.0)
+                .semibold()
+                .family(chat_semibold(ui))
+                .color(p.text),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_height(size::CONTROL);
-            if ui
-                .add(super::Button::new("Clear", p).min_width(HEADER_ACTION_WIDTH))
-                .clicked()
-            {
-                view.chat.clear();
+            if connection.is_some() {
+                if ui
+                    .add(super::Button::new("Clear", p).min_width(HEADER_ACTION_WIDTH))
+                    .clicked()
+                {
+                    view.chat.clear();
+                }
+                let new_chat = ui
+                    .add(
+                        super::Button::new("", p)
+                            .icon(super::Icon::Plus)
+                            .name("New chat")
+                            .min_width(HEADER_ACTION_WIDTH),
+                    )
+                    .on_hover_text("New chat");
+                if new_chat.clicked() {
+                    ChatState::new_session(&view.entry.id.clone(), &mut view.chat);
+                }
+                history_button(ui, view, p);
+                ui.add_space(space::S);
             }
-            let new_chat = ui
-                .add(
-                    super::Button::new("", p)
-                        .icon(super::Icon::Plus)
-                        .name("New chat")
-                        .min_width(HEADER_ACTION_WIDTH),
-                )
-                .on_hover_text("New chat");
-            if new_chat.clicked() {
-                ChatState::new_session(&view.entry.id.clone(), &mut view.chat);
-            }
-            history_button(ui, view, p);
-            // Which cluster context the assistant is on, as a badge set a little off the buttons
-            // it sits beside. The badge shortens itself when the window is narrow.
-            ui.add_space(space::S);
             super::pill(ui, &format!("Context: {}", view.entry.context), p.ok, p)
                 .on_hover_text(format!("Connected to Kubernetes context: {}", view.entry.context));
         });
     });
     ui.add_space(space::M);
+
+    if connection.is_none() && view.chat.messages.is_empty() && !busy(&view.chat) {
+        super::empty_with_icon(
+            ui,
+            "Set up AI Assistant",
+            "Add an AI connection in Preferences to start chatting.",
+            super::Icon::Sparkle,
+            p,
+        );
+        setup_button(ui, p, actions);
+        return;
+    }
 
     // The transcript: whatever room the composer card leaves below it. The reservation is what
     // the card measured last frame — the card is drawn after the transcript, so this frame can
@@ -2446,7 +2477,9 @@ pub fn page(
             .show(&mut transcript, |ui| {
                 ui.spacing_mut().item_spacing.y = space::M;
                 if view.chat.messages.is_empty() && view.chat.streaming.is_none() {
-                    empty_state(ui, view, p);
+                    if connection.is_some() {
+                        empty_state(ui, view, p);
+                    }
                     return;
                 }
                 let checking: Vec<String> = view.chat.prechecks.iter().map(|(call, _, _)| call.id.clone()).collect();
@@ -2488,7 +2521,7 @@ pub fn page(
                     exploring,
                     last_assistant,
                     last_user,
-                    idle,
+                    idle: idle && connection.is_some(),
                     p,
                     clicked: &mut clicked,
                     asked: &mut asked,
@@ -2703,6 +2736,16 @@ pub fn page(
         }
     }
 
+    let Some(connection) = connection else {
+        let top = ui.cursor().top();
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Add an AI connection in Preferences to continue chatting.").color(p.muted));
+        });
+        setup_button(ui, p, actions);
+        view.chat.composer_height = ui.cursor().top() - top;
+        return;
+    };
+
     // The composer card: staged images over the text field, with attach, model and send under it.
     // A clear gap between the conversation and the composer keeps the two regions apart.
     ui.add_space(space::L);
@@ -2877,7 +2920,7 @@ pub fn page(
                             ui.memory_mut(|mem| mem.request_focus(input_id));
                         }
                     }
-                    model_select(ui, settings, models, p, actions);
+                    model_select(ui, connection, p, actions);
                     // The context ring: the last turn's input tokens against the window's
                     // budget, so the auto-compaction the loop may run is never a surprise.
                     // Always on the toolbar; the sections fill in with the first turn's report.
@@ -2898,6 +2941,15 @@ pub fn page(
     view.chat.composer_height = space::S + composer.response.rect.height();
     // A little slack, so a rounding step can never clip the card's bottom border.
     view.chat.composer_height += space::XS;
+}
+
+fn setup_button(ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(space::M);
+        if ui.add(super::Button::new("Open AI Preferences", p).primary()).clicked() {
+            actions.push(Action::ShowAiPreferences);
+        }
+    });
 }
 
 /// The History button and its dropdown: start a new chat, or load a saved one from the cluster's
@@ -2955,9 +3007,9 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             egui::CornerRadius::same(radius::M),
             p.tint(p.accent, p.card, 0.16),
         );
-        let text_galley =
-            ui.painter()
-                .layout_no_wrap("Start new chat".to_owned(), egui::FontId::proportional(12.5), p.accent);
+        let text_galley = ui
+            .painter()
+            .layout_no_wrap("Start new chat".to_owned(), chat_font(ui, 12.5), p.accent);
         let icon_size = 13.0;
         let total_w = icon_size + space::S + text_galley.size().x;
         let left = band.center().x - total_w / 2.0;
@@ -3012,7 +3064,7 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             }
             let painter = ui.painter();
             let badge_galley = if active {
-                Some(painter.layout_no_wrap("Current".to_owned(), egui::FontId::proportional(9.5), p.on_accent))
+                Some(painter.layout_no_wrap("Current".to_owned(), chat_font(ui, 9.5), p.on_accent))
             } else {
                 None
             };
@@ -3020,10 +3072,8 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             // Every row keeps room at its right edge for the delete button.
             let title_max = rect.width() - 2.0 * space::M - badge_w - space::S - DELETE_HIT - space::XS;
             let title_color = if active { p.accent } else { p.text };
-            let title_galley =
-                galley_truncated(painter, title, egui::FontId::proportional(13.0), title_color, title_max);
-            let time_galley =
-                painter.layout_no_wrap(relative_time(entry.started), egui::FontId::proportional(11.0), p.muted);
+            let title_galley = galley_truncated(painter, title, chat_font(ui, 13.0), title_color, title_max);
+            let time_galley = painter.layout_no_wrap(relative_time(entry.started), chat_font(ui, 11.0), p.muted);
             let title_h = title_galley.size().y;
             let time_h = time_galley.size().y;
             let block_top = rect.center().y - (title_h + space::XXS + time_h) / 2.0;
@@ -3090,22 +3140,23 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
 
 /// The model the next turn will use: a select when Preferences has fetched a model catalog, a
 /// muted label otherwise. Choosing pushes `Action::SetChatModel`, which persists the settings.
-fn model_select(ui: &mut egui::Ui, settings: &Settings, models: &[String], p: &Palette, actions: &mut Vec<Action>) {
-    let default = settings.ai_model.clone();
-    let effective = settings.ai_chat_model.clone().unwrap_or_else(|| default.clone());
+fn model_select(ui: &mut egui::Ui, connection: &crate::ai::Connection, p: &Palette, actions: &mut Vec<Action>) {
+    let models = &connection.models;
+    let default = &connection.model;
+    let effective = connection.chat_model();
     if models.is_empty() {
-        ui.label(RichText::new(&effective).size(12.0).color(p.muted))
+        ui.label(RichText::new(effective).size(12.0).color(p.muted))
             .on_hover_text("Model (change it in Preferences > AI)");
         return;
     }
-    let response = super::select_field(ui, &effective, MODEL_SELECT_WIDTH, false, p);
+    let response = super::select_field(ui, effective, MODEL_SELECT_WIDTH, false, p);
     egui::Popup::menu(&response).width(POPUP_WIDTH).show(|ui| {
         // The menu shrinks to its content, so the column is a floor set here: this popover and
         // the context detail open at exactly the same width.
         ui.set_min_width(POPUP_CONTENT);
         ui.spacing_mut().item_spacing.y = 0.0;
         // Where the catalog came from, and the way to change it, like ZCode's model menu header.
-        if popover_header(ui, settings.ai_provider, p) {
+        if popover_header(ui, connection.provider, p) {
             actions.push(Action::ShowAiPreferences);
             ui.close();
         }
@@ -3119,12 +3170,12 @@ fn model_select(ui: &mut egui::Ui, settings: &Settings, models: &[String], p: &P
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             let label = format!("Default ({default})");
-            if popover_row(ui, &label, false, settings.ai_chat_model.is_none(), p) {
+            if popover_row(ui, &label, false, connection.chat_model.is_none(), p) {
                 actions.push(Action::SetChatModel(None));
                 ui.close();
             }
             for model in models {
-                let chosen = settings.ai_chat_model.as_deref() == Some(model.as_str());
+                let chosen = connection.chat_model.as_deref() == Some(model.as_str());
                 if popover_row(ui, model, model_takes_images(model), chosen, p) {
                     actions.push(Action::SetChatModel(Some(model.clone())));
                     ui.close();
@@ -3168,11 +3219,11 @@ fn popover_header(ui: &mut egui::Ui, provider: Provider, p: &Palette) -> bool {
     // of the header so the divider below always lands between this row and the Models heading.
     ui.advance_cursor_after_rect(rect);
     let painter = ui.painter();
-    let name = painter.layout_no_wrap(provider.name().to_owned(), egui::FontId::proportional(13.5), p.text);
+    let name = painter.layout_no_wrap(provider.name().to_owned(), chat_font(ui, 13.5), p.text);
     let name_x = icon_rect.right() + space::S;
     painter.galley(egui::pos2(name_x, center_y - name.size().y / 2.0), name.clone(), p.text);
     // The "API" tag: providers here are all API endpoints, said quietly beside the name.
-    let tag = painter.layout_no_wrap("API".to_owned(), egui::FontId::proportional(9.5), p.muted);
+    let tag = painter.layout_no_wrap("API".to_owned(), chat_font(ui, 9.5), p.muted);
     let tag_rect = egui::Rect::from_center_size(
         egui::pos2(
             name_x + name.size().x + space::S + tag.size().x / 2.0 + space::XXS,
@@ -3225,12 +3276,12 @@ fn popover_row(ui: &mut egui::Ui, model: &str, vision: bool, chosen: bool, p: &P
     let left = rect.left() + space::S;
     // The tag follows the name on the same line, so it is measured first: the name takes what
     // the tag leaves.
-    let tag = vision.then(|| painter.layout_no_wrap("Vision".to_owned(), egui::FontId::proportional(9.5), p.muted));
+    let tag = vision.then(|| painter.layout_no_wrap("Vision".to_owned(), chat_font(ui, 9.5), p.muted));
     let tag_width = tag.as_ref().map_or(0.0, |tag| tag.size().x + 2.0 * space::S + space::S);
     let galley = galley_truncated(
         painter,
         model,
-        egui::FontId::proportional(13.0),
+        chat_font(ui, 13.0),
         p.text,
         (right - left - tag_width).max(0.0),
     );
@@ -3284,7 +3335,7 @@ fn mode_switch(ui: &mut egui::Ui, mode: ChatMode, p: &Palette, actions: &mut Vec
         .inner_margin(margin_xy(2.0, 2.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let font = egui::FontId::proportional(11.5);
+            let font = chat_font(ui, 11.5);
             for (position, candidate) in [ChatMode::Plan, ChatMode::Build, ChatMode::Yolo]
                 .into_iter()
                 .enumerate()
@@ -3500,9 +3551,7 @@ fn context_ring(
             ui.add_space(space::S);
             ui.add_enabled(
                 can_compact,
-                super::Button::new("Compact context", p)
-                    .small()
-                    .min_width(ui.available_width()),
+                super::Button::new("Compact context", p).min_width(ui.available_width()),
             )
             .on_disabled_hover_text("Nothing to compact while the assistant is busy or the chat is empty")
             .clicked()
@@ -3532,7 +3581,7 @@ fn context_section(ui: &mut egui::Ui, label: &str, share: f32, p: &Palette) {
         3.0,
         p.accent.gamma_multiply(0.25 + 0.75 * share.clamp(0.0, 1.0)),
     );
-    let name = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.5), p.muted);
+    let name = painter.layout_no_wrap(label.to_owned(), chat_font(ui, 12.5), p.muted);
     painter.galley(
         egui::pos2(rect.left() + 2.0 * space::S + 8.0, center_y - name.size().y / 2.0),
         name,
@@ -3795,7 +3844,11 @@ fn suggestion_card(
     ui.painter().rect_filled(
         rect,
         radius,
-        if hovered { p.tint(p.accent, p.bg, 0.10) } else { p.sidebar },
+        if hovered {
+            p.tint(p.accent, p.bg, 0.10)
+        } else {
+            p.sidebar
+        },
     );
     ui.painter().rect_stroke(
         rect,
@@ -3813,18 +3866,12 @@ fn suggestion_card(
 
     let text_left = badge.right() + space::M;
     let max_w = (rect.right() - space::M - text_left).max(10.0);
-    let title_galley = ui.painter().layout(
-        title.to_owned(),
-        egui::FontId::proportional(13.0),
-        p.text,
-        max_w,
-    );
-    let prompt_galley = ui.painter().layout(
-        prompt.to_owned(),
-        egui::FontId::proportional(11.5),
-        p.muted,
-        max_w,
-    );
+    let title_galley = ui
+        .painter()
+        .layout(title.to_owned(), chat_font(ui, 13.0), p.text, max_w);
+    let prompt_galley = ui
+        .painter()
+        .layout(prompt.to_owned(), chat_font(ui, 11.5), p.muted, max_w);
     let block = title_galley.size().y + 2.0 + prompt_galley.size().y.min(14.0);
     let top = rect.center().y - block / 2.0;
     let title_h = title_galley.size().y;
@@ -3834,7 +3881,9 @@ fn suggestion_card(
         egui::pos2(text_left + max_w, rect.bottom() - 4.0),
     ));
     clip.galley(egui::pos2(text_left, top + title_h + 2.0), prompt_galley, p.muted);
-    response.on_hover_text(prompt).on_hover_cursor(egui::CursorIcon::PointingHand)
+    response
+        .on_hover_text(prompt)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// What rendering one transcript line needs from the chat state, bundled to keep
@@ -3879,15 +3928,25 @@ enum TranscriptAction {
 /// The markdown theme adapter: maps the resolved palette to the text style and visuals the
 /// markdown viewer reads, so an answer's headings, links, quotes and code match the theme. It is
 /// deterministic and side-effect free — it reads only the palette passed in, nothing else.
+fn chat_font(ui: &egui::Ui, size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::TextStyle::Body.resolve(ui.style()).family)
+}
+
+fn chat_semibold(ui: &egui::Ui) -> egui::FontFamily {
+    if egui::TextStyle::Body.resolve(ui.style()).family == crate::theme::chat_family() {
+        crate::theme::chat_semibold_family()
+    } else {
+        crate::theme::semibold()
+    }
+}
+
 fn markdown_theme(ui: &mut egui::Ui, p: &Palette) {
+    let heading = chat_font(ui, 15.5);
+    let body = chat_font(ui, 13.0);
     let style = ui.style_mut();
     // Headings and strong text: bold is applied by the viewer; the theme picks the color and size.
-    style
-        .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::proportional(15.5));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+    style.text_styles.insert(egui::TextStyle::Heading, heading);
+    style.text_styles.insert(egui::TextStyle::Body, body);
     style
         .text_styles
         .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
@@ -4129,7 +4188,7 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, p: &Palette) {
                     .painter()
                     .layout(
                         chat_table_text(cell),
-                        TableFont::from_cell(cell).font(),
+                        TableFont::from_cell(cell).font(ui),
                         egui::Color32::WHITE,
                         width.max(24.0),
                     )
@@ -4214,10 +4273,10 @@ impl TableFont {
         if is_code_cell(cell) { Self::Code } else { Self::Body }
     }
 
-    fn font(&self) -> egui::FontId {
+    fn font(&self, ui: &egui::Ui) -> egui::FontId {
         match self {
-            Self::Header => egui::FontId::proportional(11.0),
-            Self::Body => egui::FontId::proportional(13.0),
+            Self::Header => chat_font(ui, 11.0),
+            Self::Body => chat_font(ui, 13.0),
             Self::Code => egui::FontId::monospace(12.0),
         }
     }
@@ -4247,7 +4306,7 @@ fn chat_table_cell_width(ui: &egui::Ui, text: &str, font: TableFont) -> f32 {
         (text.to_string(), 0.0)
     };
     ui.painter()
-        .layout_no_wrap(text, font.font(), egui::Color32::WHITE)
+        .layout_no_wrap(text, font.font(ui), egui::Color32::WHITE)
         .rect
         .width()
         + extra
@@ -4270,6 +4329,7 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
                 egui::Label::new(
                     RichText::new(text.to_uppercase())
                         .semibold()
+                        .family(chat_semibold(ui))
                         .size(11.0)
                         .extra_letter_spacing(0.4)
                         .color(p.muted),
@@ -4350,7 +4410,7 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             let band = message_band(ui, top);
             let last = *last_user == Some(index);
             hover_action_row(ui, band, last && *idle, false, Align::Max, |ui| {
-                if super::small_button(ui, "Edit", p).clicked() {
+                if ui.add(super::Button::new("Edit", p)).clicked() {
                     asked.push(TranscriptAction::Edit(index));
                 }
             });
@@ -4432,10 +4492,10 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             let band = message_band(ui, top);
             let last = *last_assistant == Some(index);
             hover_action_row(ui, band, last && *idle, last, Align::Min, |ui| {
-                if super::small_button(ui, "Copy", p).clicked() {
+                if ui.add(super::Button::new("Copy", p)).clicked() {
                     super::copy(ui.ctx(), message.text.clone(), "answer");
                 }
-                if super::small_button(ui, "Retry", p).clicked()
+                if ui.add(super::Button::new("Retry", p)).clicked()
                     && let Some(user_index) = *last_user
                 {
                     asked.push(TranscriptAction::Retry(user_index));
@@ -4735,7 +4795,7 @@ fn reasoning_block(ui: &mut egui::Ui, reasoning: &str, key: u64, expanded: &mut 
         glyph::SIZE_S,
         color,
     );
-    let label = painter.layout_no_wrap("Thought process".to_owned(), egui::FontId::proportional(12.0), color);
+    let label = painter.layout_no_wrap("Thought process".to_owned(), chat_font(ui, 12.0), color);
     let text_left = rect.left() + space::S + glyph::SIZE_S + space::S;
     painter.galley(
         egui::pos2(text_left, rect.center().y - label.size().y / 2.0),
@@ -4836,16 +4896,16 @@ fn approval_card(
             ui.add_space(space::XXS);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
-                if ui.add(super::Button::new("Allow once", p).small().primary()).clicked() {
+                if ui.add(super::Button::new("Allow once", p).primary()).clicked() {
                     clicked.push((Choice::Once, call.clone()));
                 }
-                if super::small_button(ui, "Always (this session)", p).clicked() {
+                if ui.add(super::Button::new("Always (this session)", p)).clicked() {
                     clicked.push((Choice::Session, call.clone()));
                 }
-                if super::small_button(ui, "Always allow", p).clicked() {
+                if ui.add(super::Button::new("Always allow", p)).clicked() {
                     clicked.push((Choice::Always, call.clone()));
                 }
-                if ui.add(super::Button::new("Deny", p).small().danger()).clicked() {
+                if ui.add(super::Button::new("Deny", p).danger()).clicked() {
                     clicked.push((Choice::Deny, call.clone()));
                 }
             });
@@ -4976,12 +5036,7 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add(
-                            super::Button::new("", p)
-                                .small()
-                                .icon(super::Icon::Copy)
-                                .name("Copy result"),
-                        )
+                        .add(super::Button::new("", p).icon(super::Icon::Copy).name("Copy result"))
                         .on_hover_text("Copy result")
                         .clicked()
                     {
@@ -5823,9 +5878,7 @@ mod tests {
 
     fn inputs(streaming: bool) -> Inputs {
         Inputs {
-            provider: Provider::OpenAi,
-            endpoint: "https://api.openai.com/v1".into(),
-            model: "gpt".into(),
+            connections: Vec::new(),
             reveal_secrets: false,
             clusters: vec!["prod".into()],
             streaming,

@@ -30,6 +30,12 @@ pub struct Settings {
     pub theme: String,
     /// Size in points of the interface's body text. The whole interface scales with it.
     pub font_size: f32,
+    pub ui_font_family: String,
+    /// An absent value inherits the interface typeface.
+    pub ai_chat_font_family: Option<String>,
+    /// Distinguishes saved Inter/Hack selections from values written by older builds.
+    #[serde(default)]
+    pub font_defaults_updated: bool,
     /// Zoom of the whole interface on top of `font_size`; `None` follows the monitor, which makes
     /// it larger where the system leaves a high-resolution monitor at 100% (see [`crate::display`]).
     pub display_scale: Option<f32>,
@@ -39,6 +45,7 @@ pub struct Settings {
     pub log_tail_lines: i64,
     pub log_timestamps: bool,
     pub terminal_font_size: f32,
+    pub terminal_font_family: String,
     pub log_font_size: f32,
     /// Shell for local terminals; empty means `$SHELL`, or PowerShell on Windows.
     pub shell: String,
@@ -49,7 +56,10 @@ pub struct Settings {
     pub istioctl_path: String,
     /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
     pub observe_image: String,
-    /// API base URL for the selected BYOK Traffic query provider.
+    /// `None` identifies settings written before connections were introduced.
+    pub ai_connections: Option<Vec<crate::ai::Connection>>,
+    pub ai_default_connection: Option<u64>,
+    // Legacy settings kept for migration.
     pub ai_provider: crate::ai::Provider,
     pub ai_endpoint: String,
     /// Model name understood by the configured compatible endpoint.
@@ -72,13 +82,7 @@ pub struct Settings {
     /// again. Only removed from the AI preferences page.
     #[serde(default)]
     pub ai_allow_always: Vec<String>,
-    /// Model list cached from the provider's catalog for the AI settings page, with the time
-    /// (unix seconds) it was fetched and the provider endpoint it belongs to. Refreshed once a day.
-    #[serde(default)]
     pub ai_models: Vec<String>,
-    #[serde(default)]
-    pub ai_models_at: Option<u64>,
-    #[serde(default)]
     pub ai_models_for: Option<(crate::ai::Provider, String)>,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
@@ -182,19 +186,25 @@ impl Default for Settings {
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
             font_size: DEFAULT_FONT_SIZE,
+            ui_font_family: crate::theme::DEFAULT_UI_FONT.into(),
+            ai_chat_font_family: None,
+            font_defaults_updated: true,
             display_scale: None,
             window_fitted: false,
             // Same initial window as Lens' pod log view.
             log_tail_lines: 500,
             log_timestamps: false,
             terminal_font_size: 13.0,
+            terminal_font_family: crate::theme::DEFAULT_TERMINAL_FONT.into(),
             log_font_size: 12.5,
             shell: String::new(),
             helm_path: String::new(),
             istioctl_path: String::new(),
             observe_image: String::new(),
+            ai_connections: None,
+            ai_default_connection: None,
             ai_provider: crate::ai::Provider::default(),
-            ai_endpoint: "https://api.openai.com/v1".into(),
+            ai_endpoint: crate::ai::Provider::OpenAi.endpoint().into(),
             ai_model: crate::ai::Provider::OpenAi.model().into(),
             ai_chat_model: None,
             ai_reveal_secrets: false,
@@ -203,7 +213,6 @@ impl Default for Settings {
             ai_context_window: DEFAULT_CONTEXT_WINDOW,
             ai_allow_always: Vec::new(),
             ai_models: Vec::new(),
-            ai_models_at: None,
             ai_models_for: None,
             read_only: false,
         }
@@ -266,8 +275,19 @@ impl Settings {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(settings) => settings,
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(mut settings) => {
+                if !settings.font_defaults_updated {
+                    if settings.ui_font_family == "Inter" {
+                        settings.ui_font_family = crate::theme::DEFAULT_UI_FONT.into();
+                    }
+                    if settings.terminal_font_family == "Hack" {
+                        settings.terminal_font_family = crate::theme::DEFAULT_TERMINAL_FONT.into();
+                    }
+                    settings.font_defaults_updated = true;
+                }
+                settings
+            }
             Err(err) => {
                 let aside = path.with_extension("json.invalid");
                 tracing::warn!(
@@ -281,6 +301,68 @@ impl Settings {
                 Self::default()
             }
         }
+    }
+
+    pub fn migrate_ai_connections(&mut self) {
+        if self.ai_connections.is_some() {
+            return;
+        }
+        let has_key = match crate::ai::has_legacy_key(self.ai_provider) {
+            Ok(has_key) => has_key,
+            Err(error) => {
+                tracing::warn!("could not migrate AI connection: {error:#}");
+                return;
+            }
+        };
+        let legacy_configured = self.ai_provider != crate::ai::Provider::default()
+            || self.ai_endpoint != self.ai_provider.endpoint()
+            || self.ai_model != self.ai_provider.model()
+            || self.ai_chat_model.is_some();
+        let mut connections = Vec::new();
+        if has_key || legacy_configured {
+            connections.push(crate::ai::Connection {
+                id: 0,
+                name: self.ai_provider.name().into(),
+                provider: self.ai_provider,
+                endpoint: self.ai_endpoint.clone(),
+                model: self.ai_model.clone(),
+                chat_model: self.ai_chat_model.clone(),
+                models: if self.ai_models_for.as_ref() == Some(&(self.ai_provider, self.ai_endpoint.clone())) {
+                    self.ai_models.clone()
+                } else {
+                    Vec::new()
+                },
+                has_key,
+            });
+            self.ai_default_connection = Some(0);
+        }
+        self.ai_connections = Some(connections);
+    }
+
+    pub fn ai_connections(&self) -> &[crate::ai::Connection] {
+        self.ai_connections.as_deref().unwrap_or_default()
+    }
+
+    pub fn default_ai_connection(&self) -> Option<&crate::ai::Connection> {
+        let mut ready = self.ai_connections().iter().filter(|connection| connection.has_key);
+        ready
+            .clone()
+            .find(|connection| Some(connection.id) == self.ai_default_connection)
+            .or_else(|| ready.next())
+    }
+
+    pub fn ai_attempts(&self) -> Vec<crate::ai::Connection> {
+        let Some(primary) = self.default_ai_connection() else {
+            return Vec::new();
+        };
+        std::iter::once(primary)
+            .chain(
+                self.ai_connections()
+                    .iter()
+                    .filter(|other| other.id != primary.id && other.has_key),
+            )
+            .cloned()
+            .collect()
     }
 
     pub fn save(&self) {
@@ -340,6 +422,63 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_connections_use_default_then_list_order_and_skip_removed_keys() {
+        use crate::ai::{Connection, Provider};
+
+        let first = Connection {
+            id: 1,
+            has_key: true,
+            ..Connection::new(Provider::OpenAi)
+        };
+        let selected = Connection {
+            id: 2,
+            has_key: true,
+            ..Connection::new(Provider::Anthropic)
+        };
+        let third = Connection {
+            id: 3,
+            has_key: true,
+            ..Connection::new(Provider::Gemini)
+        };
+        let mut settings = Settings {
+            ai_connections: Some(vec![first, selected, third]),
+            ai_default_connection: Some(2),
+            ..Settings::default()
+        };
+        let order = |settings: &Settings| {
+            settings
+                .ai_attempts()
+                .iter()
+                .map(|connection| connection.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&settings), [2, 1, 3]);
+        settings.ai_connections.as_mut().unwrap()[1].has_key = false;
+        assert_eq!(order(&settings), [1, 3]);
+        settings.ai_default_connection = None;
+        assert_eq!(order(&settings), [1, 3]);
+    }
+
+    #[test]
+    fn old_font_defaults_migrate_once_and_other_families_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"ui_font_family":"Inter","terminal_font_family":"Menlo"}"#).unwrap();
+        let mut settings = Settings::load_from(&path);
+        assert_eq!(settings.ui_font_family, crate::theme::DEFAULT_UI_FONT);
+        assert_eq!(settings.terminal_font_family, "Menlo");
+
+        settings.ui_font_family = "Inter".into();
+        settings.terminal_font_family = "Hack".into();
+        settings.ai_chat_font_family = Some("Open Sans".into());
+        settings.save_to(&path).unwrap();
+        let restored = Settings::load_from(&path);
+        assert_eq!(restored.ui_font_family, "Inter");
+        assert_eq!(restored.terminal_font_family, "Hack");
+        assert_eq!(restored.ai_chat_font_family.as_deref(), Some("Open Sans"));
+    }
 
     #[test]
     fn font_size_steps_through_the_offered_sizes() {

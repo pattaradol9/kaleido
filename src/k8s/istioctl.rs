@@ -137,7 +137,11 @@ pub fn ensure_path() -> Result<Vec<PathBuf>> {
         if text.contains(PATH_BEGIN) {
             continue;
         }
-        let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        let sep = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
         std::fs::write(&rc, format!("{text}{sep}\n{block}"))
             .with_context(|| format!("couldn't update {}", rc.display()))?;
         written.push(rc);
@@ -236,8 +240,7 @@ pub fn references(path: &Path, configured: &str) -> Vec<String> {
         let hit = if named.components().count() > 1 {
             named == path || same(named)
         } else {
-            std::env::var_os("PATH")
-                .is_some_and(|p| std::env::split_paths(&p).any(|dir| same(&dir.join(configured))))
+            std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|dir| same(&dir.join(configured))))
         };
         if hit {
             found.push("Preferences > Istio uses it as the istioctl binary".to_string());
@@ -294,16 +297,18 @@ fn remove_as_admin(path: &Path) -> Result<()> {
     let text = path.to_str().context("the path isn't text")?;
     let status = if cfg!(target_os = "macos") {
         let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "do shell script \"rm -f -- \" & quoted form of \"{escaped}\" with administrator privileges"
-        );
+        let script =
+            format!("do shell script \"rm -f -- \" & quoted form of \"{escaped}\" with administrator privileges");
         std::process::Command::new("osascript").args(["-e", &script]).output()
     } else if cfg!(target_os = "linux") {
         std::process::Command::new("pkexec")
             .args(["rm", "-f", "--", text])
             .output()
     } else {
-        bail!("{} needs administrator rights to remove; delete it yourself", path.display());
+        bail!(
+            "{} needs administrator rights to remove; delete it yourself",
+            path.display()
+        );
     }
     .context("couldn't ask for administrator rights (is pkexec installed?)")?;
     if !status.status.success() {

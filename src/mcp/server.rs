@@ -976,10 +976,13 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn kaleido_istio_status(&self, Parameters(req): Parameters<ClusterRequest>) -> CallToolResult {
-        result(async {
-            let mesh = self.istio_mesh(&req.cluster, "kaleido_istio_status").await?;
-            Ok(crate::k8s::istio::status_json(&mesh))
-        }.await)
+        result(
+            async {
+                let mesh = self.istio_mesh(&req.cluster, "kaleido_istio_status").await?;
+                Ok(crate::k8s::istio::status_json(&mesh))
+            }
+            .await,
+        )
     }
 
     #[tool(
