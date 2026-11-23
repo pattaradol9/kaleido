@@ -2931,8 +2931,7 @@ pub fn page(
                         settings.ai_context_window,
                         view.chat.context_breakdown,
                         view.chat.turn_usage.map(|usage| usage.cache_read_tokens).unwrap_or(0),
-                        can_compact,
-                        &mut view.chat.want_compact,
+                        can_compact.then_some(&mut view.chat.want_compact),
                         p,
                     );
                 });
@@ -3402,8 +3401,7 @@ fn context_ring(
     window: u32,
     breakdown: Option<ContextBreakdown>,
     cache_read_tokens: u32,
-    can_compact: bool,
-    compact: &mut bool,
+    compact: Option<&mut bool>,
     p: &Palette,
 ) {
     let fraction = if window > 0 {
@@ -3550,7 +3548,7 @@ fn context_ring(
             popover_divider(ui, p);
             ui.add_space(space::S);
             ui.add_enabled(
-                can_compact,
+                compact.is_some(),
                 super::Button::new("Compact context", p).min_width(ui.available_width()),
             )
             .on_disabled_hover_text("Nothing to compact while the assistant is busy or the chat is empty")
@@ -3560,7 +3558,9 @@ fn context_ring(
         Some(popup) => {
             ctx.data_mut(|d| d.insert_temp(rect_id, popup.response.rect));
             if popup.inner {
-                *compact = true;
+                if let Some(compact) = compact {
+                    *compact = true;
+                }
                 dismissed = true;
             }
         }

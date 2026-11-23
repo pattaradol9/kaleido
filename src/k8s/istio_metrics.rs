@@ -658,7 +658,9 @@ mod tests {
         assert_eq!(r.gauges["min.uptime"], 100.0);
     }
 
-    fn round(at: Instant, pods: &[(&str, Role, &[(&str, f64)])]) -> Round {
+    type PodCounters<'a> = (&'a str, Role, &'a [(&'a str, f64)]);
+
+    fn round(at: Instant, pods: &[PodCounters]) -> Round {
         Round {
             at,
             readings: pods
