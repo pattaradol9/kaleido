@@ -284,7 +284,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
     dock.height = dock.height.clamp(120.0, max_height);
     let height = match (dock.open, dock.maximized) {
         // Closed, the dock is its tab row plus the hairline along its top edge.
-        (false, _) => size::TITLE_BAR + 1.0,
+        (false, _) => size::DOCK_TAB_ROW + 1.0,
         (true, true) => max_height + 20.0,
         (true, false) => dock.height,
     };
@@ -316,7 +316,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.set_height(size::TITLE_BAR);
+                ui.set_height(size::DOCK_TAB_ROW);
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (i, tab) in dock.tabs.iter().enumerate() {
@@ -403,7 +403,7 @@ fn dock_tab(ui: &mut egui::Ui, icon: super::Icon, title: &str, selected: bool, p
     let text_color = if selected { p.text } else { p.muted };
     let galley = ui.painter().layout_no_wrap(title.to_string(), font, text_color);
     let width = galley.size().x + 64.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, super::size::TITLE_BAR), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, size::DOCK_TAB_ROW), egui::Sense::click());
     let painter = ui.painter();
     let corners = egui::CornerRadius {
         nw: 6,

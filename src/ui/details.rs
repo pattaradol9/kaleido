@@ -511,12 +511,23 @@ fn header(
             // rows' menu is drawn from. Those that need a choice open a drop-down.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
+                // The assistant comes first and as a labelled button: it is where a reading of the
+                // object starts, and an icon alone among the edit icons would hide it.
+                if ui
+                    .add(super::Button::new("Ask AI", p).icon(super::Icon::Sparkle))
+                    .on_hover_text("Ask the assistant about this object, with its state already loaded")
+                    .clicked()
+                {
+                    actions.push(Action::AskAiAbout(target.clone()));
+                }
+                ui.add_space(space::S);
                 if target.key == "Service" {
                     service_forward(ui, conn, target, obj, forwards, p, actions);
                 }
                 for action in super::list::object_actions(conn, &target.key, obj) {
-                    // The Service's forwarding has its own buttons above, which know what is running.
-                    if target.key == "Service" && action.id == "forward" {
+                    // Drawn above as the labelled button, and the Service's forwarding has its own
+                    // buttons which know what is running.
+                    if action.id == "ask-ai" || (target.key == "Service" && action.id == "forward") {
                         continue;
                     }
                     if action.danger {

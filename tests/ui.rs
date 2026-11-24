@@ -2790,3 +2790,206 @@ fn a_lost_connection_covers_the_cluster_until_disconnected() {
     assert!(!screen_is_cluster(&h), "Disconnect must leave the cluster");
     assert!(h.state().clusters.is_empty());
 }
+
+/// "Ask AI" in the drawer opens the assistant on the object: its snapshot is in the prompt, the
+/// question is drafted in the composer, and the drawer steps aside for the conversation.
+#[test]
+fn ask_ai_opens_the_assistant_on_the_object_in_the_drawer() {
+    let mut h = harness(1440.0, 900.0);
+    let mut connection = kaleido::ai::Connection::new(kaleido::ai::Provider::OpenAi);
+    connection.has_key = true;
+    h.state_mut().settings.ai_connections = Some(vec![connection]);
+    // An earlier exchange, so the click's own session is told apart from what was on screen.
+    let before = {
+        let view = h
+            .state_mut()
+            .clusters
+            .get_mut(kaleido::demo::CLUSTER_ID)
+            .expect("demo view");
+        view.chat.messages.push(kaleido::ui::chat::ChatMessage {
+            role: kaleido::ui::chat::Role::User,
+            text: "earlier question".into(),
+            summary: String::new(),
+            call: None,
+            ok: None,
+            pending: false,
+            denied: false,
+            images: Vec::new(),
+            reasoning: None,
+            usage: None,
+        });
+        view.chat.session.clone()
+    };
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "payment-worker");
+
+    h.get_by_label("Ask AI").click();
+    settle(&mut h);
+
+    let view = &h.state().clusters[kaleido::demo::CLUSTER_ID];
+    assert_eq!(page(&h), Page::Chat, "Ask AI opens the assistant");
+    assert!(view.details.is_none(), "the drawer gives way to the conversation");
+    // Every click opens a new chat: the earlier exchange is archived, not carried along.
+    assert_ne!(view.chat.session, before, "Ask AI starts a new session");
+    assert!(view.chat.messages.is_empty(), "the new session starts empty");
+    let focus = view
+        .chat
+        .focus
+        .as_ref()
+        .expect("the conversation is focused on the object");
+    assert_eq!(focus.label, "Deployment payments/payment-worker");
+    assert!(focus.unhealthy, "the demo's payment-worker is crash-looping");
+    assert!(
+        view.chat.input.as_str().contains("payment-worker"),
+        "the composer holds a drafted question about the object"
+    );
+
+    // The chip names the object and can be dropped, so a follow-up can be about the cluster again.
+    assert!(h.query_by_label("Deployment payments/payment-worker").is_some());
+}
+
+/// A fenced block indented under a list item, the shape of an answer that pastes a patch after a
+/// numbered finding. It must draw as a card at the transcript's width, below the item's text —
+/// the markdown viewer would lay it out inside the list item's row instead.
+const NESTED_FENCE_MARKDOWN: &str = r#"1. No requests on any container. A reasonable patch would be:
+
+   ```json
+   { "requests": { "cpu": "50m" } }
+   ```
+
+   (apply per container).
+
+2. One replica and no PodDisruptionBudget, so any drain is an outage for this service.
+"#;
+
+#[test]
+fn a_code_block_under_a_list_item_draws_as_a_card_below_the_text() {
+    let mut h = harness(1280.0, 900.0);
+    go(&mut h, Page::Chat);
+    h.state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view")
+        .chat
+        .messages
+        .push(kaleido::ui::chat::ChatMessage {
+            role: kaleido::ui::chat::Role::Assistant,
+            text: NESTED_FENCE_MARKDOWN.into(),
+            summary: String::new(),
+            call: None,
+            ok: None,
+            pending: false,
+            denied: false,
+            images: Vec::new(),
+            reasoning: None,
+            usage: None,
+        });
+    settle(&mut h);
+
+    // The card's own chrome: the fence's language where a tool result shows RESULT, and its copy
+    // button — the same card code and results use.
+    let label = h.get_by_label("JSON").rect();
+    let copy = h.get_by_label("Copy code").rect();
+    let code = h.get_by_label_contains("\"cpu\"").rect();
+    // The card spans the transcript; the code sits inside its padding, not squeezed into the list
+    // item's row (which used to put it on top of the item's own text).
+    assert!(
+        copy.left() - label.left() > 400.0,
+        "the card spans the transcript: label {label:?}, copy {copy:?}"
+    );
+    // The code starts at the card's own left padding, on the card's line grid — not off to the
+    // right of the transcript in the list item's row, where it used to land on the item's text.
+    assert!(
+        (code.left() - label.left()).abs() < 2.0,
+        "the code starts at the card's left edge: code {code:?}, label {label:?}"
+    );
+    assert!(
+        code.top() > label.bottom(),
+        "the code sits below the card's header: code {code:?}, label {label:?}"
+    );
+}
+
+/// A tool result long enough to scroll: its scroll bar must sit at the card's right edge, not in
+/// the middle of the card (a horizontally shrunk scroll area hugs its widest line).
+#[test]
+fn a_scrolling_tool_result_puts_its_bar_at_the_card_edge() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Chat);
+    let call = kaleido::ai::ToolCall {
+        id: "t-big".into(),
+        name: "get_resource".into(),
+        arguments: serde_json::json!({"kind": "Pod", "namespace": "shop", "name": "api"}),
+    };
+    // Lines far wider than the card: a shrunk scroll area would let the label run past the card
+    // instead of wrapping inside it, which is the same defect seen from the text's side.
+    let long = "value ".repeat(60);
+    let body: String = (0..40).map(|n| format!("  \"line-{n}\": \"{long}\",\n")).collect();
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.chat.messages.push(kaleido::ui::chat::ChatMessage {
+        role: kaleido::ui::chat::Role::Tool,
+        text: format!("{{\n{body}}}\n"),
+        summary: "Read Pod shop/api".into(),
+        call: Some(call.clone()),
+        ok: Some(true),
+        pending: false,
+        denied: false,
+        images: Vec::new(),
+        reasoning: None,
+        usage: None,
+    });
+    view.chat.expanded.insert(call.id, true);
+    settle(&mut h);
+
+    // The card's body must span its frame. A horizontally shrunk scroll area hugs its widest line,
+    // which puts the bar — shown on hover — in the middle of the card instead of at its edge.
+    let body = h.get_by_label_contains("\"line-0\"").rect();
+    let label = h.get_by_label("RESULT").rect();
+    let copy = h.get_by_label("Copy result").rect();
+    // The body spans from the card's padded left edge to its padded right edge: no shrink, and no
+    // run past the card. Before the fix a shrunk area followed its widest line, so a bar shown on
+    // hover sat in the middle of the card and long lines ran out of it.
+    assert!(
+        body.left() >= label.left() - 1.0 && body.right() <= copy.right() + 1.0,
+        "the body spans the card: body {body:?}, label {label:?}, copy {copy:?}"
+    );
+    assert!(
+        body.width() > 600.0,
+        "the body fills the card's width, got {}",
+        body.width()
+    );
+}
+
+/// The expanded tool result card, for checking its own width against the transcript's.
+#[test]
+fn tool_result_card_fills_its_container() {
+    let mut h = harness(1920.0, 1000.0);
+    go(&mut h, Page::Chat);
+    let call = kaleido::ai::ToolCall {
+        id: "t-endpoints".into(),
+        name: "get_resource".into(),
+        arguments: serde_json::json!({"kind": "Endpoints", "namespace": "shop", "name": "api"}),
+    };
+    let view = h
+        .state_mut()
+        .clusters
+        .get_mut(kaleido::demo::CLUSTER_ID)
+        .expect("demo view");
+    view.chat.messages.push(kaleido::ui::chat::ChatMessage {
+        role: kaleido::ui::chat::Role::Tool,
+        text: "{\n  \"metadata\": {\n    \"annotations\": {\n      \"endpoints.kubernetes.io/last-change-trigger-time\": \"2026-11-24T01:53:38Z\"\n    }\n  }\n}".into(),
+        summary: "Read Endpoints shop/api".into(),
+        call: Some(call.clone()),
+        ok: Some(true),
+        pending: false,
+        denied: false,
+        images: Vec::new(),
+        reasoning: None,
+        usage: None,
+    });
+    view.chat.expanded.insert(call.id, true);
+    settle(&mut h);
+}

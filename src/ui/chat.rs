@@ -84,6 +84,8 @@ const CONTEXT_ROW: f32 = 24.0;
 /// The cap, in points, on one table column: content wider than this wraps inside the column, so
 /// one long name cannot stretch an answer's table across the whole transcript.
 const TABLE_COLUMN_MAX: f32 = 320.0;
+/// Wider columns can wrap down to this width before the table needs horizontal scrolling.
+const TABLE_COLUMN_MIN: f32 = 96.0;
 
 /// The longest edge an attached image keeps; anything longer is downscaled before it is staged.
 const MAX_EDGE: u32 = 2000;
@@ -192,10 +194,6 @@ const HEADING_1: f32 = 18.0;
 /// app's interface chrome stays at the font's own tight row height, so this is set only inside the
 /// chat's markdown theme.
 const LINE_HEIGHT_RATIO: f32 = 1.6;
-
-/// The widest the conversation column gets. Past it the transcript and the composer center
-/// instead of stretching prose across the window, the way ZCode's `max-w-6xl` column does.
-const COLUMN_MAX: f32 = 960.0;
 
 /// The width the user bubble may reach, as a share of the transcript's content width. ZCode caps
 /// the bubble at `max-w-xl` (576).
@@ -460,6 +458,13 @@ pub struct ChatState {
     pub error: Option<String>,
     /// Markdown layout per assistant message, keyed by a hash of the message's text.
     pub caches: HashMap<u64, CommonMarkCache>,
+    /// The object "Ask AI about this object" pointed this conversation at, with the snapshot taken
+    /// at that moment. It rides in the system prompt of every turn until the user drops the chip
+    /// over the composer, so follow-up questions stay about the same object.
+    pub focus: Option<crate::ai::brief::Focus>,
+    /// The composer must take the focus on its next draw. Set when the page is opened from outside
+    /// (the drawer's "Ask AI"), where the field does not exist yet in that frame.
+    pub focus_input: bool,
 }
 
 impl Default for ChatState {
@@ -512,6 +517,8 @@ impl Default for ChatState {
             awaiting: false,
             error: None,
             caches: HashMap::new(),
+            focus: None,
+            focus_input: false,
         }
     }
 }
@@ -555,6 +562,8 @@ impl ChatState {
         self.iterations = 0;
         self.awaiting = false;
         self.error = None;
+        self.focus = None;
+        self.focus_input = false;
         self.dirty = true;
         self.force_save = true;
     }
@@ -931,6 +940,8 @@ fn load_session_from(base: &Path, cluster_id: &str, chat: &mut ChatState, id: &s
     chat.iterations = 0;
     chat.awaiting = false;
     chat.error = None;
+    chat.focus = None;
+    chat.focus_input = false;
     chat.session = id.to_string();
     chat.session_started = started;
     chat.messages = messages;
@@ -1548,6 +1559,7 @@ fn begin_turn(chat: &mut ChatState, ctx: &egui::Context, scene: Scene, inputs: &
         namespaces,
         kinds,
         connected: inputs.clusters.join(", "),
+        focus: chat.focus.as_ref().map(|focus| focus.brief.clone()),
     });
     // The mode rides along every turn: the model must know what it may do before it picks tools,
     // so a Plan-mode answer proposes instead of calling write tools it would be refused anyway.
@@ -2468,19 +2480,13 @@ pub fn page(
     // only know its previous size, and a one-frame lag is imperceptible while a stale
     // underestimate would clip the card's bottom or the error line.
     let height = (ui.available_height() - view.chat.composer_height).max(80.0);
-    // One explicit content width for the whole transcript, measured before the scrollbar: a card
-    // may never wrap differently from one frame to the next because the scrollbar appeared or the
-    // window changed, or the markdown cache would be reused at a layout it was not built for (see
-    // [`render_message`]).
     let own = ui.available_rect_before_wrap();
-    // ZCode's conversation column: prose and cards never stretch across a wide window. Past
-    // [`COLUMN_MAX`] the content is inset evenly from both sides and the scroll bar stays at the
-    // panel edge, so the reading measure holds however wide the window gets.
     let reach = (space::XL - space::S).max(0.0);
-    // The reading column: [`COLUMN_MAX`] at most, inset evenly once the window outgrows it, so the
-    // transcript and the composer share one measure instead of prose stretching full width.
-    // `inset` is what both sides give up; the scroll bar's `reach` is added on the right alone.
-    let card_width = (own.width() - 2.0 * space::M).clamp(200.0, COLUMN_MAX);
+    let table_bounds = own.x_range().shrink(space::M);
+    // Prose and the composer share one width, and that width is the panel's: the conversation
+    // fills whatever the window gives it, so resizing the window resizes the transcript with it.
+    // Only the panel's own side margin is kept, so the column never touches the window edge.
+    let card_width = table_bounds.span().max(200.0);
     let inset = ((own.width() - card_width) / 2.0).max(0.0);
     let mut clicked: Vec<(Choice, ToolCall)> = Vec::new();
     let mut asked: Vec<TranscriptAction> = Vec::new();
@@ -2538,6 +2544,7 @@ pub fn page(
                 } = &mut view.chat;
                 let mut render = Render {
                     card_width,
+                    table_bounds,
                     caches,
                     textures: Textures {
                         map: textures,
@@ -2574,8 +2581,8 @@ pub fn page(
                             // An unfinished answer's last code fence is still open; closing it
                             // keeps the viewer from swallowing the tail as one raw block.
                             let text = close_fences(&scratch.text);
-                            for block in split_blocks(&text) {
-                                render_block_segment(ui, |ui| match block {
+                            for (index, block) in split_blocks(&text).into_iter().enumerate() {
+                                render_block_segment(ui, index, |ui| match block {
                                     // The scratch cache serves the whole preview: the text
                                     // changes every frame, so per-text entries in the
                                     // persistent `caches` would grow without bound and never
@@ -2584,8 +2591,9 @@ pub fn page(
                                         egui_commonmark::CommonMarkViewer::new().show(ui, &mut scratch.cache, &text);
                                     }
                                     Block::Table(table) => {
-                                        render_chat_table(ui, &table, p);
+                                        render_chat_table(ui, &table, table_bounds, p);
                                     }
+                                    Block::Code(block) => code_card(ui, &block, p),
                                 });
                             }
                         });
@@ -2677,7 +2685,7 @@ pub fn page(
                 }
             });
         // The page moves on at its own width: a parent that sized itself to the child would grow
-        // wider by `reach` every frame, and the composer must follow the inset width, not the
+        // wider by `reach` every frame, and the composer must follow the column's width, not the
         // reach.
         let used = transcript.min_rect();
         let bottom = used.max.y.max(own.min.y);
@@ -2776,7 +2784,7 @@ pub fn page(
 
     // The composer card: staged images over the text field, with attach, model and send under it.
     // A clear gap between the conversation and the composer keeps the two regions apart. The card
-    // shares the transcript's reading column, so the two never drift out of line on a wide window.
+    // spans the transcript's column, so the two never drift out of line and both follow the window.
     ui.add_space(space::L);
     let column = egui::Rect::from_min_max(
         egui::pos2(ui.cursor().left() + inset, ui.cursor().top()),
@@ -2816,6 +2824,11 @@ pub fn page(
     // ZCode's input shell: a raised card with `rounded-2xl` (its one approved 2xl control), a
     // hairline border that takes the accent while the field holds focus, and a soft shadow so the
     // composer reads as the floating anchor of the page.
+    // A composer focus asked for from another page lands here, on the frame the field is drawn: the
+    // request cannot be honoured in the frame that asked, since the field did not exist yet.
+    if std::mem::take(&mut view.chat.focus_input) {
+        ui.memory_mut(|mem| mem.request_focus(input_id));
+    }
     let focused = ui.memory(|mem| mem.has_focus(input_id));
     let composer = egui::Frame::new()
         .fill(p.card)
@@ -2838,6 +2851,22 @@ pub fn page(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = space::S;
+
+            // The object the question is about, when "Ask AI" opened the conversation from its
+            // drawer: a chip that can be dropped, since the snapshot beside it is only a starting
+            // point and the user may want to ask about the whole cluster again.
+            if let Some(focus) = &view.chat.focus {
+                let label = focus.label.clone();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    super::glyph::show(ui, super::Icon::Sparkle, glyph::SIZE_S, p.accent);
+                    super::chip(ui, &label, p.accent)
+                        .on_hover_text("This question is about this object. Click to copy its name.");
+                    if super::mini_close(ui, "Ask about the whole cluster instead", p) {
+                        view.chat.focus = None;
+                    }
+                });
+            }
 
             // The strip of staged images, each with a remove button beside it.
             if !view.chat.attachments.is_empty() {
@@ -3950,7 +3979,81 @@ fn weight_text(data: &str) -> String {
 /// The transcript's empty state, after ZCode's draft screen: a centered greeting with the
 /// assistant's mark above it, one quiet line of explanation, then the suggestions as a wrapping
 /// row of outline pills — the same control language as the composer below.
+///
+/// When the drawer's "Ask AI" brought the user here, the greeting names the object instead and the
+/// pills give way: the question is already drafted in the composer, and a pill would replace it.
 fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
+    let Some(focus) = view.chat.focus.as_ref() else {
+        for_cluster(ui, view, p);
+        return;
+    };
+    let (label, brief) = (focus.label.clone(), focus.brief.clone());
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.12).clamp(space::XL, 120.0));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 14.0, p.tint(p.accent, p.bg, 0.12));
+        super::Icon::Sparkle.paint(ui.painter(), rect.center(), 22.0, p.accent);
+        ui.add_space(space::M);
+        ui.label(
+            RichText::new(format!("About {label}"))
+                .size(22.0)
+                .medium()
+                .family(chat_semibold(ui))
+                .color(p.text),
+        );
+        ui.add_space(space::XS);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "This snapshot is already in the prompt. Send the question below, or ask something else about it.",
+                )
+                .size(TEXT_CAPTION)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(space::L);
+        // The snapshot itself, as the assistant received it: the user can check what was read
+        // without spending a turn on it, and see which fact the answer will build on.
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(720.0));
+            egui::Frame::new()
+                .fill(p.tint(p.text, p.panel, 0.03))
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(radius::L)
+                .inner_margin(margin(space::L))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // Left-aligned inside the card: the brief's own indentation is what shows which
+                    // pods and warnings belong under which line, and centering would scramble it.
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(brief_text(&brief)).size(TEXT_SM).color(p.muted)).wrap());
+                    });
+                });
+        });
+    });
+}
+
+/// The snapshot as the empty state shows it: the markdown markers stripped, since the card is plain
+/// text and a stray `###` would read as noise rather than as a heading.
+fn brief_text(brief: &str) -> String {
+    brief
+        .lines()
+        .map(|line| match line.strip_prefix("### ") {
+            Some(title) => title.to_string(),
+            // The layout drops leading spaces, so a nested bullet gets a visible indent marker
+            // instead: it still reads as belonging to the line above it.
+            None => match line.strip_prefix("  ") {
+                Some(nested) => format!("    {nested}"),
+                None => line.to_string(),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The greeting for a conversation about the whole cluster, with the suggestion pills.
+fn for_cluster(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.22).clamp(space::XXL, 180.0));
         let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
@@ -3976,9 +4079,9 @@ fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             .wrap(),
         );
         ui.add_space(space::XL);
-        // The pills flow across the column in rows, wrapping at the reading width.
+        // The pills flow across the column in rows, wrapping at its full width.
         let gap = space::S;
-        let total = ui.available_width().min(COLUMN_MAX - 2.0 * space::M);
+        let total = ui.available_width();
         let mut row: Vec<(super::Icon, &str, &str)> = Vec::new();
         let mut row_w = 0.0;
         for suggestion in SUGGESTIONS {
@@ -4077,10 +4180,9 @@ fn suggestion_pill(ui: &mut egui::Ui, icon: super::Icon, title: &str, width: f32
 /// What rendering one transcript line needs from the chat state, bundled to keep
 /// [`render_message`]'s arguments short.
 struct Render<'a> {
-    /// The width every message card wraps at: the transcript's content width minus the cards' side
-    /// margins, measured once per page render so a message can never be laid out at two widths
-    /// (a markdown cache reused at a different width would render a layout it was not built for).
+    /// The reading width, measured before the scrollbar.
     card_width: f32,
+    table_bounds: egui::Rangef,
     caches: &'a mut HashMap<u64, CommonMarkCache>,
     textures: Textures<'a>,
     /// Calls whose RBAC precheck is still running; their cards hold the buttons back.
@@ -4162,11 +4264,23 @@ fn markdown_theme(ui: &mut egui::Ui, p: &Palette) {
     style.spacing.item_spacing.y = space::S;
 }
 
-/// One block of an assistant message: markdown prose the viewer renders, or a pipe table the
-/// page renders in its own table style.
+/// One block of an assistant message: markdown prose the viewer renders, a pipe table or a code
+/// block the page renders in its own style.
 enum Block {
     Text(String),
     Table(MarkdownTable),
+    Code(CodeBlock),
+}
+
+/// A fenced code block, rendered as a card of its own rather than by the markdown viewer: the
+/// viewer's block is laid out inside whatever row it appears in, so an indented one lands on the
+/// item's text and a top-level one carries none of the app's chrome. The card is the same one a
+/// tool result uses, so code reads the same wherever it appears.
+struct CodeBlock {
+    /// The fence's info string, e.g. `json`: the syntax to highlight with. Empty for none.
+    lang: String,
+    /// The block's lines, without the fence markers.
+    code: String,
 }
 
 /// A markdown pipe table, already parsed into cells.
@@ -4180,13 +4294,14 @@ struct MarkdownTable {
 /// Splits an assistant message into prose blocks and pipe tables. Tables outside code fences are
 /// lifted out verbatim, so [`render_chat_table`] can lay them out; everything else stays in its
 /// original text, which the markdown viewer renders exactly as if the tables were still there.
+///
+/// A fenced block indented under a list item is lifted out too, de-indented, and sent on as a block
+/// of its own: the viewer lays a list item's content out inside `horizontal_wrapped`, so a fence
+/// left in place becomes a code widget inside that row and paints over the item's text.
 fn split_blocks(text: &str) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut prose = String::new();
     let mut lines = text.lines().peekable();
-    // The current fenced code block's marker ("```" or "~~~"), when one is open. Tables inside
-    // a fence are just text and must reach the viewer untouched.
-    let mut fence: Option<(char, usize)> = None;
 
     let flush = |prose: &mut String, blocks: &mut Vec<Block>| {
         if !prose.trim().is_empty() {
@@ -4196,61 +4311,80 @@ fn split_blocks(text: &str) -> Vec<Block> {
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
         // Fences: three or more backticks or tildes open a block (optionally with an info
         // string like ```rust), and a run of the same marker at least as long closes it.
         let c = trimmed.chars().next().unwrap_or(' ');
         let run = trimmed.chars().take_while(|&x| x == c).count();
         if (c == '`' || c == '~') && run >= 3 {
-            let rest = &trimmed[run..];
-            let closes = fence
-                .as_ref()
-                .is_some_and(|(open_c, open_count)| *open_c == c && run >= *open_count && rest.trim().is_empty());
-            let opens = fence.is_none() && (rest.trim().is_empty() || !rest.contains(c));
-            if closes || opens {
-                fence = if closes { None } else { Some((c, run)) };
-                prose.push_str(line);
-                prose.push('\n');
-                continue;
-            }
-        }
-        if fence.is_none() {
-            // A table starts at a line containing a pipe whose next line is a delimiter row.
-            if line.contains('|') && lines.peek().is_some_and(|next| parse_aligns(next).is_some()) {
-                let header = split_row(line);
-                let aligns = parse_aligns(lines.next().expect("peeked")).expect("checked above");
-                let mut rows = Vec::new();
-                while let Some(row) = lines.peek() {
-                    if !row.contains('|') || row.trim_start().starts_with("```") || row.trim_start().starts_with("~~~")
-                    {
+            let info = trimmed[run..].trim();
+            if !info.contains(c) {
+                // Every fence becomes a card of its own: the viewer's own block carries none of
+                // the app's chrome, and a fence indented under a list item is laid out inside
+                // that item's row, where it paints over the item's text.
+                let mut code = String::new();
+                let mut closed = false;
+                for next in lines.by_ref() {
+                    let next_trimmed = next.trim_start();
+                    let next_indent = next.len() - next_trimmed.len();
+                    let closed_run = next_trimmed.chars().take_while(|&x| x == c).count();
+                    if closed_run >= run && next_trimmed[closed_run..].trim().is_empty() {
+                        closed = true;
                         break;
                     }
-                    let mut cells = split_row(lines.next().expect("peeked"));
-                    cells.resize(header.len().max(cells.len()), String::new());
-                    rows.push(cells);
+                    // The block's own indent comes off with the fence's, so a nested block lines
+                    // up the same as a top-level one.
+                    let mut dedented = next.to_string();
+                    dedented.drain(..next_indent.min(indent));
+                    code.push_str(&dedented);
+                    code.push('\n');
                 }
-                let width = header.len().max(aligns.len());
+                // An unterminated fence belongs to an answer still streaming: the card draws what
+                // has arrived, and the closing line lands in it a frame later.
+                let _ = closed;
                 flush(&mut prose, &mut blocks);
-                blocks.push(Block::Table(MarkdownTable {
-                    header: {
-                        let mut header = header;
-                        header.resize(width, String::new());
-                        header
-                    },
-                    rows: rows
-                        .into_iter()
-                        .map(|mut row| {
-                            row.resize(width, String::new());
-                            row
-                        })
-                        .collect(),
-                    aligns: {
-                        let mut aligns = aligns;
-                        aligns.resize(width, Align::LEFT);
-                        aligns
-                    },
+                blocks.push(Block::Code(CodeBlock {
+                    lang: info.to_string(),
+                    code,
                 }));
                 continue;
             }
+        }
+        // A table starts at a line containing a pipe whose next line is a delimiter row.
+        if line.contains('|') && lines.peek().is_some_and(|next| parse_aligns(next).is_some()) {
+            let header = split_row(line);
+            let aligns = parse_aligns(lines.next().expect("peeked")).expect("checked above");
+            let mut rows = Vec::new();
+            while let Some(row) = lines.peek() {
+                if !row.contains('|') || row.trim_start().starts_with("```") || row.trim_start().starts_with("~~~") {
+                    break;
+                }
+                let mut cells = split_row(lines.next().expect("peeked"));
+                cells.resize(header.len().max(cells.len()), String::new());
+                rows.push(cells);
+            }
+            let width = header.len().max(aligns.len());
+            flush(&mut prose, &mut blocks);
+            blocks.push(Block::Table(MarkdownTable {
+                header: {
+                    let mut header = header;
+                    header.resize(width, String::new());
+                    header
+                },
+                rows: rows
+                    .into_iter()
+                    .map(|mut row| {
+                        row.resize(width, String::new());
+                        row
+                    })
+                    .collect(),
+                aligns: {
+                    let mut aligns = aligns;
+                    aligns.resize(width, Align::LEFT);
+                    aligns
+                },
+            }));
+            continue;
         }
         prose.push_str(line);
         prose.push('\n');
@@ -4323,10 +4457,6 @@ fn parse_aligns(line: &str) -> Option<Vec<Align>> {
     Some(aligns)
 }
 
-/// One answer's pipe table, drawn as a card in the app's own table style. Column widths are
-/// measured from the cells themselves — one line of text per cell, capped at [`TABLE_COLUMN_MAX`]
-/// and scaled down to fit the transcript — so the table hugs its content instead of negotiating
-/// widths through a sizing pass. Rows grow when a capped column wraps its text.
 /// Renders one markdown block in its own full-width vertical segment. egui rounds widget
 /// positions to physical pixels, and at a fractional points-per-point the rounding of a wrap
 /// layout's cursor — which decides how much width the next element gets — moves with the scroll
@@ -4334,7 +4464,7 @@ fn parse_aligns(line: &str) -> Option<Vec<Align>> {
 /// different height, from one frame to the next, and the whole transcript below it jumps by
 /// that block's height. A dedicated full-width segment pins every block's width, so its height
 /// depends only on its content.
-fn render_block_segment(ui: &mut egui::Ui, render: impl FnOnce(&mut egui::Ui)) {
+fn render_block_segment(ui: &mut egui::Ui, index: usize, render: impl FnOnce(&mut egui::Ui)) {
     let top = ui.cursor().top();
     let left = ui.cursor().left();
     let width = ui.available_width();
@@ -4343,157 +4473,165 @@ fn render_block_segment(ui: &mut egui::Ui, render: impl FnOnce(&mut egui::Ui)) {
     // offset — a block rendered beyond that moving bound would get a degenerate rect, measure
     // near-zero, and the transcript's height would collapse and recover frame by frame.
     let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + width, f32::INFINITY));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(index).max_rect(rect));
     render(&mut child);
     // The parent moves on by the block's real height, taken from the child's own bounds, so
     // the content's measured height always includes every block, every frame.
     ui.advance_cursor_after_rect(child.min_rect());
 }
 
-fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, p: &Palette) {
-    // The cell's own inset: ZCode's table cells pad 12 points horizontally and 8 vertically. It
-    // is part of the measured column widths so a wrapped cell never runs under its rule.
-    const CELL_PAD: f32 = space::M;
-    let cell_pad = CELL_PAD;
-    // The natural one-line width of each column, padding included. A column is never squeezed
-    // below this: when the table does not fit the transcript, it scrolls sideways instead, so a
-    // header like "Desired" stays on one line rather than breaking into "Desir/ed".
-    let measured: Vec<f32> = (0..table.header.len())
+fn fit_table_columns(preferred: &[f32], available: f32) -> Vec<f32> {
+    let total: f32 = preferred.iter().sum();
+    if total <= available {
+        let extra = (available - total) / preferred.len() as f32;
+        return preferred.iter().map(|width| width + extra).collect();
+    }
+
+    let minimum: f32 = preferred.iter().map(|width| width.min(TABLE_COLUMN_MIN)).sum();
+    let flexible = total - minimum;
+    let share = if flexible > 0.0 {
+        ((available - minimum) / flexible).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    preferred
+        .iter()
+        .map(|&width| {
+            let min = width.min(TABLE_COLUMN_MIN);
+            min + (width - min) * share
+        })
+        .collect()
+}
+
+fn render_chat_table(parent: &mut egui::Ui, table: &MarkdownTable, bounds: egui::Rangef, p: &Palette) {
+    let cell_pad = space::M;
+    let preferred: Vec<f32> = (0..table.header.len())
         .map(|index| {
-            let header = chat_table_text(&table.header[index]);
-            let mut width = chat_table_cell_width(ui, &header, TableFont::Header) + 0.4 * header.chars().count() as f32;
+            let mut width = chat_table_cell_width(parent, &table.header[index], TableFont::Header);
             for row in &table.rows {
-                let cell = row.get(index).map(String::as_str).unwrap_or("");
-                width = width.max(chat_table_cell_width(ui, cell, TableFont::from_cell(cell)));
+                let cell = &row[index];
+                width = width.max(chat_table_cell_width(parent, cell, TableFont::from_cell(cell)));
             }
             (width + 2.0 * cell_pad).min(TABLE_COLUMN_MAX)
         })
         .collect();
 
-    // A table uses the column's full width, as a markdown table does in ZCode: a narrower one
-    // stretches to fill it, and a wider one keeps its natural columns and scrolls sideways.
-    let available = ui.available_width();
-    let natural: f32 = measured.iter().sum();
-    let widths: Vec<f32> = if natural < available && !measured.is_empty() {
-        // Distribute the slack proportionally, so every column grows a little and the table
-        // reads as one block rather than a ragged left-aligned cluster.
-        let slack = available - natural;
-        let share = slack / measured.len() as f32;
-        measured.iter().map(|w| w + share).collect()
-    } else {
-        measured
-    };
-    let table_width: f32 = widths.iter().sum();
+    let frame = egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(radius::L);
+    let border_width = frame.total_margin().sum().x;
+    let reading_column = parent.available_rect_before_wrap().x_range();
+    let natural = preferred.iter().sum::<f32>() + border_width;
+    let outer_width = reading_column.span().max(natural).min(bounds.span());
+    if outer_width <= border_width {
+        return;
+    }
+    let rightmost_left = (bounds.max - outer_width).max(bounds.min);
+    let left = (reading_column.center() - outer_width / 2.0).clamp(bounds.min, rightmost_left);
+    let available = outer_width - border_width;
+    let widths = fit_table_columns(&preferred, available);
+    let table_width = widths.iter().sum::<f32>().max(available);
 
-    // Row heights from the wrapped text: a column capped at [`TABLE_COLUMN_MAX`] may still need
-    // more than one line, and the row grows to hold it instead of clipping.
-    let row_heights: Vec<f32> = table
-        .rows
-        .iter()
-        .map(|row| {
-            let mut height: f32 = 30.0;
-            for (index, cell) in row.iter().enumerate() {
-                let width = widths.get(index).copied().unwrap_or(120.0) - 2.0 * cell_pad;
-                let height_needed = ui
-                    .painter()
-                    .layout(
-                        chat_table_text(cell),
-                        TableFont::from_cell(cell).font(ui),
-                        egui::Color32::WHITE,
-                        width.max(24.0),
-                    )
-                    .rect
-                    .height();
-                height = height.max(height_needed + 2.0 * space::S);
-            }
-            height
-        })
-        .collect();
+    parent.add_space(space::XS);
+    let top = parent.cursor().top();
+    let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + outer_width, f32::INFINITY));
+    let mut table_ui = parent.new_child(egui::UiBuilder::new().max_rect(rect));
 
-    ui.add_space(space::XS);
     // A table wider than the column scrolls sideways. The app's scroll bars float with zero
     // dormant opacity, so a bar that is not hovered is invisible — which on a table reads as
     // clipped data. This one scope keeps its bar drawn, so the overflow is always announced.
-    egui::Frame::new()
-        .fill(p.card)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(radius::L)
-        .inner_margin(egui::Margin::ZERO)
-        .show(ui, |ui| {
-            ui.set_width(available);
-            ui.scope(|ui| {
-                let scroll = &mut ui.style_mut().spacing.scroll;
-                scroll.floating_allocated_width = scroll.bar_width;
-                scroll.dormant_handle_opacity = 0.55;
-                scroll.dormant_background_opacity = 0.10;
-                egui::ScrollArea::horizontal()
-                    .id_salt(egui::Id::new(("ai-chat-table-x", text_key(&table.header.join("|")))))
-                    .auto_shrink([false, true])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .show(ui, |ui| {
-                        ui.set_width(table_width.max(available));
-                        // The rows are laid out by hand — every cell in an exact-size child of known
-                        // bounds — rather than by egui_extras' TableBuilder. That one skips rows
-                        // outside the visible clip range even with virtual scrolling off, so a table
-                        // inside the transcript's own scroll area would allocate only its visible
-                        // rows, and the transcript's measured height would collapse and recover as the
-                        // table crossed the viewport edge — which the scroll position then rode like a
-                        // spring.
-                        let left = ui.cursor().left();
-                        let top = ui.cursor().top();
-                        let mut offsets: Vec<f32> = Vec::with_capacity(widths.len());
-                        let mut x = 0.0;
-                        for width in &widths {
-                            offsets.push(x);
-                            x += width;
-                        }
-                        let row_width = x.max(available);
-
-                        let row = |ui: &mut egui::Ui, top: f32, cells: &[String], height: f32, header: bool| {
-                            for (index, cell) in cells.iter().enumerate() {
-                                let width = widths.get(index).copied().unwrap_or(120.0);
-                                let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
-                                let cell_rect = egui::Rect::from_min_size(
-                                    egui::pos2(left + offsets[index] + cell_pad, top),
-                                    egui::vec2((width - 2.0 * cell_pad).max(24.0), height),
-                                );
-                                let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
-                                chat_table_cell(&mut cell_ui, cell, align, header, p);
-                            }
-                            ui.advance_cursor_after_rect(egui::Rect::from_min_size(
-                                egui::pos2(left, top),
-                                egui::vec2(row_width, height),
-                            ));
-                        };
-
-                        // ZCode's table: a border under every row and none under the last, the header
-                        // in the weakest text color, and no vertical rules at all.
-                        let header_height = 34.0;
-                        row(ui, top, &table.header, header_height, true);
-                        ui.painter().hline(
-                            left..=left + row_width,
-                            top + header_height - 1.0,
-                            Stroke::new(1.0, p.border),
-                        );
-                        let mut y = top + header_height;
-                        for (row_index, cells) in table.rows.iter().enumerate() {
-                            let last = row_index + 1 == table.rows.len();
-                            let height = row_heights[row_index];
-                            row(ui, y, cells, height, false);
-                            y += height;
-                            if !last {
-                                ui.painter()
-                                    .hline(left..=left + row_width, y - 1.0, Stroke::new(1.0, p.border));
-                            }
+    frame.show(&mut table_ui, |ui| {
+        ui.set_width(available);
+        ui.scope(|ui| {
+            let scroll = &mut ui.style_mut().spacing.scroll;
+            scroll.floating_allocated_width = scroll.bar_width;
+            scroll.dormant_handle_opacity = 0.55;
+            scroll.dormant_background_opacity = 0.10;
+            egui::ScrollArea::horizontal()
+                .id_salt("ai-chat-table-x")
+                .content_margin(egui::Margin::ZERO)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.set_width(table_width);
+                    // The rows are laid out by hand — every cell in an exact-size child of known
+                    // bounds — rather than by egui_extras' TableBuilder. That one skips rows
+                    // outside the visible clip range even with virtual scrolling off, so a table
+                    // inside the transcript's own scroll area would allocate only its visible
+                    // rows, and the transcript's measured height would collapse and recover as the
+                    // table crossed the viewport edge — which the scroll position then rode like a
+                    // spring.
+                    let left = ui.cursor().left();
+                    let top = ui.cursor().top();
+                    let mut offsets: Vec<f32> = Vec::with_capacity(widths.len());
+                    let mut x = 0.0;
+                    for width in &widths {
+                        offsets.push(x);
+                        x += width;
+                    }
+                    let row = |ui: &mut egui::Ui, top: f32, cells: &[String], header: bool| {
+                        // Measure and paint the same wrapped galleys, including wrapped headers.
+                        let mut height = if header { size::TABLE_HEADER } else { size::TABLE_ROW };
+                        let cells: Vec<_> = cells
+                            .iter()
+                            .zip(&widths)
+                            .map(|(cell, width)| {
+                                let font = if header {
+                                    TableFont::Header
+                                } else {
+                                    TableFont::from_cell(cell)
+                                };
+                                let wrap_width = (width - 2.0 * cell_pad).max(1.0);
+                                let color = if header { p.muted } else { p.text };
+                                let galley =
+                                    ui.painter()
+                                        .layout(chat_table_text(cell), font.font(ui), color, wrap_width);
+                                height = height.max(galley.size().y + 2.0 * space::S);
+                                (font, wrap_width, galley)
+                            })
+                            .collect();
+                        for (index, (font, width, galley)) in cells.into_iter().enumerate() {
+                            let cell_rect = egui::Rect::from_min_size(
+                                egui::pos2(left + offsets[index] + cell_pad, top),
+                                egui::vec2(width, height),
+                            );
+                            let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
+                            chat_table_cell(&mut cell_ui, galley, table.aligns[index], font, p);
                         }
                         ui.advance_cursor_after_rect(egui::Rect::from_min_size(
                             egui::pos2(left, top),
-                            egui::vec2(row_width, y - top),
+                            egui::vec2(table_width, height),
                         ));
-                    });
-            });
+                        height
+                    };
+
+                    // ZCode's table: a border under every row and none under the last, the header
+                    // in the weakest text color, and no vertical rules at all.
+                    let header_height = row(ui, top, &table.header, true);
+                    ui.painter().hline(
+                        left..=left + table_width,
+                        top + header_height - 1.0,
+                        Stroke::new(1.0, p.border),
+                    );
+                    let mut y = top + header_height;
+                    for (row_index, cells) in table.rows.iter().enumerate() {
+                        let last = row_index + 1 == table.rows.len();
+                        y += row(ui, y, cells, false);
+                        if !last {
+                            ui.painter()
+                                .hline(left..=left + table_width, y - 1.0, Stroke::new(1.0, p.border));
+                        }
+                    }
+                });
         });
-    ui.add_space(space::XS);
+    });
+    // Reserve the table's height without widening the prose layout that contains it.
+    parent.advance_cursor_after_rect(egui::Rect::from_min_max(
+        egui::pos2(reading_column.min, top),
+        egui::pos2(reading_column.max, table_ui.min_rect().bottom()),
+    ));
+    parent.add_space(space::XS);
 }
 
 /// The fonts a table cell renders with, shared by the width measuring and the rendering.
@@ -4514,7 +4652,7 @@ impl TableFont {
         match self {
             Self::Header => chat_font(ui, TEXT_CAPTION),
             Self::Body => chat_font(ui, TEXT_BASE),
-            Self::Code => egui::FontId::monospace(TEXT_MONO),
+            Self::Code => egui::FontId::monospace(TEXT_SM),
         }
     }
 }
@@ -4535,42 +4673,31 @@ fn chat_table_text(cell: &str) -> String {
     }
 }
 
-/// The width a cell occupies on one line, chip margins included.
+/// The width of the rendered text before wrapping, excluding cell padding.
 fn chat_table_cell_width(ui: &egui::Ui, text: &str, font: TableFont) -> f32 {
-    let (text, extra) = if font == TableFont::Code {
-        (text.to_string(), 8.0)
-    } else {
-        (text.to_string(), 0.0)
-    };
     ui.painter()
-        .layout_no_wrap(text, font.font(ui), egui::Color32::WHITE)
+        .layout_no_wrap(chat_table_text(text), font.font(ui), egui::Color32::WHITE)
         .rect
         .width()
-        + extra
 }
 
 /// One table cell: a plain header label, or a body cell where a whole-cell `` `code` `` span
 /// renders as a monospace chip and everything else as plain text. Labels wrap, since the row
 /// heights already account for the columns they land in.
-fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p: &Palette) {
-    let code = !header && is_code_cell(cell);
-    let text = chat_table_text(cell);
+fn chat_table_cell(ui: &mut egui::Ui, galley: Arc<egui::Galley>, align: Align, font: TableFont, p: &Palette) {
     let layout = match align {
         Align::RIGHT => Layout::right_to_left(Align::Center),
         Align::Center => Layout::left_to_right(Align::Center).with_main_align(Align::Center),
         _ => Layout::left_to_right(Align::Center),
     };
     ui.with_layout(layout, |ui| {
-        if header {
-            // ZCode's table head: normal weight, the weakest text color, sentence case.
-            ui.add(egui::Label::new(RichText::new(text).size(TEXT_CAPTION).color(p.muted)).wrap());
-        } else if code {
+        if font == TableFont::Code {
             // The chip hugs its text: painted behind the finished label at the label's own height
             // plus a little padding, not stretched to the cell. A whole-cell `code` span is a tag
             // on the value, and a fill the height of the row reads as a selected cell.
             let fill = p.tint(p.text, p.panel, 0.07);
             let background = ui.painter().add(egui::Shape::Noop);
-            let label = ui.add(egui::Label::new(RichText::new(text).monospace().size(TEXT_SM).color(p.text)).wrap());
+            let label = ui.add(egui::Label::new(galley));
             let chip = egui::Rect::from_min_max(
                 label.rect.min - egui::vec2(4.0, 1.0),
                 label.rect.max + egui::vec2(4.0, 1.0),
@@ -4580,7 +4707,7 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
                 egui::Shape::rect_filled(chip, egui::CornerRadius::same(radius::S), fill),
             );
         } else {
-            ui.add(egui::Label::new(RichText::new(text).size(TEXT_BASE).color(p.text)).wrap());
+            ui.add(egui::Label::new(galley));
         }
     });
 }
@@ -4592,6 +4719,7 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
 fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render: &mut Render<'_>) {
     let Render {
         card_width,
+        table_bounds,
         caches,
         textures,
         checking,
@@ -4606,6 +4734,7 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
         asked,
     } = render;
     let card_width = *card_width;
+    let table_bounds = *table_bounds;
     match message.role {
         Role::User => {
             // The user's prompt is the turn boundary: a distinct neutral bubble on the right —
@@ -4658,13 +4787,7 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             let top = ui.cursor().top();
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.set_max_width(card_width.max(240.0));
-                // Every message renders in its own id space. egui gives the anonymous
-                // child uis of one parent the same stable id, and the viewer keys its
-                // tables by that ui id (`ui.id().with("_table").with(n)` in
-                // egui_commonmark, where `n` restarts at 0 per message), so two messages'
-                // tables would otherwise share one `Grid` id and their rows be laid out
-                // on top of each other. The salt is the same message hash the cache uses,
-                // so identical texts still share a cache while getting separate ids.
+                // The message index separates widget state even when texts share a markdown cache.
                 let key = text_key(&message.text);
                 if let Some(reasoning) = &message.reasoning
                     && !reasoning.trim().is_empty()
@@ -4679,11 +4802,11 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                     reasoning_block(ui, reasoning, reasoning_key, expanded, p);
                 }
                 markdown_theme(ui, p);
-                ui.push_id(("ai-chat-markdown", key), |ui| {
+                ui.push_id(("ai-chat-markdown", index, key), |ui| {
                     // Pipe tables are pulled out of the markdown and rendered by [`render_chat_table`]
                     // in the app's own table style; the viewer gets the prose between them.
                     for (index, block) in split_blocks(&message.text).into_iter().enumerate() {
-                        render_block_segment(ui, |ui| match block {
+                        render_block_segment(ui, index, |ui| match block {
                             Block::Text(text) => {
                                 // The cache is keyed by the block, not its index alone, so a
                                 // trimmed or reloaded transcript can never bind a layout to the
@@ -4698,8 +4821,9 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                                 );
                             }
                             Block::Table(table) => {
-                                render_chat_table(ui, &table, p);
+                                render_chat_table(ui, &table, table_bounds, p);
                             }
+                            Block::Code(block) => code_card(ui, &block, p),
                         });
                     }
                 });
@@ -4831,6 +4955,13 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                 egui::Id::new(("ai-chat-tool-row", &call.id)),
                 egui::Sense::click(),
             );
+            // Only a row that opens a result card is a link; a call with no body stays a plain
+            // summary. The hand is set here, after the row's labels were registered, because a
+            // selectable label claims the text cursor as it registers and would otherwise win
+            // over the row's own cursor.
+            if has_body && row.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             if row.hovered() {
                 ui.painter().set(
                     fill_idx,
@@ -5109,55 +5240,51 @@ fn tool_icon(name: &str) -> super::Icon {
     }
 }
 
+/// The height of the "Thought process" trigger row, and the band its hover fill covers.
+const REASONING_ROW: f32 = 26.0;
+
 /// The model's reasoning, collapsed to one quiet row; expanding shows the raw trace in the
 /// left-rail indent — a step in from the margin behind a vertical line — capped and scrollable.
 fn reasoning_block(ui: &mut egui::Ui, reasoning: &str, key: u64, expanded: &mut HashMap<String, bool>, p: &Palette) {
     let open = expanded.entry(format!("reason:{key}")).or_insert(false);
-    // The trigger is a horizontal row of real widgets, so egui centres the glyph and the label on
-    // the row's middle line: hand-positioned text was measured against the font's ascent and sat
-    // a point or two high. The row is then interacted as a whole, the way the tool rows below are
-    // — a click anywhere on the band toggles the trace, not only on the word itself.
-    let top = ui.cursor().top();
-    // The hover fill goes under the row's text, so its shape is reserved before the row is laid
-    // out and filled in once the pointer is known — the same order the tool rows use.
-    let fill_idx = ui.painter().add(egui::Shape::Noop);
-    let hovered = ui.rect_contains_pointer(egui::Rect::from_min_size(
-        ui.cursor().min,
-        egui::vec2(ui.available_width(), 26.0),
-    ));
+    // The trigger is one exact-height row, allocated before anything is drawn in it. A
+    // `ui.horizontal` that grew to the row height after its children were placed left the glyph
+    // and label sitting at the row's top, and the band measured from `cursor().top()` carried the
+    // item spacing that follows the row — so the hover fill hung a gap below the text and the row
+    // read as top-aligned. One rect for the hit area, the fill and the layout centres all three.
+    let (band, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), REASONING_ROW), egui::Sense::click());
+    let hovered = row.hovered();
     let color = if hovered || *open { p.text } else { p.muted };
-    let chevron = if *open {
-        super::Icon::ChevronUp
-    } else {
-        super::Icon::ChevronDown
-    };
-    ui.horizontal(|ui| {
-        ui.set_min_height(26.0);
-        ui.spacing_mut().item_spacing.x = space::S;
-        ui.add_space(space::S);
-        super::glyph::show(ui, super::Icon::Sparkle, glyph::SIZE_S, color);
-        ui.label(RichText::new("Thought process").size(TEXT_BASE).color(color));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(space::M);
-            if hovered || *open {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                chevron.paint(ui.painter(), rect.center(), 10.0, color);
-            }
-        });
-    });
-    let band = egui::Rect::from_min_max(
-        egui::pos2(ui.min_rect().left(), top),
-        egui::pos2(ui.min_rect().right(), ui.cursor().top()),
-    );
-    let row = ui.interact(
-        band,
-        egui::Id::new(("ai-chat-reasoning-row", key)),
-        egui::Sense::click(),
-    );
     if hovered {
-        ui.painter().set(
-            fill_idx,
-            egui::Shape::rect_filled(band, egui::CornerRadius::same(radius::S), p.hover()),
+        ui.painter()
+            .rect_filled(band, egui::CornerRadius::same(radius::S), p.hover());
+    }
+    let mut content = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(band)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    content.spacing_mut().item_spacing.x = space::S;
+    content.add_space(space::S);
+    super::glyph::show(&mut content, super::Icon::Sparkle, glyph::SIZE_S, color);
+    content.add(egui::Label::new(RichText::new("Thought process").size(TEXT_BASE).color(color)).selectable(false));
+    // The hand is set after the label is drawn: a selectable label asks for the text cursor as it
+    // registers, so setting it before would leave the I-beam over the words and the hand only on
+    // the empty part of the row.
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if hovered || *open {
+        let chevron = if *open {
+            super::Icon::ChevronUp
+        } else {
+            super::Icon::ChevronDown
+        };
+        chevron.paint(
+            ui.painter(),
+            egui::pos2(band.right() - space::M - 5.0, band.center().y),
+            10.0,
+            color,
         );
     }
     if row.clicked() {
@@ -5392,10 +5519,15 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
                     }
                 });
             });
+            // The body scrolls only when it outgrows [`RESULT_BODY_MAX`]. The area is told not to
+            // shrink horizontally, so it fills the card instead of hugging a short line: a shrunk
+            // area puts its scroll bar somewhere in the middle of the card rather than at its edge.
             egui::ScrollArea::vertical()
                 .id_salt(egui::Id::new(("ai-chat-result", &call.id)))
+                .auto_shrink([false, true])
                 .max_height(RESULT_BODY_MAX)
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     if is_diff_tool(call) {
                         for (mark, line) in diff_lines(&diff_text(call)) {
                             ui.horizontal_wrapped(|ui| {
@@ -5413,11 +5545,63 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
                             });
                         }
                     } else {
-                        ui.add(
-                            egui::Label::new(RichText::new(&message.text).monospace().size(TEXT_MONO).color(p.text))
-                                .wrap(),
-                        );
+                        code_text(ui, &message.text, "", p);
                     }
+                });
+        });
+}
+
+/// A code body as the transcript shows it: monospaced, wrapped to the card, highlighted by the
+/// fence's language when it has one. Shared by the result card and the answer's own code blocks so
+/// the two always read alike.
+fn code_text(ui: &mut egui::Ui, code: &str, lang: &str, p: &Palette) {
+    let code = code.trim_end_matches('\n');
+    if lang.is_empty() {
+        ui.add(egui::Label::new(RichText::new(code).monospace().size(TEXT_MONO).color(p.text)).wrap());
+        return;
+    }
+    // egui_extras memoizes the highlight per (code, language, theme), so this is cheap per frame.
+    let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
+    let mut job = egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, code, lang);
+    job.wrap.max_width = ui.available_width();
+    ui.add(egui::Label::new(job).selectable(true));
+}
+
+/// A fenced code block as a card: the result card's chrome, with the fence's language where a tool
+/// result carries its RESULT label. Used for every fence in an answer.
+fn code_card(ui: &mut egui::Ui, block: &CodeBlock, p: &Palette) {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(radius::L))
+        .inner_margin(margin(space::M))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = space::S;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(block.lang.to_uppercase())
+                        .size(TEXT_XS)
+                        .extra_letter_spacing(0.4)
+                        .color(p.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(super::Button::new("", p).icon(super::Icon::Copy).name("Copy code"))
+                        .on_hover_text("Copy code")
+                        .clicked()
+                    {
+                        super::copy(ui.ctx(), block.code.clone(), "code");
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .id_salt(egui::Id::new(("ai-chat-code", text_key(&block.code))))
+                .auto_shrink([false, true])
+                .max_height(RESULT_BODY_MAX)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    code_text(ui, &block.code, &block.lang, p);
                 });
         });
 }
@@ -5568,6 +5752,85 @@ mod tests {
             reasoning: None,
             usage: None,
         }
+    }
+
+    /// Every fence comes out as a code block of its own: the viewer's own block carries none of
+    /// the app's chrome, and one indented under a list item is laid out inside that item's row,
+    /// where it paints over the item's text.
+    #[test]
+    fn a_fence_between_paragraphs_comes_out_as_its_own_block() {
+        let text =
+            "1. A patch would be:\n\n   ```json\n   { \"cpu\": \"50m\" }\n   ```\n\n   (per container).\n\n2. Done.\n";
+        let blocks = split_blocks(text);
+        let code = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Code(code) => Some(code),
+                _ => None,
+            })
+            .expect("the fence is a block of its own");
+        assert_eq!(code.lang, "json");
+        assert_eq!(
+            code.code, "{ \"cpu\": \"50m\" }\n",
+            "the content keeps its own indent off"
+        );
+        // The item's own prose stays above and below it, with no marker left behind.
+        let prose: Vec<&String> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(prose[0].contains("A patch would be"), "{prose:?}");
+        assert!(prose.iter().any(|text| text.contains("per container")), "{prose:?}");
+        assert!(
+            prose.iter().all(|text| !text.contains("```")),
+            "no marker reaches the prose: {prose:?}"
+        );
+    }
+
+    /// A top-level fence is a card too, so code reads the same wherever an answer puts it.
+    #[test]
+    fn a_top_level_fence_is_a_card_with_its_language() {
+        let text = "Before.\n\n```sh\nkubectl get pods\n```\n\nAfter.\n";
+        let blocks = split_blocks(text);
+        assert_eq!(blocks.len(), 3, "prose, code, prose");
+        match &blocks[1] {
+            Block::Code(code) => {
+                assert_eq!(code.lang, "sh");
+                assert_eq!(code.code, "kubectl get pods\n");
+            }
+            other => panic!("the fence is a code block, got {}", matches!(other, Block::Text(_))),
+        }
+    }
+
+    /// A fence with no info string is still a card, just unhighlighted.
+    #[test]
+    fn an_unlabelled_fence_is_a_card_with_no_language() {
+        let blocks = split_blocks("```\nplain\n```\n");
+        match &blocks[0] {
+            Block::Code(code) => {
+                assert_eq!(code.lang, "");
+                assert_eq!(code.code, "plain\n");
+            }
+            _ => panic!("the fence is a code block"),
+        }
+    }
+
+    /// An answer still streaming has an open fence: the card takes what has arrived, so the tail
+    /// is shown rather than swallowed as one raw block.
+    #[test]
+    fn an_unterminated_fence_still_becomes_a_card() {
+        let blocks = split_blocks("Look:\n\n```json\n{\"a\": 1");
+        let code = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Code(code) => Some(code),
+                _ => None,
+            })
+            .expect("the open fence is a code block");
+        assert_eq!(code.code, "{\"a\": 1\n");
     }
 
     #[test]
@@ -5913,11 +6176,237 @@ mod tests {
     }
 
     #[test]
-    fn split_blocks_never_touches_tables_inside_a_fence() {
+    fn markdown_table_expands_and_reflows_when_the_transcript_resizes() {
+        let ctx = egui::Context::default();
+        let theme = crate::theme::theme("kaleido-dark");
+        crate::theme::apply(&ctx, theme);
+        let palette = &theme.palette;
+        let table = MarkdownTable {
+            header: ["Time", "Namespace", "Object", "Reason", "Summary"]
+                .map(String::from)
+                .to_vec(),
+            rows: vec![vec![
+                "15:49:10 / 15:32:30 / 15:15:50 / 14:59:09".into(),
+                "`some-namespace-with-an-identifying-suffix`".into(),
+                "DaemonSet controller-with-a-long-resource-name".into(),
+                "Failed to create the resource".into(),
+                "The deployment controller could not reconcile the requested workload.".into(),
+            ]],
+            aligns: vec![Align::LEFT; 5],
+        };
+        let render = |width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let bounds = ui.available_rect_before_wrap().x_range().shrink(space::M);
+                // What `page` hands the transcript: the panel's full width, margins aside.
+                let reading_width = bounds.span();
+                let left = bounds.center() - reading_width / 2.0;
+                let mut rect = ui.available_rect_before_wrap();
+                rect.set_left(left);
+                rect.set_right(left + reading_width);
+                let mut reading = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                render_block_segment(&mut reading, 0, |ui| render_chat_table(ui, &table, bounds, palette));
+                assert!(reading.min_rect().width() <= reading_width + 1.0);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == palette.card && rect.stroke.color == palette.border => {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("table frame")
+        };
+
+        let wide = render(1500.0);
+        let narrow = render(680.0);
+        assert!(wide.width() > 1200.0, "wide table fills the pane: {wide:?}");
+        assert!(
+            narrow.width() <= 680.0 - 2.0 * space::M + 1.0,
+            "narrow table: {narrow:?}"
+        );
+        assert!(narrow.height() > wide.height(), "rows should grow when the cells wrap");
+        assert_eq!(render(1500.0), wide);
+    }
+
+    /// Runs one frame over `size` with the pointer parked at `pointer`, and returns the frame's
+    /// output plus every text galley's rect — so a test can check where a row's text landed and
+    /// what pointer the frame asked for.
+    fn frame(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        pointer: Option<egui::Pos2>,
+        mut render: impl FnMut(&mut egui::Ui),
+    ) -> (egui::FullOutput, Vec<egui::Rect>) {
+        let mut events = Vec::new();
+        if let Some(pos) = pointer {
+            events.push(egui::Event::PointerMoved(pos));
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, &mut render);
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            text_rects(&clipped.shape, &mut texts);
+        }
+        let mut output = output;
+        output.textures_delta.clear();
+        (output, texts)
+    }
+
+    /// Every text galley's rect in one shape, recursing into shape groups.
+    fn text_rects(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.rect.translate(text.pos.to_vec2())),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    text_rects(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn chat_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, crate::theme::theme("kaleido-dark"));
+        ctx
+    }
+
+    fn chat_palette() -> &'static Palette {
+        &crate::theme::theme("kaleido-dark").palette
+    }
+
+    #[test]
+    fn the_thought_process_row_centres_its_text_in_the_band() {
+        let ctx = chat_context();
+        let palette = chat_palette();
+        let mut expanded = HashMap::new();
+        for _ in 0..2 {
+            let (_output, texts) = frame(&ctx, egui::vec2(800.0, 200.0), None, |ui| {
+                reasoning_block(ui, "thinking about it", 7, &mut expanded, palette);
+            });
+            let label = texts
+                .iter()
+                .find(|rect| rect.width() > 20.0)
+                .copied()
+                .expect("the row's label");
+            let band = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, REASONING_ROW));
+            let offset = label.center().y - band.center().y;
+            assert!(
+                offset.abs() < 1.0,
+                "label sits {offset} off the row's middle: {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clickable_tool_row_shows_the_pointing_hand() {
+        let ctx = chat_context();
+        let openable = tool_message(
+            ToolCall {
+                id: "c1".into(),
+                name: "get_pod_logs".into(),
+                arguments: serde_json::json!({}),
+            },
+            false,
+        );
+        let mut with_body = openable.clone();
+        with_body.text = "line one".into();
+        assert_eq!(
+            tool_row_cursor(&ctx, &with_body),
+            egui::CursorIcon::PointingHand,
+            "a row with a result card is a link"
+        );
+        // A call with no body opens nothing, so its row is not a link: the pointer stays whatever
+        // the label under it asks for, never the hand.
+        assert_ne!(tool_row_cursor(&ctx, &openable), egui::CursorIcon::PointingHand);
+    }
+
+    /// The pointer the frame asks for while hovering one tool row.
+    fn tool_row_cursor(ctx: &egui::Context, message: &ChatMessage) -> egui::CursorIcon {
+        let palette = chat_palette();
+        let mut expanded = HashMap::new();
+        let mut caches = HashMap::new();
+        let mut textures = HashMap::new();
+        let mut order = VecDeque::new();
+        let mut clicked = Vec::new();
+        let mut asked = Vec::new();
+        let mut icon = egui::CursorIcon::Default;
+        // Two frames: the first lays the row out, the second one hovers it.
+        for _ in 0..2 {
+            let render = |ui: &mut egui::Ui| {
+                let mut render = Render {
+                    card_width: 800.0,
+                    table_bounds: ui.available_rect_before_wrap().x_range(),
+                    caches: &mut caches,
+                    textures: Textures {
+                        map: &mut textures,
+                        order: &mut order,
+                    },
+                    checking: &[],
+                    expanded: &mut expanded,
+                    todos: &[],
+                    exploring: &[],
+                    last_assistant: None,
+                    last_user: None,
+                    idle: true,
+                    p: palette,
+                    clicked: &mut clicked,
+                    asked: &mut asked,
+                };
+                render_message(ui, 0, message, &mut render);
+            };
+            let (output, _) = frame(ctx, egui::vec2(800.0, 200.0), Some(egui::pos2(60.0, 10.0)), render);
+            icon = output.platform_output.cursor_icon;
+        }
+        icon
+    }
+
+    #[test]
+    fn chat_table_columns_scroll_only_below_their_minimum_widths() {
+        let preferred = [240.0, 60.0, 280.0];
+        let fitted = fit_table_columns(&preferred, 380.0);
+        assert!((fitted.iter().sum::<f32>() - 380.0).abs() < 0.01);
+        assert_eq!(fitted[1], 60.0);
+        assert_eq!(
+            fit_table_columns(&preferred, 200.0),
+            [TABLE_COLUMN_MIN, 60.0, TABLE_COLUMN_MIN]
+        );
+    }
+
+    /// A pipe table inside a fence is code, not a table: it must reach the code card whole.
+    #[test]
+    fn a_table_inside_a_fence_stays_code() {
         let text = "```\n| A | B |\n| --- | --- |\n```\nafter";
         let blocks = split_blocks(text);
-        assert_eq!(blocks.len(), 1);
-        assert!(matches!(&blocks[0], Block::Text(text) if text.contains("| --- |")));
+        let code = blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Code(code) => Some(code),
+                _ => None,
+            })
+            .expect("the fence is a code block");
+        assert!(code.code.contains("| --- |"), "{}", code.code);
+        assert!(
+            !blocks.iter().any(|block| matches!(block, Block::Table(_))),
+            "the fence's table stayed inside the code"
+        );
+        // The prose after the fence is still its own block.
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text(text) if text.trim() == "after"))
+        );
     }
 
     #[test]

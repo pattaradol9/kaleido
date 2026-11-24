@@ -1512,6 +1512,7 @@ async fn run_explore_inner(
             .collect::<Vec<_>>()
             .join(", "),
         connected: conn.entry.context.clone(),
+        focus: None,
     };
     let tools = explorer_catalogue();
     let mut turns = vec![ChatTurn::User {

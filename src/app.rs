@@ -209,6 +209,9 @@ pub enum Action {
     ShowAiPreferences,
     /// Opens the AI assistant page: the active cluster's, or the first ready cluster's.
     OpenChat,
+    /// Opens the assistant focused on one object, with a snapshot of its state already in the
+    /// prompt and the question drafted in the composer for the user to confirm or edit.
+    AskAiAbout(ObjRef),
     /// Opens the About dialog.
     ShowAbout,
     /// Starts the Kaleido binary at this path and closes this copy.
@@ -1073,6 +1076,41 @@ impl App {
         Some(id)
     }
 
+    /// The details drawer's "Ask AI": opens the assistant focused on the object, with a snapshot of
+    /// its state in the prompt and a question derived from that snapshot in the composer, so the
+    /// user confirms or edits it before anything is sent.
+    fn ask_ai_about(&mut self, target: ObjRef) {
+        let Some(id) = self.open_chat_page() else { return };
+        let Some(view) = self.clusters.get_mut(&id) else { return };
+        let conn = match &view.state {
+            ConnState::Ready(conn) => conn.clone(),
+            _ => return,
+        };
+        let Some(obj) = conn
+            .store(&target.key)
+            .and_then(|store| store.get(&target.namespace, &target.name))
+        else {
+            self.toast(format!("{} is no longer loaded", target.label()), true);
+            return;
+        };
+        let focus = crate::ai::brief::for_object(&conn, &target.key, &obj);
+        // Every click starts a conversation of its own: the question is about this one object, and
+        // mixing it into whatever was on screen would drag that transcript (and its earlier tool
+        // results) along. The session that was open is archived first, so it keeps its file and
+        // its place in the history dropdown.
+        let cluster_id = view.entry.id.clone();
+        crate::ui::chat::ChatState::new_session(&cluster_id, &mut view.chat);
+        view.chat.input = crate::thai::ThaiBuffer::new(focus.question());
+        view.chat.focus = Some(focus);
+        // The drawer gives way to the conversation about it; Back from the chat returns to the
+        // list the drawer came from, with the selection cleared rather than re-opened.
+        view.details = None;
+        view.chat.follow = true;
+        // The composer does not exist in this frame — the page has not been drawn yet — so the
+        // chat page takes the focus on its next draw, when the field is there to receive it.
+        view.chat.focus_input = true;
+    }
+
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Navigate(page) => {
@@ -1372,6 +1410,7 @@ impl App {
             Action::OpenChat => {
                 self.open_chat_page();
             }
+            Action::AskAiAbout(target) => self.ask_ai_about(target),
             Action::ShowAbout => self.dialog = Some(Dialog::About),
             Action::Restart(path) => match std::process::Command::new(&path).spawn() {
                 Ok(_) => self.quit(ctx),

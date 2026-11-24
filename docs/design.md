@@ -90,7 +90,8 @@ The chat is a reading surface and runs a step larger, with its own scale and lin
 | `size::TABLE_HEADER` | 28 | A table's header row |
 | `size::TABLE_ROW` | 30 | A table's body row |
 | `size::TOP_BAR` | 48 | The cluster top bar |
-| `size::TITLE_BAR` | 32 | The window titlebar, and the dock's tab row |
+| `size::TITLE_BAR` | 36 | The window titlebar |
+| `size::DOCK_TAB_ROW` | 32 | The dock's tab row |
 | `size::STATUS_BAR` | 24 | The cluster status bar |
 | `width::SIDE_PANEL` | 248 | The cluster sidebar and the Preferences nav |
 | `width::SIDE_PANEL_MIN` | 208 | How narrow a side panel may be dragged |

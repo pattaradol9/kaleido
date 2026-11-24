@@ -4,7 +4,7 @@
 use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Stroke, ViewportCommand};
 
 use super::glyph::{self, Icon};
-use super::{size, space};
+use super::space;
 use crate::app::Action;
 use crate::theme::Palette;
 
@@ -30,10 +30,12 @@ pub const WINDOW_RADIUS: u8 = 10;
 const NATIVE_FRAME: bool = cfg!(target_os = "macos");
 /// Room between the lights and the history buttons. The reference apps keep the two groups close: the
 /// buttons read as the next thing after the lights, not as a separate cluster.
+#[cfg(target_os = "macos")]
 const LIGHTS_TO_HISTORY: f32 = space::S + space::XXS;
 
 /// macOS measures its window in AppKit points, one of which is `1 / zoom_factor` egui points; the
 /// bar is drawn in egui points, so the two are converted at this one place.
+#[cfg(target_os = "macos")]
 fn native_to_egui(points: f32, ctx: &egui::Context) -> f32 {
     let zoom = ctx.zoom_factor();
     if zoom > 0.0 { points / zoom } else { points }
@@ -41,12 +43,12 @@ fn native_to_egui(points: f32, ctx: &egui::Context) -> f32 {
 
 /// Height of the bar. On macOS it is the height the window controls are centred in, so the lights sit
 /// exactly in its middle; everywhere else it is the app's own.
-pub fn bar_height(ctx: &egui::Context) -> f32 {
-    if NATIVE_FRAME {
-        native_to_egui(crate::window_controls::bar_height(), ctx)
-    } else {
-        size::TITLE_BAR
-    }
+pub fn bar_height(_ctx: &egui::Context) -> f32 {
+    #[cfg(target_os = "macos")]
+    return native_to_egui(crate::window_controls::bar_height(), _ctx);
+
+    #[cfg(not(target_os = "macos"))]
+    super::size::TITLE_BAR
 }
 
 /// How far the bar's content stays from the left end of the bar (and from the right end where the
@@ -54,9 +56,11 @@ pub fn bar_height(ctx: &egui::Context) -> f32 {
 /// above a button takes its clicks, so the buttons start clear of them. A maximized window has no
 /// such zones.
 pub fn bar_inset(ctx: &egui::Context) -> f32 {
-    if NATIVE_FRAME {
-        native_to_egui(crate::window_controls::lights_right() + LIGHTS_TO_HISTORY, ctx)
-    } else if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
+    #[cfg(target_os = "macos")]
+    return native_to_egui(crate::window_controls::lights_right() + LIGHTS_TO_HISTORY, ctx);
+
+    #[cfg(not(target_os = "macos"))]
+    if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
         space::XS
     } else {
         (RESIZE_CORNER_PX / ctx.pixels_per_point()).max(space::XS)

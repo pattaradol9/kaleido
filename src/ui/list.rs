@@ -1157,6 +1157,16 @@ pub fn object_actions(conn: &Connection, key: &str, obj: &DynamicObject) -> Vec<
     let can = |verb: &str| info.as_ref().is_some_and(|i| i.can(verb));
     let mut out = Vec::new();
 
+    // The assistant reads the same objects with its own tools, so it is offered for every kind and
+    // needs no permission of its own. It leads the list: it is the diagnostic entry point, not an
+    // edit, and it is the reason many users open this menu at all.
+    out.push(ObjAction::run(
+        "ask-ai",
+        "Ask AI",
+        Icon::Sparkle,
+        Action::AskAiAbout(obj_ref.clone()),
+    ));
+
     if key == "Pod" {
         let containers: Vec<String> = util::arr_at(obj, "/spec/containers")
             .iter()

@@ -16,7 +16,7 @@ subscription gets a 14-day trial. The page does not say which feature belongs to
 | # | Lens feature | Group | Kaleido | Notes |
 |---|---|---|---|---|
 | 1 | Lens MCP Server | AI | Done | `kaleido mcp` (stdio and loopback HTTP), permission model, in-app confirmation. See `docs/mcp.md`. |
-| 2 | Ask AI | AI | Partial | AI chat and agent in `src/ai` and `src/ui/chat.rs`: pod logs, traffic and explorer sub-agent tools, 18 providers. Lens drives the user's AI CLI and has a "see and drive Lens" mode. README says it is not yet a full conversational assistant. |
+| 2 | Ask AI | AI | Partial | AI chat and agent in `src/ai` and `src/ui/chat.rs`: pod logs, traffic and explorer sub-agent tools, 18 providers. The details drawer's "Ask AI" (and the row menu's entry) opens the assistant focused on that object: `src/ai/brief.rs` snapshots its status, pods, images, warnings, metrics and, for a Service, its endpoints, into the system prompt, and drafts the question into the composer. Lens drives the user's AI CLI and has a "see and drive Lens" mode. |
 | 3 | Hotbar | Productivity | Done | |
 | 4 | Advanced editor | Productivity | Missing | Compare unsaved edits with the last loaded version and revert in one click. Kaleido only guards replace with `resourceVersion`. |
 | 5 | Lens Studio | Productivity | Missing | Split-screen tabs and opening any tab in its own window. The dock has tabs only. |
@@ -49,7 +49,7 @@ Ranked by value over effort. Pick what you want to build.
 | 2 | Argo CD and Flux CD | M | Read the CRDs through the existing CRD and custom resource support. Add a dashboard page, health and sync columns, and actions: sync or refresh (patch an annotation or the operation field), Flux reconcile (annotation), Rollouts promote and abort. |
 | 3 | Security Center | M | Read trivy-operator CRDs (`VulnerabilityReport`, `ConfigAuditReport`, `RbacAssessmentReport`). Show a summary, per-image and per-workload views, and export. Offer to install the operator, as the traffic agent does. |
 | 4 | Cloud discovery (EKS, GKE, AKS) | M | Call `aws eks list-clusters` and `update-kubeconfig`, `gcloud container clusters list`, `az aks list` and `get-credentials`. Add the result as catalog sources. Needs the CLIs installed. |
-| 5 | Ask AI parity | M | Add "Ask AI about this object" in the details drawer that preloads logs, events and metrics into the existing chat agent. |
+| 5 | ~~Ask AI parity~~ | Done | "Ask AI" in the details drawer and the row menu focuses the agent on the object with a snapshot of its status, pods, images, warnings and metrics (logs stay a tool call, so the first turn is not delayed by a large fetch). A chip over the composer drops the focus. |
 | 6 | Cost Monitoring | L | Needs OpenCost or Kubecost in the cluster (query its API through the API server proxy), or Prometheus-based estimates. Pairs well with the Prometheus charts work. |
 | 7 | Lens Studio | L | Needs a layout system for the dock (split panes) and multi-window support in egui. |
 | 8 | Extensions | XL | Needs an extension API, a sandbox and a distribution model. Decide whether it is wanted at all. |

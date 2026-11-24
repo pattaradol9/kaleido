@@ -29,7 +29,7 @@ dirs = "7.0.0"
 eframe = { version = "0.36", features = ["persistence"] }
 # `better_syntax_highlighting` pulls syntect (fancy-regex build) for chat code blocks.
 egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
-egui_extras = { version = "0.36", features = ["svg"] }
+egui_extras = { version = "0.36", features = ["svg", "syntect"] }
 futures = "0.3.34"
 fs2 = "0.4"
 jiff = "0.2.38"

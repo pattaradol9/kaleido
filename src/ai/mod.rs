@@ -7,6 +7,7 @@
 //! [`stream`].
 
 pub mod agent;
+pub mod brief;
 pub mod stream;
 pub mod tools;
 

@@ -103,8 +103,9 @@ pub mod size {
     pub const CONTROL: f32 = 28.0;
     /// Small buttons inside rows and cards.
     pub const CONTROL_S: f32 = 22.0;
-    /// The window's own titlebar, drawn above everything when the native frame is off.
-    pub const TITLE_BAR: f32 = 32.0;
+    /// The window's titlebar.
+    pub const TITLE_BAR: f32 = 36.0;
+    pub const DOCK_TAB_ROW: f32 = 32.0;
     pub const TOP_BAR: f32 = 48.0;
     pub const STATUS_BAR: f32 = 24.0;
     pub const NAV_ROW: f32 = 28.0;
@@ -294,6 +295,8 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let galley = ui.painter().layout_job(job);
     let long = long || galley.elided;
     let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), egui::Sense::click());
+    // A chip is a button that copies its text, so it is announced by the text it shows.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     let fill = if response.hovered() {
         color.gamma_multiply(0.28)
     } else {

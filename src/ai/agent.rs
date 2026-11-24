@@ -19,6 +19,10 @@ pub struct AgentContext {
     pub kinds: String,
     /// Connected cluster labels.
     pub connected: String,
+    /// The object the user pointed the conversation at from its details drawer, as the snapshot
+    /// [`super::brief::for_object`] rendered it. It stays on every turn while the chip is up, so
+    /// follow-up questions remain about that object instead of drifting back to the whole cluster.
+    pub focus: Option<String>,
 }
 
 /// One item of the assistant's task plan, written by the `todo_write` tool and shown as a
@@ -96,7 +100,7 @@ Cluster context
 - Current page: {page}
 - Selection: {selection}
 - Namespaces in scope: {namespaces}
-- Kinds served: {kinds}",
+- Kinds served: {kinds}{focus}",
         cluster = ctx.cluster,
         server_version = ctx.server_version,
         connected = ctx.connected,
@@ -104,6 +108,35 @@ Cluster context
         selection = ctx.selection.as_deref().unwrap_or("none"),
         namespaces = ctx.namespaces,
         kinds = ctx.kinds,
+        focus = focus_block(ctx),
+    )
+}
+
+/// The object the user asked about, as an appendix to the context block: the snapshot the app took
+/// when they clicked, plus how to work from it. Empty while no object is in focus.
+fn focus_block(ctx: &AgentContext) -> String {
+    let Some(brief) = ctx.focus.as_deref().filter(|brief| !brief.trim().is_empty()) else {
+        return String::new();
+    };
+    format!(
+        "
+
+Object in focus
+The user opened the assistant from this object's details drawer. This snapshot was taken when \
+they clicked and is what the app shows; treat it as already read, and do not spend a call \
+re-reading the same object.
+{brief}
+
+Working from the snapshot
+- Start from these facts. Read logs, describe the object or follow its owner only for what the \
+snapshot cannot answer, and say which fact led you where.
+- Restart counts, a terminated reason and warnings are the openings: the log tail around a \
+restart usually names the cause.
+- 'Last terminated' above is the container's previous run, which is what a crash loop shows; the \
+current run may be too young to have logged the failure yet.
+- If a Service has no ready endpoints, compare its selector with the pods' labels before \
+suggesting a fix.
+- When the fix is a change, propose the exact patch and why; do not apply it silently."
     )
 }
 
@@ -138,7 +171,7 @@ Cluster context
 - Current page: {page}
 - Selection: {selection}
 - Namespaces in scope: {namespaces}
-- Kinds served: {kinds}",
+- Kinds served: {kinds}{focus}",
         cluster = ctx.cluster,
         server_version = ctx.server_version,
         connected = ctx.connected,
@@ -146,6 +179,7 @@ Cluster context
         selection = ctx.selection.as_deref().unwrap_or("none"),
         namespaces = ctx.namespaces,
         kinds = ctx.kinds,
+        focus = focus_block(ctx),
     )
 }
 
@@ -236,6 +270,7 @@ mod tests {
             namespaces: "all namespaces".into(),
             kinds: "Pod, Deployment.apps".into(),
             connected: "prod, staging".into(),
+            focus: None,
         }
     }
 
@@ -266,6 +301,30 @@ mod tests {
     #[test]
     fn the_prompt_stays_small() {
         assert!(system_prompt(&context()).len() < 4096);
+    }
+
+    #[test]
+    fn an_object_in_focus_joins_the_prompt_with_how_to_work_from_it() {
+        let mut ctx = context();
+        ctx.focus = Some("### Pod shop/api-1\n- ready 0/1, restarts 27".into());
+        let prompt = system_prompt(&ctx);
+        assert!(prompt.contains("Object in focus"), "{prompt}");
+        assert!(prompt.contains("### Pod shop/api-1"), "{prompt}");
+        assert!(prompt.contains("treat it as already read"), "{prompt}");
+        assert!(prompt.contains("Last terminated"), "{prompt}");
+        // The explorer gets the same block: it sweeps on behalf of the same question.
+        assert!(explore_system_prompt(&ctx).contains("### Pod shop/api-1"));
+    }
+
+    #[test]
+    fn without_a_focus_the_prompt_has_no_focus_block() {
+        for prompt in [system_prompt(&context()), explore_system_prompt(&context())] {
+            assert!(!prompt.contains("Object in focus"), "{prompt}");
+        }
+        // An empty snapshot is the same as none: the chip and the block go together.
+        let mut ctx = context();
+        ctx.focus = Some("  ".into());
+        assert!(!system_prompt(&ctx).contains("Object in focus"));
     }
 
     #[test]
