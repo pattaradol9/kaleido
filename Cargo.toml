@@ -11,6 +11,13 @@ homepage = "https://github.com/pattaradol9/kaleido"
 [workspace]
 members = ["crates/proto", "crates/agent"]
 
+# The markdown viewer emits one `RichText` per inline run and never sets a line height, and egui's
+# `extra_text_line_spacing` does not reach a `RichText` label — so a reading surface could not widen
+# the line pitch of an answer at all. The vendored backend resolves the body line height from the
+# style (see `vendor/cm-backend/src/misc.rs`); the patch is a few lines and nothing else changes.
+[patch.crates-io]
+egui_commonmark_backend = { path = "vendor/cm-backend" }
+
 [dependencies]
 kaleido-observe-proto = { path = "crates/proto" }
 anyhow = "1.0.104"
@@ -64,17 +71,27 @@ libc = "0.2"
 gtk = "0.18"
 
 # Dock-icon clicks come back to the app as NSApplication activation; winit does not report them.
+# The window controls are moved onto the app's own titlebar, which needs the views and buttons too.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSAnimationContext",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSOperation", "NSString", "block2"] }
 
 [dev-dependencies]
 tempfile = "3"
 kaleido-observe-proto = { path = "crates/proto" }
 egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 winresource = "0.1.34"

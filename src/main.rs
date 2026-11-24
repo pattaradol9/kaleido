@@ -49,10 +49,17 @@ fn main() -> Result<()> {
             .with_icon(icon)
             .with_inner_size(kaleido::display::FALLBACK_WINDOW)
             .with_min_inner_size([960.0, 600.0])
-            // Kaleido draws its own titlebar (see ui::titlebar), so the native frame stays off.
-            .with_decorations(false)
-            // Transparent, so the rounded corners of the window show what is behind them.
-            .with_transparent(true),
+            // macOS keeps its own frame — the rounded corners, the shadow, the resize edges and the
+            // window controls — and the content fills the transparent titlebar. The controls are the
+            // system's own; Kaleido moves them onto its taller bar (see window_controls).
+            .with_decorations(cfg!(target_os = "macos"))
+            .with_fullsize_content_view(cfg!(target_os = "macos"))
+            .with_titlebar_shown(!cfg!(target_os = "macos"))
+            .with_title_shown(!cfg!(target_os = "macos"))
+            // Elsewhere Kaleido draws its own frame, which is transparent so the rounded corners of
+            // the window show what is behind them. macOS's own frame needs no such help, and winit
+            // warns that transparency there ghosts against the window's shadow.
+            .with_transparent(!cfg!(target_os = "macos")),
         // Reopen where and how large the window was left (or maximized), kept on a visible monitor.
         // The demo never remembers anything.
         persist_window: !demo,

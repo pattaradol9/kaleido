@@ -385,13 +385,15 @@ fn contents(
         return;
     }
 
-    // Content follows the drawer's width; only the YAML editor may scroll sideways.
+    // Content follows the drawer's width; only the YAML editor may scroll sideways. Each object gets
+    // its own scroll state, so a drawer opens at the top rather than where the last object was left.
     let width = ui.available_width();
     let area = if view.details_view.tab == Tab::Yaml {
         egui::ScrollArea::both()
     } else {
         egui::ScrollArea::vertical()
-    };
+    }
+    .id_salt((&target.key, &target.namespace, &target.name));
     // The drawer's own edge is the window's, so its bar sits the standard gap in from there.
     let fill = ui.available_height();
     super::scroll_within(ui, 0.0, area, |area, ui| {

@@ -866,6 +866,7 @@ pub struct Button<'p> {
     chevron: bool,
     icon: Option<Icon>,
     name: Option<String>,
+    square: bool,
     p: &'p Palette,
 }
 
@@ -878,6 +879,7 @@ impl<'p> Button<'p> {
             chevron: false,
             icon: None,
             name: None,
+            square: false,
             p,
         }
     }
@@ -885,6 +887,14 @@ impl<'p> Button<'p> {
     /// A drawn icon before the label, or alone when the label is empty.
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// An icon-only button drawn as a [`size::CONTROL`] square, the same footprint as the round
+    /// send button beside it. Without this an icon-only button still reserves a text inset on
+    /// both sides and comes out wider than it is tall.
+    pub fn square(mut self) -> Self {
+        self.square = true;
         self
     }
 
@@ -933,7 +943,11 @@ impl egui::Widget for Button<'_> {
             None => 0.0,
         };
         let content = galley.size().x + chevron + icon_w;
-        let width = (content + 2.0 * pad).max(self.min_width).max(height);
+        let width = if self.square {
+            height
+        } else {
+            (content + 2.0 * pad).max(self.min_width).max(height)
+        };
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let enabled = ui.is_enabled();
         let name = self.name.as_deref().unwrap_or(&self.label);

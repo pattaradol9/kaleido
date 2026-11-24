@@ -24,17 +24,38 @@ const CONTROLS_MARGIN: f32 = space::S;
 /// Corner radius of the window. Zero when maximized, since a maximized window fills the screen.
 pub const WINDOW_RADIUS: u8 = 10;
 
-/// macOS puts the window controls on the left, as round "traffic light" buttons.
-const MAC_CONTROLS: bool = cfg!(target_os = "macos");
-const LIGHT_DIAMETER: f32 = 12.0;
-const LIGHT_GAP: f32 = 8.0;
+/// macOS keeps its own frame — the rounded corners, the shadow, the resize edges and the window
+/// controls — and the app moves those controls onto this bar (see `crate::window_controls`). So the
+/// bar takes its height from them and leaves room for them on the left.
+const NATIVE_FRAME: bool = cfg!(target_os = "macos");
+/// Room between the lights and the history buttons: wide enough that the two groups read apart.
+const LIGHTS_TO_HISTORY: f32 = space::XL;
+
+/// macOS measures its window in AppKit points, one of which is `1 / zoom_factor` egui points; the
+/// bar is drawn in egui points, so the two are converted at this one place.
+fn native_to_egui(points: f32, ctx: &egui::Context) -> f32 {
+    let zoom = ctx.zoom_factor();
+    if zoom > 0.0 { points / zoom } else { points }
+}
+
+/// Height of the bar. On macOS it is the height the window controls are centred in, so the lights sit
+/// exactly in its middle; everywhere else it is the app's own.
+pub fn bar_height(ctx: &egui::Context) -> f32 {
+    if NATIVE_FRAME {
+        native_to_egui(crate::window_controls::bar_height(), ctx)
+    } else {
+        size::TITLE_BAR
+    }
+}
 
 /// How far the bar's content stays from the left end of the bar (and from the right end where the
 /// window controls are on the left). The corner resize zones lie over the ends, and a drag zone
 /// above a button takes its clicks, so the buttons start clear of them. A maximized window has no
 /// such zones.
 pub fn bar_inset(ctx: &egui::Context) -> f32 {
-    if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
+    if NATIVE_FRAME {
+        native_to_egui(crate::window_controls::lights_right() + LIGHTS_TO_HISTORY, ctx)
+    } else if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
         space::XS
     } else {
         (RESIZE_CORNER_PX / ctx.pixels_per_point()).max(space::XS)
@@ -78,16 +99,21 @@ pub fn release_after_grab(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
 pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette, actions: &mut Vec<Action>) {
     let ctx = root.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
+    // The system's window controls sit over this bar, so they are centred in it each frame before
+    // anything is laid out: the system puts them back when the window changes screen. Where they
+    // land is what the bar insets itself by.
+    #[cfg(target_os = "macos")]
+    crate::window_controls::place();
     let inset = bar_inset(&ctx);
 
     egui::Panel::top("titlebar")
-        .exact_size(size::TITLE_BAR)
+        .exact_size(bar_height(&ctx))
         .resizable(false)
         .frame(egui::Frame::new().fill(p.hotbar).inner_margin(egui::Margin {
             left: inset as i8,
-            // The window controls on the right are small enough to sit close to the edge; the
-            // corner's resize zone goes around them (see `resize_edges`).
-            right: if MAC_CONTROLS { inset } else { CONTROLS_MARGIN } as i8,
+            // The window controls are small enough to sit close to the right edge; on the platforms
+            // that draw them here, the corner's resize zone goes around them (see `resize_edges`).
+            right: CONTROLS_MARGIN as i8,
             top: 0,
             bottom: 0,
         }))
@@ -103,6 +129,7 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                 pointer_grabbed(&ctx);
             }
 
+            // The name is centred in the bar, on the same line as the buttons and the lights.
             ui.painter().text(
                 bar.center(),
                 egui::Align2::CENTER_CENTER,
@@ -113,12 +140,7 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
-                if MAC_CONTROLS {
-                    // Clear of the rounded window corner, if the inset has not done that already.
-                    ui.add_space((space::M - inset).max(0.0));
-                    traffic_lights(ui, maximized, actions);
-                    ui.add_space(space::XS);
-                } else {
+                if !NATIVE_FRAME {
                     app_menu(ui, p, actions);
                 }
                 if title_button(ui, Icon::ChevronLeft, "Back (Alt+Left)", can_back, p).clicked() {
@@ -128,10 +150,12 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                     actions.push(Action::Forward);
                 }
 
+                if NATIVE_FRAME {
+                    // The menus and the window controls belong to the system, which has them
+                    // elsewhere; the controls sit over this bar, on the left.
+                    return;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if MAC_CONTROLS {
-                        return;
-                    }
                     if title_button(ui, Icon::Close, "Close (keeps running in the tray)", true, p).clicked() {
                         actions.push(Action::CloseWindow);
                     }
@@ -193,68 +217,6 @@ fn app_menu(ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
     });
 }
 
-/// Close, minimize and zoom, in that order. Their symbols appear while the pointer is over the group.
-fn traffic_lights(ui: &mut egui::Ui, maximized: bool, actions: &mut Vec<Action>) {
-    let ctx = ui.ctx().clone();
-    let lights = [
-        (Color32::from_rgb(0xFF, 0x5F, 0x57), "Close (keeps running in the tray)"),
-        (Color32::from_rgb(0xFE, 0xBC, 0x2E), "Minimize"),
-        (
-            Color32::from_rgb(0x28, 0xC8, 0x40),
-            if maximized { "Restore" } else { "Zoom" },
-        ),
-    ];
-    let size = egui::Vec2::splat(LIGHT_DIAMETER);
-    let responses: Vec<egui::Response> = lights
-        .iter()
-        .map(|(_, tip)| {
-            let (_, response) = ui.allocate_exact_size(size, Sense::click());
-            ui.add_space(LIGHT_GAP - ui.spacing().item_spacing.x);
-            response
-                .on_hover_text(*tip)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-        })
-        .collect();
-    let group_hovered = responses.iter().any(|r| r.hovered());
-    let painter = ui.painter();
-    for (index, ((color, _), response)) in lights.iter().zip(&responses).enumerate() {
-        let c = response.rect.center();
-        let fill = if response.is_pointer_button_down_on() {
-            color.gamma_multiply(0.7)
-        } else {
-            *color
-        };
-        painter.circle_filled(c, LIGHT_DIAMETER / 2.0, fill);
-        painter.circle_stroke(c, LIGHT_DIAMETER / 2.0, Stroke::new(0.5, Color32::from_black_alpha(60)));
-        if group_hovered {
-            let stroke = Stroke::new(1.2, Color32::from_black_alpha(160));
-            let k = 2.6;
-            match index {
-                0 => {
-                    painter.line_segment([c + egui::vec2(-k, -k), c + egui::vec2(k, k)], stroke);
-                    painter.line_segment([c + egui::vec2(-k, k), c + egui::vec2(k, -k)], stroke);
-                }
-                1 => {
-                    painter.hline(c.x - k - 0.5..=c.x + k + 0.5, c.y, stroke);
-                }
-                _ => {
-                    painter.hline(c.x - k - 0.5..=c.x + k + 0.5, c.y, stroke);
-                    painter.vline(c.x, c.y - k - 0.5..=c.y + k + 0.5, stroke);
-                }
-            }
-        }
-    }
-    if responses[0].clicked() {
-        actions.push(Action::CloseWindow);
-    }
-    if responses[1].clicked() {
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-    }
-    if responses[2].clicked() {
-        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-    }
-}
-
 /// Every titlebar button: the same size, hover fill and drawn glyph. The glyphs are shapes rather
 /// than text because the bundled fonts lack several of the usual symbols.
 fn title_button(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, p: &Palette) -> egui::Response {
@@ -296,7 +258,8 @@ fn bar_button(
 /// Rounds the window. Everything is painted square, so this runs once the frame is drawn: it
 /// rewrites the shapes that reach a corner of the window, then outlines the rounded edge.
 pub fn finish(ctx: &egui::Context, p: &Palette) {
-    if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
+    // The system rounds and outlines the window where it draws the frame, and shadows it too.
+    if NATIVE_FRAME || ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
         return;
     }
     let window = ctx.content_rect();
@@ -351,8 +314,9 @@ fn round_corners(shape: &mut egui::epaint::RectShape, window: Rect, radius: u8) 
 }
 
 /// Lets the user resize the window by its edges and corners, which the native frame used to do.
+/// Where the system draws the frame it does this itself, so the zones are only set up without it.
 pub fn resize_edges(ctx: &egui::Context) {
-    if ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
+    if NATIVE_FRAME || ctx.input(|i| i.viewport().maximized).unwrap_or(false) {
         return;
     }
     use egui::{CursorIcon, ResizeDirection as Dir, pos2};
@@ -360,7 +324,7 @@ pub fn resize_edges(ctx: &egui::Context) {
     let (edge, corner) = (RESIZE_EDGE_PX / ppp, RESIZE_CORNER_PX / ppp);
     // Titlebar buttons start just below the top edge, and the strip above them takes their clicks:
     // along the top it is only as thick as the gap over the buttons plus a point.
-    let top = edge.min((size::TITLE_BAR - BUTTON_SIZE.y) / 2.0 + 1.0);
+    let top = edge.min((bar_height(ctx) - BUTTON_SIZE.y) / 2.0 + 1.0);
     let r = ctx.content_rect();
     let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
     // The Close button is in the top-right corner: the corner resizes by its right side and by the
@@ -368,7 +332,7 @@ pub fn resize_edges(ctx: &egui::Context) {
     let side = edge.min(CONTROLS_MARGIN - 2.0);
     let above_controls = Rect::from_min_max(
         pos2(rt - corner, t),
-        pos2(rt - side, t + ((size::TITLE_BAR - BUTTON_SIZE.y) / 2.0).min(edge)),
+        pos2(rt - side, t + ((bar_height(ctx) - BUTTON_SIZE.y) / 2.0).min(edge)),
     );
     let mut edges = vec![
         (
@@ -398,12 +362,8 @@ pub fn resize_edges(ctx: &egui::Context) {
         ),
         (
             Dir::NorthEast,
-            if MAC_CONTROLS {
-                Rect::from_min_max(pos2(rt - corner, t), pos2(rt, t + corner))
-            } else {
-                // Down the right side of the Close button, which is in the corner.
-                Rect::from_min_max(pos2(rt - side, t), pos2(rt, t + corner))
-            },
+            // Down the right side of the Close button, which is in the corner.
+            Rect::from_min_max(pos2(rt - side, t), pos2(rt, t + corner)),
             CursorIcon::ResizeNeSw,
         ),
         (
@@ -417,9 +377,7 @@ pub fn resize_edges(ctx: &egui::Context) {
             CursorIcon::ResizeNwSe,
         ),
     ];
-    if !MAC_CONTROLS {
-        edges.push((Dir::NorthEast, above_controls, CursorIcon::ResizeNeSw));
-    }
+    edges.push((Dir::NorthEast, above_controls, CursorIcon::ResizeNeSw));
     for (index, (dir, rect, cursor)) in edges.into_iter().enumerate() {
         if !rect.is_positive() {
             continue;

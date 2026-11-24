@@ -22,3 +22,5 @@ pub mod tray;
 pub mod ui;
 pub mod update;
 pub mod usage;
+#[cfg(target_os = "macos")]
+pub mod window_controls;
