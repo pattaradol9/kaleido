@@ -908,7 +908,7 @@ fn footer(
                 } else {
                     ("Edit a probe to change it".to_string(), p.muted)
                 };
-                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
+                ui.add(egui::Label::new(RichText::new(text).size(super::text::S).color(color)).truncate());
             });
         });
     });
@@ -1019,7 +1019,7 @@ fn banner(ui: &mut egui::Ui, text: &str, color: egui::Color32, p: &Palette) {
         .inner_margin(super::margin_xy(space::M, space::S))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(super::text::S).color(color)).wrap());
         });
 }
 
@@ -1031,7 +1031,7 @@ fn suggestion_strip(ui: &mut egui::Ui, summary: &str, s: &Suggestion, p: &Palett
             ui.label(RichText::new("Suggested").semibold().color(p.accent));
             ui.label(
                 RichText::new(format!("{} confidence", s.confidence))
-                    .size(12.5)
+                    .size(super::text::S)
                     .color(p.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1044,7 +1044,7 @@ fn suggestion_strip(ui: &mut egui::Ui, summary: &str, s: &Suggestion, p: &Palett
             });
         });
         super::row_break(ui, p);
-        ui.add(egui::Label::new(RichText::new(summary).size(12.5)).wrap());
+        ui.add(egui::Label::new(RichText::new(summary).size(super::text::S)).wrap());
         for w in Which::ALL {
             super::row_break(ui, p);
             let line = match &s.slots[w.index()] {
@@ -1054,21 +1054,21 @@ fn suggestion_strip(ui: &mut egui::Ui, summary: &str, s: &Suggestion, p: &Palett
             ui.horizontal(|ui| {
                 ui.add_sized(
                     egui::vec2(72.0, ui.spacing().interact_size.y),
-                    egui::Label::new(RichText::new(w.title()).size(12.5).color(p.muted)),
+                    egui::Label::new(RichText::new(w.title()).size(super::text::S).color(p.muted)),
                 );
-                ui.label(RichText::new(line).size(12.5));
+                ui.label(RichText::new(line).size(super::text::S));
             });
         }
         if !s.rationale.is_empty() || !s.verify.is_empty() {
             super::row_break(ui, p);
             egui::CollapsingHeader::new("Why").default_open(false).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(&s.rationale).size(12.5)).wrap());
+                ui.add(egui::Label::new(RichText::new(&s.rationale).size(super::text::S)).wrap());
                 if !s.verify.is_empty() {
                     ui.add_space(space::XS);
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("Check first: {}", s.verify))
-                                .size(12.5)
+                                .size(super::text::S)
                                 .color(p.warning),
                         )
                         .wrap(),
@@ -1108,11 +1108,11 @@ fn probe_card(
                 });
             });
             super::row_break(ui, p);
-            ui.add(egui::Label::new(RichText::new(which.blurb()).color(p.muted).size(12.5)).wrap());
+            ui.add(egui::Label::new(RichText::new(which.blurb()).color(p.muted).size(super::text::S)).wrap());
             if let Slot::On(probe) = slot {
                 let summary = format!("{} · {}", probe.summary(), probe.window(which));
                 super::row_break(ui, p);
-                ui.add(egui::Label::new(RichText::new(summary).size(12.5).color(p.muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(summary).size(super::text::S).color(p.muted)).wrap());
             }
         });
         if toggled {
@@ -1249,10 +1249,10 @@ fn probe_card(
             if !problems.is_empty() || !warnings.is_empty() {
                 super::row_break(ui, p);
                 for m in problems {
-                    ui.label(RichText::new(m).size(12.5).color(p.error));
+                    ui.label(RichText::new(m).size(super::text::S).color(p.error));
                 }
                 for m in warnings {
-                    ui.label(RichText::new(m).size(12.5).color(p.warning));
+                    ui.label(RichText::new(m).size(super::text::S).color(p.warning));
                 }
             }
         });

@@ -480,7 +480,7 @@ fn release_detail(
     }
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&d.name).semibold().size(16.0));
+        ui.label(RichText::new(&d.name).semibold().size(super::text::L));
         ui.label(RichText::new(&d.chart).color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
@@ -864,7 +864,7 @@ fn chart_detail(
         d.readme_text = readable(text);
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&d.chart.name).semibold().size(16.0));
+        ui.label(RichText::new(&d.chart.name).semibold().size(super::text::L));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;

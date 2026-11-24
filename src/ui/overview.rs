@@ -358,15 +358,15 @@ pub(super) fn stat(
             ui.painter().circle_filled(dot.center(), 3.5, color);
             ui.label(
                 RichText::new(label.to_uppercase())
-                    .size(11.0)
+                    .size(super::text::XS)
                     .semibold()
-                    .extra_letter_spacing(0.6)
+                    .extra_letter_spacing(super::text::CAPTION_SPACING)
                     .color(p.muted),
             );
         });
         ui.add_space(space::XS);
-        ui.label(RichText::new(value).size(28.0).semibold().color(p.text));
-        ui.label(RichText::new(caption).size(12.0).color(p.muted));
+        ui.label(RichText::new(value).size(super::text::DISPLAY).semibold().color(p.text));
+        ui.label(RichText::new(caption).size(super::text::S).color(p.muted));
         ui.add_space(space::S);
         extra(ui);
     });
@@ -394,14 +394,14 @@ fn resource_card(ui: &mut egui::Ui, r: &Resource, p: &Palette) {
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(r.title).size(16.0).semibold());
+            ui.label(RichText::new(r.title).size(super::text::L).semibold());
             ui.label(RichText::new(&r.subtitle).color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match r.used {
                 Some(used) => {
                     ui.label(RichText::new((r.format)(used)).color(p.muted));
                     ui.label(
                         RichText::new(format!("{:.0}%", share(used) * 100.0))
-                            .size(22.0)
+                            .size(super::text::DISPLAY)
                             .semibold(),
                     );
                 }
@@ -479,7 +479,7 @@ fn node_card(ui: &mut egui::Ui, nodes: &[NodeUsage], p: &Palette, actions: &mut 
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Nodes").size(15.0).semibold());
+            ui.label(RichText::new("Nodes").size(super::text::L).semibold());
             ui.label(RichText::new("busiest first").color(p.muted));
         });
         ui.add_space(space::S);
@@ -551,7 +551,7 @@ fn node_bar(ui: &mut egui::Ui, share: Option<f32>, width: f32, p: &Palette) {
 fn busiest_pods_card(ui: &mut egui::Ui, cpu: &[PodUsage], memory: &[PodUsage], p: &Palette, actions: &mut Vec<Action>) {
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Busiest pods").size(15.0).semibold());
+        ui.label(RichText::new("Busiest pods").size(super::text::L).semibold());
         ui.add_space(space::M);
         let lists: [(RankedList, &[PodUsage]); 2] = [
             (("CPU", |u| u.cpu, cores), cpu),
@@ -559,7 +559,12 @@ fn busiest_pods_card(ui: &mut egui::Ui, cpu: &[PodUsage], memory: &[PodUsage], p
         ];
         ui.columns(2, |cols| {
             for (col, ((title, value, format), pods)) in cols.iter_mut().zip(lists) {
-                col.label(RichText::new(title.to_uppercase()).size(11.0).semibold().color(p.muted));
+                col.label(
+                    RichText::new(title.to_uppercase())
+                        .size(super::text::XS)
+                        .semibold()
+                        .color(p.muted),
+                );
                 col.add_space(space::XS);
                 let top = pods.first().map_or(0.0, value);
                 for pod in pods {
@@ -627,7 +632,7 @@ fn warnings(ui: &mut egui::Ui, rows: &[WarningRow], p: &Palette, actions: &mut V
     card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Warnings").semibold().size(15.0));
+            ui.label(RichText::new("Warnings").semibold().size(super::text::L));
             ui.label(RichText::new(rows.len().to_string()).color(if rows.is_empty() { p.ok } else { p.warning }));
         });
         ui.add_space(space::S);
@@ -702,7 +707,7 @@ pub fn workloads(
                             ui.set_min_size(egui::vec2(222.0, 110.0));
                             let title_text = RichText::new(format!("{title} ({})", items.len()))
                                 .semibold()
-                                .size(15.0)
+                                .size(super::text::L)
                                 .color(p.accent);
                             if ui
                                 .add(egui::Label::new(title_text).sense(egui::Sense::click()))
@@ -750,7 +755,7 @@ pub fn workloads(
         events.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Events").semibold().size(15.0));
+            ui.label(RichText::new("Events").semibold().size(super::text::L));
             ui.add_space(space::S);
             if events.is_empty() {
                 ui.label(RichText::new("No recent events").color(p.muted));

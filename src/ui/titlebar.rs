@@ -28,8 +28,9 @@ pub const WINDOW_RADIUS: u8 = 10;
 /// controls — and the app moves those controls onto this bar (see `crate::window_controls`). So the
 /// bar takes its height from them and leaves room for them on the left.
 const NATIVE_FRAME: bool = cfg!(target_os = "macos");
-/// Room between the lights and the history buttons: wide enough that the two groups read apart.
-const LIGHTS_TO_HISTORY: f32 = space::XL;
+/// Room between the lights and the history buttons. The reference apps keep the two groups close: the
+/// buttons read as the next thing after the lights, not as a separate cluster.
+const LIGHTS_TO_HISTORY: f32 = space::S + space::XXS;
 
 /// macOS measures its window in AppKit points, one of which is `1 / zoom_factor` egui points; the
 /// bar is drawn in egui points, so the two are converted at this one place.

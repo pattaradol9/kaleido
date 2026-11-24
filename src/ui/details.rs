@@ -53,19 +53,14 @@ const PAGE_PEEK: f32 = 160.0;
 /// Annotations shown before "Show all".
 const ANNOTATIONS_SHOWN: usize = 3;
 
-/// Left and right padding shared by the header, the tabs and the body, so their edges line up.
-const PAD: f32 = space::L;
+/// Left and right padding shared by the header, the tabs and the body, so their edges line up. It is
+/// the app's [`super::pad::PANEL`], the same padding a dialog and a side panel use.
+const PAD: f32 = super::pad::PANEL;
 
 /// A block's title: a small uppercase caption above the card that follows it.
 fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
     ui.add_space(space::XL);
-    ui.label(
-        RichText::new(title.to_uppercase())
-            .size(11.0)
-            .semibold()
-            .extra_letter_spacing(0.6)
-            .color(p.muted),
-    );
+    super::caption(ui, title, p);
     ui.add_space(space::S);
 }
 
@@ -467,8 +462,8 @@ fn header(
         .inner_margin(Margin {
             left: PAD as i8,
             right: (PAD - space::XS) as i8,
-            top: 16,
-            bottom: 12,
+            top: PAD as i8,
+            bottom: space::M as i8,
         })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -486,7 +481,7 @@ fn header(
                 let room = (ui.available_width() - 34.0).max(60.0);
                 ui.scope(|ui| {
                     ui.set_max_width(room);
-                    ui.add(egui::Label::new(RichText::new(&target.name).size(19.0).semibold()).truncate())
+                    ui.add(egui::Label::new(RichText::new(&target.name).size(super::text::XXL).semibold()).truncate())
                         .on_hover_text(&target.name);
                 });
                 if super::icon_button(ui, super::Icon::Copy, "Copy name", p).clicked() {
@@ -500,7 +495,7 @@ fn header(
                     meta.push(target.namespace.clone());
                 }
                 meta.push(format!("created {} ago", util::age(obj)));
-                ui.label(RichText::new(meta.join("   ·   ")).color(p.muted).size(12.5));
+                ui.label(RichText::new(meta.join("   ·   ")).color(p.muted).size(super::text::S));
                 let status = match target.key.as_str() {
                     "Pod" => Some(util::pod_status(obj)),
                     "Node" => Some(columns::node_status(obj)),
@@ -709,9 +704,9 @@ fn stats(ui: &mut egui::Ui, items: Vec<Stat>, p: &Palette, actions: &mut Vec<Act
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(stat.label.to_uppercase())
-                                        .size(10.5)
+                                        .size(super::text::XS)
                                         .semibold()
-                                        .extra_letter_spacing(0.5)
+                                        .extra_letter_spacing(super::text::CAPTION_SPACING)
                                         .color(p.muted),
                                 )
                                 .truncate(),
@@ -722,7 +717,7 @@ fn stats(ui: &mut egui::Ui, items: Vec<Stat>, p: &Palette, actions: &mut Vec<Act
                                 (None, Some(c)) => c,
                                 (None, None) => p.text,
                             };
-                            let text = RichText::new(value).size(14.0).color(color);
+                            let text = RichText::new(value).size(super::text::L).color(color);
                             match &stat.link {
                                 Some(action) => {
                                     let r = ui
@@ -1267,7 +1262,7 @@ fn container(
                         let room = (ui.available_width() - 140.0).max(60.0);
                         ui.scope(|ui| {
                             ui.set_max_width(room);
-                            ui.add(egui::Label::new(RichText::new(name).size(14.0).semibold()).truncate());
+                            ui.add(egui::Label::new(RichText::new(name).size(super::text::L).semibold()).truncate());
                         });
                         super::pill(ui, &state, p.health(health), p);
                     });
@@ -1458,7 +1453,7 @@ fn fold(
     p: &Palette,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::CollapsingHeader::new(RichText::new(title).color(p.muted).size(12.5).semibold())
+    egui::CollapsingHeader::new(RichText::new(title).color(p.muted).size(super::text::S).semibold())
         .id_salt(id)
         .default_open(open)
         .show_unindented(ui, |ui| {
@@ -1996,7 +1991,7 @@ fn data_card(
                                         }
                                         Some(text) => {
                                             ui.add(
-                                                egui::Label::new(RichText::new(text).monospace().size(12.5))
+                                                egui::Label::new(RichText::new(text).monospace().size(super::text::S))
                                                     .wrap()
                                                     .selectable(true),
                                             );
@@ -2037,7 +2032,10 @@ fn data_card(
                                 ui.label(RichText::new("empty").italics().color(p.muted));
                             }
                             Some(text) => {
-                                ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5)).selectable(true));
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).monospace().size(super::text::S))
+                                        .selectable(true),
+                                );
                             }
                             None => {
                                 ui.label(RichText::new("••••••••").color(p.muted));

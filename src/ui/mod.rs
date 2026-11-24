@@ -50,6 +50,41 @@ pub mod space {
     pub const XXL: f32 = 32.0;
 }
 
+/// Padding on the edges of a surface. Every surface takes one of these, so a page, a drawer and a
+/// dialog each start their content the same distance in from their own border.
+pub mod pad {
+    /// A page body: the cluster pages, Preferences and the catalog all use [`PAGE_X`] and
+    /// [`PAGE_Y`], through [`super::page_frame`].
+    pub const PAGE_X: f32 = super::space::XL;
+    pub const PAGE_Y: f32 = super::space::L;
+    /// A side panel, a drawer body or a dialog body.
+    pub const PANEL: f32 = super::space::L;
+    /// The distance between a scroll bar and the border of the box it sits in.
+    pub const SCROLL: f32 = super::space::XXS;
+}
+
+/// The type scale, in points. Every text run in the interface takes one of these sizes, so
+/// captions, body copy, titles and figures line up across pages instead of drifting a point at a
+/// time. Reading surfaces may run a step larger, with their own line height (see [`crate::ui::chat`]).
+pub mod text {
+    /// Captions, table headers, badges and metadata: the smallest text the app shows.
+    pub const XS: f32 = 11.0;
+    /// Secondary copy: hints, muted detail and monospace values.
+    pub const S: f32 = 12.0;
+    /// Body: labels, controls, table cells and menu rows.
+    pub const M: f32 = 13.0;
+    /// A card's own title, and the name of the thing a drawer is about.
+    pub const L: f32 = 15.0;
+    /// A dialog's title.
+    pub const XL: f32 = 17.0;
+    /// A page's title, and an empty state's.
+    pub const XXL: f32 = 20.0;
+    /// A figure the eye should land on: stat values and percentages.
+    pub const DISPLAY: f32 = 24.0;
+    /// Letter spacing of the small uppercase captions, in points.
+    pub const CAPTION_SPACING: f32 = 0.6;
+}
+
 /// Corner radii. Generous, so controls and cards read as soft shapes rather than boxes.
 pub mod radius {
     /// Tags, chips and small marks.
@@ -75,6 +110,27 @@ pub mod size {
     pub const NAV_ROW: f32 = 28.0;
     pub const TABLE_HEADER: f32 = 28.0;
     pub const TABLE_ROW: f32 = 30.0;
+    /// A menu row, and a row in a select's list.
+    pub const MENU_ROW: f32 = 30.0;
+}
+
+/// Widths shared by the same kind of thing wherever it appears.
+pub mod width {
+    /// The narrowest side panel: the cluster sidebar before it has been dragged, and the
+    /// Preferences nav, which does not drag.
+    pub const SIDE_PANEL: f32 = 248.0;
+    /// How narrow a side panel may be dragged.
+    pub const SIDE_PANEL_MIN: f32 = 208.0;
+    /// How wide a side panel may be, as a share of the window.
+    pub const SIDE_PANEL_SHARE: f32 = 0.3;
+    /// The hotbar down the far left.
+    pub const HOTBAR: f32 = 64.0;
+    /// A dialog whose content is a short message or a small form.
+    pub const DIALOG: f32 = 460.0;
+    /// A dialog that shows a form beside a preview.
+    pub const DIALOG_WIDE: f32 = 680.0;
+    /// A search field in a top bar.
+    pub const SEARCH: f32 = 240.0;
 }
 
 /// A [`Margin`] with the same value on every side, from the [`space`] scale.
@@ -84,7 +140,7 @@ pub fn margin(all: f32) -> Margin {
 
 /// The distance between a scroll bar and the border of the box it sits in. It is the same for every
 /// scroll bar in the app, so they all line up the same way.
-pub const SCROLL_GAP: f32 = 2.0;
+pub const SCROLL_GAP: f32 = pad::SCROLL;
 
 /// A scroll area whose bar sits [`SCROLL_GAP`] inside the right border of the box it is drawn in.
 ///
@@ -289,17 +345,43 @@ pub fn chips<'a>(ui: &mut egui::Ui, items: impl IntoIterator<Item = &'a str>, co
 /// Section heading: small uppercase label over a hairline, as in VS Code's side panels.
 pub fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
     ui.add_space(space::L);
-    ui.label(
-        RichText::new(title.to_uppercase())
-            .size(11.0)
-            .semibold()
-            .extra_letter_spacing(0.6)
-            .color(p.muted),
-    );
+    caption(ui, title, p);
     let rect = ui.available_rect_before_wrap();
     ui.painter()
         .hline(rect.x_range(), rect.top() + 3.0, Stroke::new(1.0, p.border));
     ui.add_space(space::M);
+}
+
+/// A small uppercase caption over a group of settings, a table's header or a drawer section. It is
+/// the only style the app uses for one, so every group reads at the same weight and size.
+pub fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .size(text::XS)
+            .semibold()
+            .extra_letter_spacing(text::CAPTION_SPACING)
+            .color(p.muted),
+    );
+}
+
+/// The frame of a page body: the padding is [`pad::PAGE_X`] by [`pad::PAGE_Y`] wherever a page is
+/// drawn, so the cluster pages, the catalog and Preferences all start their content in the same
+/// place. `p.bg` is the page's own colour.
+pub fn page_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.bg)
+        .inner_margin(margin_xy(pad::PAGE_X, pad::PAGE_Y))
+}
+
+/// The frame of a side panel: a sidebar, a nav or the hotbar. The vertical padding is [`pad::PANEL`]
+/// at the top and [`space::S`] at the bottom, which leaves the last row off the window's edge.
+pub fn side_panel_frame(_p: &Palette, fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).inner_margin(Margin {
+        left: space::M as i8,
+        right: space::M as i8,
+        top: pad::PANEL as i8,
+        bottom: space::S as i8,
+    })
 }
 
 /// Width of the label column in key/value rows.
@@ -540,7 +622,7 @@ pub fn data_table_with_selection(
             });
         }
         table
-            .header(28.0, |mut header| {
+            .header(size::TABLE_HEADER, |mut header| {
                 for (index, (title, _)) in headers.iter().enumerate() {
                     header.col(|ui| {
                         row_rule(ui, clip, gap, Stroke::new(1.0, p.border));
@@ -550,18 +632,12 @@ pub fn data_table_with_selection(
                             checkbox_centered(ui, checked, p).on_hover_text("Select all");
                             return;
                         }
-                        ui.label(
-                            RichText::new(title.to_uppercase())
-                                .semibold()
-                                .size(11.0)
-                                .extra_letter_spacing(0.4)
-                                .color(p.muted),
-                        );
+                        caption(ui, title, p);
                     });
                 }
             })
             .body(|body| {
-                body.rows(32.0, rows, |mut row| {
+                body.rows(size::TABLE_ROW, rows, |mut row| {
                     let index = row.index();
                     for column in 0..headers.len() {
                         row.col(|ui| {
@@ -691,7 +767,9 @@ pub fn icon_button_styled(
     opens_menu: bool,
     p: &Palette,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size::CONTROL, size::CONTROL_S), egui::Sense::click());
+    // Icon buttons are squares at the control size, the same footprint as a [`Button::square`], so
+    // an icon button beside a labelled one lines up with it.
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size::CONTROL), egui::Sense::click());
     let open = opens_menu && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     let lit = response.hovered() || open;
     if lit {
@@ -817,8 +895,9 @@ pub fn hotbar_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str, p: 
     pointer(response).on_hover_text(tip)
 }
 
-/// What [`more_button`] allocates; [`more_button_centered`] pads by it.
-const MORE_BUTTON: egui::Vec2 = egui::vec2(28.0, 24.0);
+/// What [`more_button`] allocates; [`more_button_centered`] pads by it. It is a [`size::CONTROL`]
+/// square, like every other icon-only button.
+const MORE_BUTTON: egui::Vec2 = egui::vec2(size::CONTROL, size::CONTROL);
 
 /// [`more_button`] centered in the cell it is drawn in.
 pub fn more_button_centered(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
@@ -1106,7 +1185,8 @@ pub fn select(
 /// One row of a [`select_menu`]: the label, a muted detail right of it, and a check on the chosen
 /// one. The chosen row is a neutral raised fill, the same treatment as the model menu.
 fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), size::MENU_ROW), egui::Sense::click());
     let painter = ui.painter();
     if chosen {
         painter.rect_filled(rect, radius::M, p.tint(p.text, p.card, 0.09));
@@ -1320,7 +1400,7 @@ pub fn dialog_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(12)
+        .corner_radius(radius::XL)
         .inner_margin(margin(space::XL))
         .shadow(egui::Shadow {
             offset: [0, 10],
@@ -1332,7 +1412,7 @@ pub fn dialog_frame(p: &Palette) -> egui::Frame {
 
 /// A dialog's title, with an optional muted line under it.
 pub fn dialog_title(ui: &mut egui::Ui, title: &str, subtitle: &str, p: &Palette) {
-    ui.label(RichText::new(title).size(17.0).semibold().color(p.text));
+    ui.label(RichText::new(title).size(text::XL).semibold().color(p.text));
     if !subtitle.is_empty() {
         ui.add_space(space::S);
         ui.add(egui::Label::new(RichText::new(subtitle).color(p.muted)).wrap());
@@ -1466,7 +1546,7 @@ fn empty_with_icon(ui: &mut egui::Ui, title: &str, detail: &str, icon: Icon, p: 
         ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
         icon.paint(ui.painter(), rect.center(), 25.0, p.accent);
         ui.add_space(space::M);
-        ui.label(RichText::new(title).size(18.0).semibold().color(p.text));
+        ui.label(RichText::new(title).size(text::XXL).semibold().color(p.text));
         if !detail.is_empty() {
             ui.add_space(space::XS);
             ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());

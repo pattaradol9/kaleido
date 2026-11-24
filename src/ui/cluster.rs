@@ -67,12 +67,7 @@ pub fn show(
         .data_mut(|d| d.insert_temp(super::details::page_area_id(), content));
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin {
-            left: space::XL as i8,
-            right: space::XL as i8,
-            top: space::L as i8,
-            bottom: space::L as i8,
-        }))
+        .frame(super::page_frame(p))
         .show(root, |ui| match view.page.clone() {
             Page::ClusterOverview => super::overview::cluster(ui, view, &conn, p, actions),
             Page::WorkloadsOverview => super::overview::workloads(ui, view, &conn, p, actions),
@@ -190,11 +185,24 @@ fn failure_card(ui: &mut egui::Ui, view: &ClusterView, err: &str, lost: bool, p:
         ui.label(RichText::new("CONNECTION LOST").size(11.0).medium().color(p.error));
         ui.add_space(space::XXS);
     }
-    ui.label(RichText::new(failure.title).size(18.0).semibold().color(p.text));
+    ui.label(
+        RichText::new(failure.title)
+            .size(super::text::XXL)
+            .semibold()
+            .color(p.text),
+    );
     ui.add_space(space::XS);
     ui.add(egui::Label::new(RichText::new(&view.entry.context).color(p.muted)).truncate());
     if !view.entry.server.is_empty() {
-        ui.add(egui::Label::new(RichText::new(&view.entry.server).monospace().size(11.5).color(p.muted)).truncate());
+        ui.add(
+            egui::Label::new(
+                RichText::new(&view.entry.server)
+                    .monospace()
+                    .size(super::text::XS)
+                    .color(p.muted),
+            )
+            .truncate(),
+        );
     }
     ui.add_space(space::M);
     ui.add(egui::Label::new(RichText::new(&failure.hint).color(p.text)).wrap());
@@ -467,7 +475,7 @@ fn status_bar(root: &mut egui::Ui, view: &ClusterView, p: &Palette, forwards: &[
             ui.painter().hline(span, top, Stroke::new(1.0, p.border));
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
-                let item = |text: String| RichText::new(text).color(p.muted).size(11.5);
+                let item = |text: String| RichText::new(text).color(p.muted).size(super::text::XS);
                 let gap = |ui: &mut egui::Ui| ui.add_space(space::M);
                 let context = &view.entry.context;
                 let (color, state) = match &view.state {
@@ -632,25 +640,20 @@ fn sidebar(
     actions: &mut Vec<Action>,
 ) {
     // Narrow windows cap the sidebar so the page keeps most of the width.
-    let max = (root.available_width() * 0.3).clamp(208.0, 360.0);
+    let max = (root.available_width() * super::width::SIDE_PANEL_SHARE).clamp(super::width::SIDE_PANEL_MIN, 360.0);
     egui::Panel::left("cluster-sidebar")
         .resizable(true)
-        .default_size(248.0_f32.min(max))
-        .size_range(208.0..=max)
+        .default_size(super::width::SIDE_PANEL.min(max))
+        .size_range(super::width::SIDE_PANEL_MIN..=max)
         // egui's separator leaves a sub-pixel gap beside this panel; the edge line is drawn below.
         .show_separator_line(false)
-        .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin {
-            left: space::M as i8,
-            right: space::M as i8,
-            top: space::L as i8,
-            bottom: space::S as i8,
-        }))
+        .frame(super::side_panel_frame(p, p.sidebar))
         .show(root, |ui| {
             let frame = ui.max_rect()
                 + Margin {
                     left: space::M as i8,
                     right: space::M as i8,
-                    top: space::L as i8,
+                    top: super::pad::PANEL as i8,
                     bottom: space::S as i8,
                 };
             ui.ctx().layer_painter(ui.layer_id()).vline(
@@ -704,10 +707,10 @@ fn cluster_header(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XXS;
             ui.add_space(space::XXS);
-            ui.add(egui::Label::new(RichText::new(&name).semibold().size(14.0).color(p.text)).truncate());
+            ui.add(egui::Label::new(RichText::new(&name).semibold().size(super::text::L).color(p.text)).truncate());
             ui.label(
                 RichText::new(format!("Kubernetes {}", conn.server_version))
-                    .size(11.5)
+                    .size(super::text::XS)
                     .color(p.muted),
             );
         });

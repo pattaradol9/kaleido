@@ -2782,7 +2782,11 @@ pub fn page(
         egui::pos2(ui.cursor().left() + inset, ui.cursor().top()),
         egui::pos2(ui.cursor().left() + inset + card_width, ui.max_rect().bottom()),
     );
-    let mut column_ui = ui.new_child(egui::UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)));
+    let mut column_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(column)
+            .layout(Layout::top_down(Align::Min)),
+    );
     let page = ui;
     let ui = &mut column_ui;
     let input_id = egui::Id::new((INPUT_ID, view.entry.id.as_str()));
@@ -2905,10 +2909,7 @@ pub fn page(
             // Letting each group derive its own rect from the cursor put send and model a point
             // lower than attach, because the nested right-to-left ui rounded its available rect
             // differently. Sharing the rect makes every control centre on one line by construction.
-            let row_rect = egui::Rect::from_min_size(
-                ui.cursor().min,
-                egui::vec2(ui.available_width(), size::CONTROL),
-            );
+            let row_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), size::CONTROL));
             {
                 let mut left = ui.new_child(
                     egui::UiBuilder::new()
@@ -2917,7 +2918,12 @@ pub fn page(
                 );
                 // Attach images from disk.
                 let attach = left
-                    .add(super::Button::new("", p).icon(super::Icon::Plus).name("Attach images").square())
+                    .add(
+                        super::Button::new("", p)
+                            .icon(super::Icon::Plus)
+                            .name("Attach images")
+                            .square(),
+                    )
                     .on_hover_text("Attach images");
                 mode_switch(&mut left, row_rect.top(), settings.chat_mode, p, actions);
                 if attach.clicked() && view.chat.pick.is_none() {
@@ -2963,8 +2969,8 @@ pub fn page(
                     // The send control is a rounded square on the shared control size, the same
                     // footprint as the attach button at the row's other end.
                     let send_button = send_button(ui, p, can_send);
-                    let send = can_send
-                        && (send_button.on_hover_text("Send").clicked() || (enter_send && edit.has_focus()));
+                    let send =
+                        can_send && (send_button.on_hover_text("Send").clicked() || (enter_send && edit.has_focus()));
                     if send {
                         let text = view.chat.input.trimmed();
                         let images = std::mem::take(&mut view.chat.attachments);
@@ -3031,7 +3037,11 @@ fn send_button(ui: &mut egui::Ui, p: &Palette, enabled: bool) -> egui::Response 
     let side = size::CONTROL;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Send"));
-    let fill = if enabled { p.solid(p.accent, p.on_accent) } else { p.tint(p.text, p.panel, 0.06) };
+    let fill = if enabled {
+        p.solid(p.accent, p.on_accent)
+    } else {
+        p.tint(p.text, p.panel, 0.06)
+    };
     let arrow = if enabled { p.on_accent } else { p.muted };
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same(radius::M), fill);
@@ -3988,16 +3998,13 @@ fn empty_state(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
 }
 
 /// One row of suggestion pills, centered in the column.
-fn suggestion_row(
-    ui: &mut egui::Ui,
-    row: &[(super::Icon, &str, &str)],
-    p: &Palette,
-    view: &mut ClusterView,
-    gap: f32,
-) {
+fn suggestion_row(ui: &mut egui::Ui, row: &[(super::Icon, &str, &str)], p: &Palette, view: &mut ClusterView, gap: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        let widths: Vec<f32> = row.iter().map(|(_, title, _)| suggestion_pill_width(ui, title, p)).collect();
+        let widths: Vec<f32> = row
+            .iter()
+            .map(|(_, title, _)| suggestion_pill_width(ui, title, p))
+            .collect();
         let total: f32 = widths.iter().sum::<f32>() + gap * (row.len() as f32 - 1.0);
         let side = ((ui.available_width() - total) / 2.0).max(0.0);
         ui.add_space(side);
@@ -4024,12 +4031,23 @@ fn suggestion_pill_width(ui: &egui::Ui, title: &str, _p: &Palette) -> f32 {
 fn suggestion_pill(ui: &mut egui::Ui, icon: super::Icon, title: &str, width: f32, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, size::CONTROL), egui::Sense::click());
     let hovered = response.hovered();
-    let fill = if hovered { p.tint(p.text, p.card, 0.06) } else { p.tint(p.text, p.panel, 0.02) };
+    let fill = if hovered {
+        p.tint(p.text, p.card, 0.06)
+    } else {
+        p.tint(p.text, p.panel, 0.02)
+    };
     ui.painter().rect(
         rect,
         radius::M,
         fill,
-        Stroke::new(1.0, if hovered { p.tint(p.text, p.border, 0.45) } else { p.border }),
+        Stroke::new(
+            1.0,
+            if hovered {
+                p.tint(p.text, p.border, 0.45)
+            } else {
+                p.border
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     let color = if hovered { p.text } else { p.muted };
@@ -4044,7 +4062,10 @@ fn suggestion_pill(ui: &mut egui::Ui, icon: super::Icon, title: &str, width: f32
         .painter()
         .layout_no_wrap(title.to_owned(), chat_font(ui, TEXT_CAPTION), color);
     ui.painter().galley(
-        egui::pos2(icon_left + glyph::SIZE + space::S, rect.center().y - label.size().y / 2.0),
+        egui::pos2(
+            icon_left + glyph::SIZE + space::S,
+            rect.center().y - label.size().y / 2.0,
+        ),
         label,
         color,
     );
@@ -4340,8 +4361,7 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, p: &Palette) {
     let measured: Vec<f32> = (0..table.header.len())
         .map(|index| {
             let header = chat_table_text(&table.header[index]);
-            let mut width = chat_table_cell_width(ui, &header, TableFont::Header)
-                + 0.4 * header.chars().count() as f32;
+            let mut width = chat_table_cell_width(ui, &header, TableFont::Header) + 0.4 * header.chars().count() as f32;
             for row in &table.rows {
                 let cell = row.get(index).map(String::as_str).unwrap_or("");
                 width = width.max(chat_table_cell_width(ui, cell, TableFont::from_cell(cell)));
@@ -4412,64 +4432,64 @@ fn render_chat_table(ui: &mut egui::Ui, table: &MarkdownTable, p: &Palette) {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         ui.set_width(table_width.max(available));
-                    // The rows are laid out by hand — every cell in an exact-size child of known
-                    // bounds — rather than by egui_extras' TableBuilder. That one skips rows
-                    // outside the visible clip range even with virtual scrolling off, so a table
-                    // inside the transcript's own scroll area would allocate only its visible
-                    // rows, and the transcript's measured height would collapse and recover as the
-                    // table crossed the viewport edge — which the scroll position then rode like a
-                    // spring.
-                    let left = ui.cursor().left();
-                    let top = ui.cursor().top();
-                    let mut offsets: Vec<f32> = Vec::with_capacity(widths.len());
-                    let mut x = 0.0;
-                    for width in &widths {
-                        offsets.push(x);
-                        x += width;
-                    }
-                    let row_width = x.max(available);
+                        // The rows are laid out by hand — every cell in an exact-size child of known
+                        // bounds — rather than by egui_extras' TableBuilder. That one skips rows
+                        // outside the visible clip range even with virtual scrolling off, so a table
+                        // inside the transcript's own scroll area would allocate only its visible
+                        // rows, and the transcript's measured height would collapse and recover as the
+                        // table crossed the viewport edge — which the scroll position then rode like a
+                        // spring.
+                        let left = ui.cursor().left();
+                        let top = ui.cursor().top();
+                        let mut offsets: Vec<f32> = Vec::with_capacity(widths.len());
+                        let mut x = 0.0;
+                        for width in &widths {
+                            offsets.push(x);
+                            x += width;
+                        }
+                        let row_width = x.max(available);
 
-                    let row = |ui: &mut egui::Ui, top: f32, cells: &[String], height: f32, header: bool| {
-                        for (index, cell) in cells.iter().enumerate() {
-                            let width = widths.get(index).copied().unwrap_or(120.0);
-                            let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
-                            let cell_rect = egui::Rect::from_min_size(
-                                egui::pos2(left + offsets[index] + cell_pad, top),
-                                egui::vec2((width - 2.0 * cell_pad).max(24.0), height),
-                            );
-                            let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
-                            chat_table_cell(&mut cell_ui, cell, align, header, p);
+                        let row = |ui: &mut egui::Ui, top: f32, cells: &[String], height: f32, header: bool| {
+                            for (index, cell) in cells.iter().enumerate() {
+                                let width = widths.get(index).copied().unwrap_or(120.0);
+                                let align = table.aligns.get(index).copied().unwrap_or(Align::LEFT);
+                                let cell_rect = egui::Rect::from_min_size(
+                                    egui::pos2(left + offsets[index] + cell_pad, top),
+                                    egui::vec2((width - 2.0 * cell_pad).max(24.0), height),
+                                );
+                                let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect));
+                                chat_table_cell(&mut cell_ui, cell, align, header, p);
+                            }
+                            ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+                                egui::pos2(left, top),
+                                egui::vec2(row_width, height),
+                            ));
+                        };
+
+                        // ZCode's table: a border under every row and none under the last, the header
+                        // in the weakest text color, and no vertical rules at all.
+                        let header_height = 34.0;
+                        row(ui, top, &table.header, header_height, true);
+                        ui.painter().hline(
+                            left..=left + row_width,
+                            top + header_height - 1.0,
+                            Stroke::new(1.0, p.border),
+                        );
+                        let mut y = top + header_height;
+                        for (row_index, cells) in table.rows.iter().enumerate() {
+                            let last = row_index + 1 == table.rows.len();
+                            let height = row_heights[row_index];
+                            row(ui, y, cells, height, false);
+                            y += height;
+                            if !last {
+                                ui.painter()
+                                    .hline(left..=left + row_width, y - 1.0, Stroke::new(1.0, p.border));
+                            }
                         }
                         ui.advance_cursor_after_rect(egui::Rect::from_min_size(
                             egui::pos2(left, top),
-                            egui::vec2(row_width, height),
+                            egui::vec2(row_width, y - top),
                         ));
-                    };
-
-                    // ZCode's table: a border under every row and none under the last, the header
-                    // in the weakest text color, and no vertical rules at all.
-                    let header_height = 34.0;
-                    row(ui, top, &table.header, header_height, true);
-                    ui.painter().hline(
-                        left..=left + row_width,
-                        top + header_height - 1.0,
-                        Stroke::new(1.0, p.border),
-                    );
-                    let mut y = top + header_height;
-                    for (row_index, cells) in table.rows.iter().enumerate() {
-                        let last = row_index + 1 == table.rows.len();
-                        let height = row_heights[row_index];
-                        row(ui, y, cells, height, false);
-                        y += height;
-                        if !last {
-                            ui.painter()
-                                .hline(left..=left + row_width, y - 1.0, Stroke::new(1.0, p.border));
-                        }
-                    }
-                    ui.advance_cursor_after_rect(egui::Rect::from_min_size(
-                        egui::pos2(left, top),
-                        egui::vec2(row_width, y - top),
-                    ));
                     });
             });
         });
@@ -4550,9 +4570,7 @@ fn chat_table_cell(ui: &mut egui::Ui, cell: &str, align: Align, header: bool, p:
             // on the value, and a fill the height of the row reads as a selected cell.
             let fill = p.tint(p.text, p.panel, 0.07);
             let background = ui.painter().add(egui::Shape::Noop);
-            let label = ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(TEXT_SM).color(p.text)).wrap(),
-            );
+            let label = ui.add(egui::Label::new(RichText::new(text).monospace().size(TEXT_SM).color(p.text)).wrap());
             let chip = egui::Rect::from_min_max(
                 label.rect.min - egui::vec2(4.0, 1.0),
                 label.rect.max + egui::vec2(4.0, 1.0),
@@ -4754,44 +4772,52 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             let summary_room = (ui.available_width() - status_w - chevron_w - 3.0 * space::S).max(48.0);
             let row_rect = ui
                 .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S;
-                ui.add_space(space::S);
-                super::glyph::show(ui, tool_icon(&call.name), glyph::SIZE, label_color);
-                // The category is the row's own label; a summary that already opens with it would
-                // say it twice ("List  List Deployment.apps objects"), so only the summary shows.
-                if !leads_with_category(&summary, call) {
-                    ui.label(RichText::new(tool_category(&call.name)).size(TEXT_BASE).color(label_color));
-                }
-                // The summary takes its natural width, capped at what the status and chevron
-                // leave — so a short one stays tight against the category and a long one ends
-                // where the status begins instead of pushing it off the row.
-                if !summary.is_empty() {
-                    let label = ui
-                        .scope(|ui| {
-                            ui.set_max_width(summary_room);
-                            ui.add(
-                                egui::Label::new(RichText::new(&summary).size(TEXT_BASE).color(label_color))
-                                    .truncate()
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                            )
-                        })
-                        .inner;
-                    label.on_hover_text(&summary);
-                }
-                if let Some(status) = status {
-                    if status.spinner {
-                        ui.add(egui::Spinner::new().size(11.0).color(p.muted));
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    ui.add_space(space::S);
+                    super::glyph::show(ui, tool_icon(&call.name), glyph::SIZE, label_color);
+                    // The category is the row's own label; a summary that already opens with it would
+                    // say it twice ("List  List Deployment.apps objects"), so only the summary shows.
+                    if !leads_with_category(&summary, call) {
+                        ui.label(
+                            RichText::new(tool_category(&call.name))
+                                .size(TEXT_BASE)
+                                .color(label_color),
+                        );
                     }
-                    ui.add(egui::Label::new(RichText::new(status.text.clone()).size(TEXT_CAPTION).color(status.color)))
+                    // The summary takes its natural width, capped at what the status and chevron
+                    // leave — so a short one stays tight against the category and a long one ends
+                    // where the status begins instead of pushing it off the row.
+                    if !summary.is_empty() {
+                        let label = ui
+                            .scope(|ui| {
+                                ui.set_max_width(summary_room);
+                                ui.add(
+                                    egui::Label::new(RichText::new(&summary).size(TEXT_BASE).color(label_color))
+                                        .truncate()
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                )
+                            })
+                            .inner;
+                        label.on_hover_text(&summary);
+                    }
+                    if let Some(status) = status {
+                        if status.spinner {
+                            ui.add(egui::Spinner::new().size(11.0).color(p.muted));
+                        }
+                        ui.add(egui::Label::new(
+                            RichText::new(status.text.clone())
+                                .size(TEXT_CAPTION)
+                                .color(status.color),
+                        ))
                         .on_hover_text(status.tooltip);
-                }
-                // Room for the chevron, painted in after the row's hover state is known.
-                if has_body {
-                    ui.allocate_exact_size(egui::vec2(16.0, row_height()), egui::Sense::hover());
-                }
-            })
-            .response
-            .rect;
+                    }
+                    // Room for the chevron, painted in after the row's hover state is known.
+                    if has_body {
+                        ui.allocate_exact_size(egui::vec2(16.0, row_height()), egui::Sense::hover());
+                    }
+                })
+                .response
+                .rect;
             // The band is the row's own rect, not `top..ui.cursor().top()`: the cursor has already
             // moved past the item spacing that follows the row, so that band is a whole gap taller
             // than the row and its fill sits low — which reads as the glyph and label being pushed
@@ -4978,7 +5004,10 @@ fn row_status(
             .find(|(waiting, _, _)| waiting.id == call.id)
             .map_or(1, |(_, progress, _)| progress.load(Ordering::Relaxed) + 1);
         return status(
-            format!("Exploring… (round {round}/{})", crate::ai::tools::EXPLORE_MAX_ITERATIONS),
+            format!(
+                "Exploring… (round {round}/{})",
+                crate::ai::tools::EXPLORE_MAX_ITERATIONS
+            ),
             label_color,
         );
     }
@@ -5402,7 +5431,11 @@ fn partial_tool_row(ui: &mut egui::Ui, call: &PartialToolCall, p: &Palette) {
         ui.spacing_mut().item_spacing.x = space::S;
         ui.add_space(space::S);
         super::glyph::show(ui, tool_icon(&call.name), glyph::SIZE, label_color);
-        ui.label(RichText::new(tool_category(&call.name)).size(TEXT_BASE).color(label_color));
+        ui.label(
+            RichText::new(tool_category(&call.name))
+                .size(TEXT_BASE)
+                .color(label_color),
+        );
         let body = if call.done {
             "assembling arguments…".to_string()
         } else {

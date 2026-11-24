@@ -1287,7 +1287,7 @@ fn mesh(ui: &mut egui::Ui, s: &mut State, env: &Env, dataplane: Dataplane, p: &P
                     "{} isn't in the mesh. Label it istio-injection=enabled (New resource → Namespace) or the pods get no proxy and the policies below do nothing.",
                     s.namespace.trim()
                 ))
-                .size(12.5)
+                .size(super::text::S)
                 .color(p.warning),
             );
         }
@@ -1478,7 +1478,11 @@ fn review(ui: &mut egui::Ui, s: &State, env: &Env, h: &Hints, p: &Palette) {
     if !problems.is_empty() {
         ui.add_space(space::M);
         for problem in &problems {
-            ui.label(RichText::new(format!("• {problem}")).size(12.5).color(p.warning));
+            ui.label(
+                RichText::new(format!("• {problem}"))
+                    .size(super::text::S)
+                    .color(p.warning),
+            );
         }
     }
 }
@@ -1541,7 +1545,7 @@ fn footer(
                         p.muted,
                     )
                 };
-                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
+                ui.add(egui::Label::new(RichText::new(text).size(super::text::S).color(color)).truncate());
             });
         },
     );

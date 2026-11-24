@@ -17,10 +17,10 @@ use objc2_app_kit::{NSAnimationContext, NSApplication, NSWindowButton, NSWindowS
 
 /// Height of the strip the window controls are centred in, in AppKit points. This is the system's own
 /// titlebar made taller, so the lights have room above and below them.
-const STRIP: f64 = 38.0;
+const STRIP: f64 = 36.0;
 /// How far the lights start from the window's left edge. The system's own is 14, which reads as tight
 /// against the rounded corner once the bar is the app's own; this leaves a little more air.
-const LIGHTS_INSET: f64 = 16.0;
+const LIGHTS_INSET: f64 = 14.0;
 
 /// How far the lights reach from the window's left edge, so the bar's content can clear them. Zero
 /// until the buttons have been measured once.

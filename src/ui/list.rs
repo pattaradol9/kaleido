@@ -595,8 +595,8 @@ pub fn show(
                                     };
                                     let text = RichText::new(format!("{}{arrow}", title.to_uppercase()))
                                         .semibold()
-                                        .size(11.0)
-                                        .extra_letter_spacing(0.4)
+                                        .size(super::text::XS)
+                                        .extra_letter_spacing(super::text::CAPTION_SPACING)
                                         .color(if sorted { p.text } else { p.muted });
                                     let label =
                                         |ui: &mut egui::Ui| ui.add(egui::Label::new(text).sense(egui::Sense::click()));
@@ -828,10 +828,10 @@ fn header_min(ui: &egui::Ui, title: &str) -> f32 {
     let text = title.to_uppercase();
     let galley = ui.painter().layout_no_wrap(
         text.clone(),
-        egui::FontId::new(11.0, crate::theme::semibold()),
+        egui::FontId::new(super::text::XS, crate::theme::semibold()),
         egui::Color32::WHITE,
     );
-    (galley.size().x + 0.4 * text.chars().count() as f32 + 2.0 * space::M).max(MIN_COLUMN)
+    (galley.size().x + super::text::CAPTION_SPACING * text.chars().count() as f32 + 2.0 * space::M).max(MIN_COLUMN)
 }
 
 /// The narrowest the user can drag column `i` to: its title stays readable, but a column that is
@@ -962,7 +962,7 @@ fn cell_contents(ui: &mut egui::Ui, cell: &Cell, title: &str, name: bool, numeri
     };
     let mut text = RichText::new(&cell.text).color(color);
     if name {
-        text = text.size(13.0).strong().medium();
+        text = text.size(super::text::M).strong().medium();
     }
     let label = egui::Label::new(text).truncate().selectable(false);
     if numeric {

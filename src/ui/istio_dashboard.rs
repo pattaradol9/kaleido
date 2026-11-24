@@ -325,9 +325,9 @@ fn titled(ui: &mut egui::Ui, title: &str, figure: &str, p: &Palette, body: impl 
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(15.0).semibold());
+            ui.label(RichText::new(title).size(super::text::L).semibold());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(figure).size(18.0).semibold());
+                ui.label(RichText::new(figure).size(super::text::XXL).semibold());
             });
         });
         ui.add_space(space::M);
@@ -430,7 +430,7 @@ fn fact(ui: &mut egui::Ui, key: &str, value: String, color: Option<egui::Color32
 fn control_plane_card(ui: &mut egui::Ui, mesh: &Mesh, s: &Snapshot, p: &Palette) {
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Control plane").size(15.0).semibold());
+        ui.label(RichText::new("Control plane").size(super::text::L).semibold());
         ui.add_space(space::S);
         if s.rounds > 0 && s.gauges.is_empty() {
             ui.label(RichText::new("istiod's metrics could not be read.").color(p.muted));
@@ -563,7 +563,7 @@ fn control_plane_card(ui: &mut egui::Ui, mesh: &Mesh, s: &Snapshot, p: &Palette)
 fn versions_card(ui: &mut egui::Ui, mesh: &Mesh, s: &Snapshot, p: &Palette) {
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Proxy versions").size(15.0).semibold());
+        ui.label(RichText::new("Proxy versions").size(super::text::L).semibold());
         ui.add_space(space::S);
         if mesh.proxies.is_empty() {
             ui.label(RichText::new("No pod runs an Istio proxy yet.").color(p.muted));
@@ -652,7 +652,11 @@ fn services_card(ui: &mut egui::Ui, s: &Snapshot, p: &Palette, actions: &mut Vec
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Services behind the gateways").size(15.0).semibold());
+            ui.label(
+                RichText::new("Services behind the gateways")
+                    .size(super::text::L)
+                    .semibold(),
+            );
             ui.label(RichText::new("busiest first").color(p.muted));
         });
         ui.add_space(space::S);
@@ -781,7 +785,7 @@ fn ranked_rates<'a>(point: &'a Point, prefix: &str) -> Vec<(&'a str, f64)> {
 fn codes_card(ui: &mut egui::Ui, s: &Snapshot, p: &Palette) {
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Response codes").size(15.0).semibold());
+        ui.label(RichText::new("Response codes").size(super::text::L).semibold());
         ui.add_space(space::S);
         let Some(point) = &s.latest else {
             ui.label(RichText::new(waiting(s)).color(p.muted));
@@ -811,7 +815,7 @@ fn codes_card(ui: &mut egui::Ui, s: &Snapshot, p: &Palette) {
 fn flags_card(ui: &mut egui::Ui, s: &Snapshot, p: &Palette) {
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Response flags").size(15.0).semibold())
+        ui.label(RichText::new("Response flags").size(super::text::L).semibold())
             .on_hover_text("Envoy's note of why a request did not get a normal answer.");
         ui.add_space(space::S);
         let Some(point) = &s.latest else {
@@ -859,7 +863,7 @@ fn gateways_card(
     let usage = conn.metrics.read().unwrap().pods.clone();
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("Gateways").size(15.0).semibold());
+        ui.label(RichText::new("Gateways").size(super::text::L).semibold());
         ui.add_space(space::S);
         let headers = [
             ("Pod", None),

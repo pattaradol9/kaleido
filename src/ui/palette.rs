@@ -145,7 +145,7 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
     let frame = egui::Frame::new()
         .fill(p.panel)
         .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(10)
+        .corner_radius(super::radius::L)
         .inner_margin(margin(space::M))
         .shadow(egui::Shadow {
             offset: [0, 10],
@@ -159,11 +159,11 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
         .area(area)
         .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(600.0);
+            ui.set_width(super::width::DIALOG_WIDE - 80.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut state.query)
                     .hint_text("Type a command, page, cluster or theme…")
-                    .font(egui::FontId::proportional(15.0))
+                    .font(egui::FontId::proportional(super::text::L))
                     .margin(margin_xy(space::M, space::S))
                     .desired_width(f32::INFINITY),
             );
@@ -184,8 +184,10 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
                         let pointer_moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
                         for (i, item) in filtered.iter().enumerate().take(200) {
                             let selected = i == state.selected;
-                            let (rect, r) =
-                                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+                            let (rect, r) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), super::size::NAV_ROW),
+                                egui::Sense::click(),
+                            );
                             if selected {
                                 ui.painter().rect_filled(rect, 6.0, p.tint(p.accent, p.panel, 0.25));
                             } else if r.hovered() {
@@ -197,7 +199,7 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
                                 None => (String::new(), item.label.clone()),
                             };
                             let mut job = egui::text::LayoutJob::default();
-                            let font = egui::FontId::proportional(13.5);
+                            let font = egui::FontId::proportional(super::text::M);
                             job.append(&prefix, 0.0, egui::TextFormat::simple(font.clone(), p.muted));
                             job.append(&rest, 0.0, egui::TextFormat::simple(font, p.text));
                             let galley = ui.painter().layout_job(job);

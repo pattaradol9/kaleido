@@ -624,7 +624,7 @@ pub fn show(
             .frame(super::dialog_frame(p))
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .show(&ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width(super::width::DIALOG);
                 super::dialog_title(
                     ui,
                     "Uninstall Istio?",
@@ -1596,7 +1596,7 @@ pub(super) fn istio_install_guide(
             ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
             super::Icon::Istio.paint(ui.painter(), rect.center(), 25.0, p.accent);
             ui.add_space(space::M);
-            ui.label(RichText::new("Istio is not installed").size(20.0).semibold());
+            ui.label(RichText::new("Istio is not installed").size(super::text::XXL).semibold());
             ui.add_space(space::XS);
             ui.label(
                 RichText::new("Install an Istio control plane to get started. Upgrades and Istio resources are managed here once it runs.")
@@ -2053,7 +2053,7 @@ fn wizard_ui(
     w.versions.poll();
     load_install_config(w, mesh, conn, &ui.ctx().clone());
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Upgrade Istio").semibold().size(16.0));
+        ui.label(RichText::new("Upgrade Istio").semibold().size(super::text::L));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if super::icon_button(ui, super::Icon::Close, "Close", p).clicked() {
                 *close = true;
@@ -3568,7 +3568,7 @@ fn step_body(
             .id_salt(("istio-output", index))
             .show(ui, |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(&run.output).monospace().size(11.5))
+                    egui::Label::new(RichText::new(&run.output).monospace().size(super::text::XS))
                         .wrap()
                         .selectable(true),
                 );
@@ -3691,7 +3691,7 @@ fn recheck_section(
     match &run.check.value {
         Some(Ok(text)) => {
             ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(11.5))
+                egui::Label::new(RichText::new(text).monospace().size(super::text::XS))
                     .wrap()
                     .selectable(true),
             );

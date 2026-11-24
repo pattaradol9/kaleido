@@ -1793,7 +1793,7 @@ impl App {
             .frame(ui::dialog_frame(&p))
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .show(ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width(ui::width::DIALOG);
                 match dialog {
                     Dialog::McpConfirm { description, details } => {
                         ui::dialog_title(ui, "Confirm MCP action", description, &p);
@@ -3145,7 +3145,7 @@ impl App {
                         ui.label(
                             RichText::new(format!("Build {id}"))
                                 .color(self.palette.muted)
-                                .size(11.5),
+                                .size(ui::text::XS),
                         );
                     });
                 });

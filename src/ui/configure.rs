@@ -589,7 +589,7 @@ fn footer(
                 } else {
                     ("Edit a field to change this object".to_string(), p.muted)
                 };
-                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
+                ui.add(egui::Label::new(RichText::new(text).size(super::text::S).color(color)).truncate());
             });
         });
     });
@@ -704,7 +704,10 @@ fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette
                             |ui| {
                                 ui.set_width(name_width);
                                 ui.add_space(space::S);
-                                ui.add(egui::Label::new(RichText::new(&e.name).monospace().size(12.5)).truncate());
+                                ui.add(
+                                    egui::Label::new(RichText::new(&e.name).monospace().size(super::text::S))
+                                        .truncate(),
+                                );
                             },
                         );
                         ui.allocate_ui_with_layout(
@@ -717,7 +720,7 @@ fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette
                                     egui::Label::new(
                                         RichText::new(reference(e.from.as_ref()))
                                             .monospace()
-                                            .size(12.5)
+                                            .size(super::text::S)
                                             .color(p.accent),
                                     )
                                     .truncate(),
@@ -927,7 +930,7 @@ fn reference(from: Option<&Value>) -> String {
 }
 
 pub(super) fn label(ui: &mut egui::Ui, text: &str, p: &Palette) {
-    ui.label(RichText::new(text).size(12.5).semibold().color(p.muted));
+    ui.label(RichText::new(text).size(super::text::S).semibold().color(p.muted));
     ui.add_space(space::XXS);
 }
 

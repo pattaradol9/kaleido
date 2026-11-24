@@ -1,6 +1,6 @@
 //! The bottom dock: terminals, pod logs and YAML editors as tabs, like Lens' dock.
 
-use super::{margin_xy, space};
+use super::{margin_xy, size, space};
 use std::sync::Arc;
 
 use eframe::egui::{self, Align, Layout, Margin, RichText};
@@ -283,7 +283,8 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
     let max_height = (root.available_height() - 80.0).max(140.0);
     dock.height = dock.height.clamp(120.0, max_height);
     let height = match (dock.open, dock.maximized) {
-        (false, _) => 33.0,
+        // Closed, the dock is its tab row plus the hairline along its top edge.
+        (false, _) => size::TITLE_BAR + 1.0,
         (true, true) => max_height + 20.0,
         (true, false) => dock.height,
     };
@@ -309,13 +310,13 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
         egui::Frame::new()
             .fill(p.sidebar)
             .inner_margin(Margin {
-                left: 6,
-                right: 8,
+                left: space::S as i8,
+                right: space::S as i8,
                 top: 0,
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.set_height(32.0);
+                ui.set_height(size::TITLE_BAR);
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (i, tab) in dock.tabs.iter().enumerate() {
@@ -398,11 +399,11 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
 /// A VS Code style editor tab: the active one is lifted onto the panel colour with an accent top
 /// edge; the close button shows on the active or hovered tab. Returns (clicked, close clicked).
 fn dock_tab(ui: &mut egui::Ui, icon: super::Icon, title: &str, selected: bool, p: &Palette) -> (bool, bool) {
-    let font = egui::FontId::proportional(13.0);
+    let font = egui::FontId::proportional(super::text::M);
     let text_color = if selected { p.text } else { p.muted };
     let galley = ui.painter().layout_no_wrap(title.to_string(), font, text_color);
     let width = galley.size().x + 64.0;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, super::size::TITLE_BAR), egui::Sense::click());
     let painter = ui.painter();
     let corners = egui::CornerRadius {
         nw: 6,

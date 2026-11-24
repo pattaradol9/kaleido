@@ -926,13 +926,18 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     // stops — the chat transcript must land exactly where the wheeling left it.
     style.scroll_animation = egui::style::ScrollAnimation::none();
     use egui::{FontFamily::Proportional, FontId, TextStyle};
+    // The same scale as `ui::text`: interface styles are steps of it, so egui's own widgets land on
+    // the app's sizes rather than a point beside them.
     style.text_styles = [
-        (TextStyle::Small, FontId::new(11.5, Proportional)),
+        (TextStyle::Small, FontId::new(crate::ui::text::XS, Proportional)),
         // Keep interface text and controls at the same scale.
-        (TextStyle::Body, FontId::new(13.0, Proportional)),
-        (TextStyle::Button, FontId::new(13.0, Proportional)),
-        (TextStyle::Heading, FontId::new(20.0, Proportional)),
-        (TextStyle::Monospace, FontId::new(12.5, egui::FontFamily::Monospace)),
+        (TextStyle::Body, FontId::new(crate::ui::text::M, Proportional)),
+        (TextStyle::Button, FontId::new(crate::ui::text::M, Proportional)),
+        (TextStyle::Heading, FontId::new(crate::ui::text::XXL, Proportional)),
+        (
+            TextStyle::Monospace,
+            FontId::new(crate::ui::text::S, egui::FontFamily::Monospace),
+        ),
     ]
     .into();
     ctx.set_global_style(style);

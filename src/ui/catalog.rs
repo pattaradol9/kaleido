@@ -97,7 +97,7 @@ pub fn avatar_in(
 pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let p = app.palette;
     egui::Panel::left("hotbar")
-        .exact_size(64.0)
+        .exact_size(super::width::HOTBAR)
         .resizable(false)
         .frame(
             egui::Frame::new()
@@ -351,17 +351,18 @@ fn snap(slots: &[(usize, egui::Rect)], y: f32, pinned_len: usize) -> (usize, f32
 pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let p = app.palette;
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(p.bg)
-                .inner_margin(margin_xy(space::XXL, space::XL)),
-        )
+        .frame(super::page_frame(&p))
         .show(root, |ui| {
             // Header: the title with a live count, and the actions on the right.
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = space::XXS;
-                    ui.label(RichText::new("Cluster catalog").size(22.0).semibold());
+                    ui.label(
+                        RichText::new("Cluster catalog")
+                            .size(super::text::XXL)
+                            .semibold()
+                            .color(p.text),
+                    );
                     let n = app.catalog.clusters.len();
                     let connected = app.clusters.len();
                     ui.label(
@@ -510,7 +511,7 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
                     // The name connects, like the Connect button at the foot of the card.
                     let name = ui
                         .add(
-                            egui::Label::new(RichText::new(&name).size(15.0).semibold())
+                            egui::Label::new(RichText::new(&name).size(super::text::L).semibold())
                                 .truncate()
                                 .sense(egui::Sense::click()),
                         )
@@ -614,14 +615,14 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
         .frame(super::dialog_frame(&p))
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(super::width::DIALOG - 80.0);
             // The avatar at its real size, with the name it belongs to.
             ui.horizontal(|ui| {
                 cluster_avatar(ui, app, &id, &name, 72.0);
                 ui.add_space(space::S);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = space::XXS;
-                    ui.add(egui::Label::new(RichText::new(&name).size(15.0).semibold()).truncate())
+                    ui.add(egui::Label::new(RichText::new(&name).size(super::text::L).semibold()).truncate())
                         .on_hover_text(&name);
                     ui.label(
                         RichText::new("Shown in the catalog and on the hotbar.")
@@ -734,7 +735,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
 }
 
 fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
-    ui.label(RichText::new(text).size(11.0).semibold().color(p.muted));
+    super::caption(ui, text, p);
     ui.add_space(space::XS);
 }
 

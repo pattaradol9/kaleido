@@ -112,3 +112,67 @@ fn preferences_controls_use_the_shared_widths() {
     }
     assert!(found.is_empty(), "prefs.rs lines use a literal field width: {found:?}");
 }
+
+/// Text in the interface takes a size from the [`super::text`] scale. These sizes are on it; a new
+/// one is a text run that will not line up with the others on the page.
+const TEXT_SCALE: &[&str] = &["11.0", "12.0", "13.0", "15.0", "17.0", "20.0", "24.0"];
+
+#[test]
+fn interface_text_uses_the_type_scale() {
+    let mut found = Vec::new();
+    for (path, text) in sources() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // The chat is a reading surface with its own scale (`text::*` in chat.rs), and sizes that
+        // are not type — spinner diameters, drawn glyphs — are not text.
+        if name == "chat.rs" || name == "design_rules.rs" {
+            continue;
+        }
+        for (index, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") || line.contains("Spinner") {
+                continue;
+            }
+            let Some(rest) = line.split(".size(").nth(1) else {
+                continue;
+            };
+            let Some(value) = rest.split(')').next() else { continue };
+            if value.contains("::") || value.contains('(') || value.is_empty() {
+                continue;
+            }
+            if !TEXT_SCALE.contains(&value) {
+                found.push(format!("{}:{}: .size({value})", path.display(), index + 1));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "text sizes come from `ui::text`, not a one-off number (docs/design.md):\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn pages_use_the_shared_page_frame() {
+    // A page that pads itself with its own margin drifts from the other pages; `page_frame` keeps
+    // the cluster pages, Preferences and the catalog on one set of edges.
+    let mut found = Vec::new();
+    for (path, text) in sources() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "design_rules.rs" {
+            continue;
+        }
+        for (index, line) in text.lines().enumerate() {
+            // A CentralPanel whose frame sets its own inner margin is a page that pads itself.
+            if line.contains("CentralPanel::default()") {
+                let window: String = text.lines().skip(index).take(6).collect::<Vec<_>>().join(" ");
+                if window.contains("inner_margin") && !window.contains("page_frame") {
+                    found.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "page bodies take their padding from `ui::page_frame` (docs/design.md):\n{}",
+        found.join("\n")
+    );
+}

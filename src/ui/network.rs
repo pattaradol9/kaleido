@@ -427,7 +427,11 @@ pub fn show(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Filter traffic").semibold().color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Ctrl+Space for suggestions").size(11.5).color(p.muted));
+                ui.label(
+                    RichText::new("Ctrl+Space for suggestions")
+                        .size(super::text::XS)
+                        .color(p.muted),
+                );
             });
         });
         query_bar(ui, state, settings, p);
@@ -930,7 +934,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                         state.filter_builder_field = 0;
                     }
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("FIELD").size(10.0).semibold().color(p.muted));
+                        ui.label(RichText::new("FIELD").size(super::text::XS).semibold().color(p.muted));
                         ui.push_id("traffic-filter-field", |ui| {
                             super::select(ui, fields[state.filter_builder_field].name, 136.0, p, |ui| {
                                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
@@ -949,7 +953,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                         });
                     });
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("MATCH").size(10.0).semibold().color(p.muted));
+                        ui.label(RichText::new("MATCH").size(super::text::XS).semibold().color(p.muted));
                         const MATCHES: [&str; 4] = ["contains", "exactly", "greater than", "less than"];
                         ui.push_id("traffic-filter-match", |ui| {
                             super::select(ui, MATCHES[state.filter_builder_match.min(3)], 136.0, p, |ui| {
@@ -967,7 +971,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                     });
                     let input_width = (ui.available_width() - 112.0).clamp(160.0, 380.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("VALUE").size(10.0).semibold().color(p.muted));
+                        ui.label(RichText::new("VALUE").size(super::text::XS).semibold().color(p.muted));
                         ui.add_sized(
                             [input_width, super::size::CONTROL],
                             super::text_edit(&mut state.filter_builder_value, "Type a value…", input_width),
@@ -1249,7 +1253,7 @@ fn syntax_help(ui: &mut egui::Ui, example: &mut Option<String>, p: &Palette) {
     egui::Popup::menu(&button).width(600.0).show(|ui| {
         egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
             let note = |ui: &mut egui::Ui, text: &str| {
-                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).size(super::text::S).color(p.muted)).wrap());
             };
             ui.label(RichText::new("Examples").semibold());
             for (what, query) in EXAMPLES {
@@ -1469,7 +1473,11 @@ fn install_card(
                             .color(p.accent),
                     );
                     ui.add_space(space::XS);
-                    ui.label(RichText::new("Capture network traffic").size(22.0).semibold());
+                    ui.label(
+                        RichText::new("Capture network traffic")
+                            .size(super::text::XXL)
+                            .semibold(),
+                    );
                     ui.add_space(space::S);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);

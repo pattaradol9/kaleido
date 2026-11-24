@@ -495,7 +495,11 @@ pub fn show(
                             .color(p.muted),
                         );
                         ui.add_space(space::XS);
-                        ui.label(RichText::new("Click to see these requests").size(11.5).color(p.muted));
+                        ui.label(
+                            RichText::new("Click to see these requests")
+                                .size(super::text::XS)
+                                .color(p.muted),
+                        );
                     });
                     if canvas.clicked() {
                         action = Some(MapAction::OpenPair(from.key.clone(), to.key.clone()));

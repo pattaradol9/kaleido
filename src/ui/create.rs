@@ -1065,7 +1065,11 @@ fn header(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palett
         }
     });
     ui.add_space(space::S);
-    ui.label(RichText::new(form.draft.kind.blurb()).size(12.5).color(p.muted));
+    ui.label(
+        RichText::new(form.draft.kind.blurb())
+            .size(super::text::S)
+            .color(p.muted),
+    );
     ui.add_space(space::M);
     close
 }
@@ -1120,7 +1124,7 @@ fn footer(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Arc<Connection>, yaml:
                 } else {
                     (format!("Creates {}", form.draft.objects().join(" and ")), p.muted)
                 };
-                let line = ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).truncate());
+                let line = ui.add(egui::Label::new(RichText::new(text).size(super::text::S).color(color)).truncate());
                 if problems.len() > 1 && form.error.is_none() {
                     line.on_hover_text(problems.join("\n"));
                 }
@@ -1594,7 +1598,7 @@ fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: 
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_width(lead);
-                        ui.label(RichText::new(source).size(12.5).color(p.muted));
+                        ui.label(RichText::new(source).size(super::text::S).color(p.muted));
                     },
                 );
                 let room = (ui.available_width() - size::CONTROL - space::S).max(80.0);

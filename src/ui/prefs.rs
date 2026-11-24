@@ -1,6 +1,6 @@
 //! Preferences: a list of sections on the left, and the chosen section's settings on the right.
 
-use super::{margin, margin_xy, radius, size, space};
+use super::{margin, radius, size, space};
 use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::{Action, App};
@@ -123,23 +123,19 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
 
     // The same width as the cluster sidebar, whatever the user dragged it to, under the same cap;
     // here it is fixed. Before any cluster page has shown, the sidebar's default applies.
-    let max = (root.available_width() * 0.3).clamp(208.0, 360.0);
+    let max = (root.available_width() * super::width::SIDE_PANEL_SHARE).clamp(super::width::SIDE_PANEL_MIN, 360.0);
     let nav_width = egui::containers::panel::PanelState::load(root.ctx(), egui::Id::new("cluster-sidebar"))
-        .map_or(NAV_WIDTH, |state| state.size().x)
-        .clamp(208.0, max);
+        .map_or(super::width::SIDE_PANEL, |state| state.size().x)
+        .clamp(super::width::SIDE_PANEL_MIN, max);
     egui::Panel::left("prefs-nav")
         .exact_size(nav_width)
         .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(p.sidebar)
-                .inner_margin(margin_xy(space::M, space::XL)),
-        )
+        .frame(super::side_panel_frame(&p, p.sidebar))
         .show(root, |ui| {
             // Line the title up with the nav icons below it.
             ui.horizontal(|ui| {
                 ui.add_space(space::L + 2.0 - super::glyph::SIZE / 2.0);
-                ui.label(RichText::new("Preferences").semibold().size(16.0));
+                ui.label(RichText::new("Preferences").semibold().size(super::text::L));
             });
             ui.add_space(space::M);
             ui.spacing_mut().item_spacing.y = space::XXS;
@@ -152,7 +148,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 ui.add_space(space::XS);
                 ui.label(
                     RichText::new(format!("Saved to {}", Settings::dir().join("settings.json").display()))
-                        .size(11.0)
+                        .size(super::text::XS)
                         .color(p.muted),
                 );
             });
@@ -160,14 +156,15 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     root.ctx().data_mut(|d| d.insert_temp(id, section));
 
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(p.bg)
-                .inner_margin(margin_xy(space::XXL, space::XL)),
-        )
+        .frame(super::page_frame(&p))
         .show(root, |ui| {
-            super::scroll_to_edge(ui, space::XXL, |ui| {
-                ui.heading(RichText::new(section.title()).semibold());
+            super::scroll_to_edge(ui, super::pad::PAGE_X, |ui| {
+                ui.label(
+                    RichText::new(section.title())
+                        .size(super::text::XXL)
+                        .semibold()
+                        .color(p.text),
+                );
                 ui.add_space(space::XXS);
                 ui.label(RichText::new(section.about()).color(p.muted));
                 ui.add_space(space::XL);
@@ -193,10 +190,6 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
         app.settings.save();
     }
 }
-
-/// Width of the list of sections.
-/// The sidebar width before the cluster sidebar has ever been shown: its default.
-const NAV_WIDTH: f32 = 248.0;
 
 /// Width reserved for the control group on the right of every setting row.
 const CONTROL_WIDTH: f32 = 320.0;
@@ -245,7 +238,7 @@ fn nav_item(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p
 /// A titled group of settings: a small heading above one card whose rows are split by hairlines.
 fn group(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     if !title.is_empty() {
-        ui.label(RichText::new(title.to_uppercase()).size(11.0).semibold().color(p.muted));
+        super::caption(ui, title, p);
         ui.add_space(space::S);
     }
     super::card_rows(ui, p, add);
@@ -391,7 +384,7 @@ fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
             },
         );
     });
-    ui.label(RichText::new("THEME").size(11.0).semibold().color(p.muted));
+    super::caption(ui, "Theme", p);
     ui.add_space(space::S);
     let current = theme::theme(&app.settings.theme).id;
     // As many columns as fit, widened to fill the row.
@@ -985,7 +978,7 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .show(&ctx, |ui| {
                 let screen = ctx.content_rect();
-                ui.set_width((screen.width() - 80.0).min(680.0));
+                ui.set_width((screen.width() - 80.0).min(super::width::DIALOG_WIDE));
                 ui.label(RichText::new(title).size(17.0).semibold().color(p.text));
                 ui.add_space(space::M);
                 changed |= ai_connection_editor(ui, app, p, &mut editor);
@@ -2226,7 +2219,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
             ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(56.0, 56.0)));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
-                ui.label(RichText::new("Kaleido").size(20.0).semibold());
+                ui.label(RichText::new("Kaleido").size(super::text::XXL).semibold());
                 ui.label(RichText::new(env!("CARGO_PKG_DESCRIPTION")).color(p.muted));
                 if super::link(ui, "Source on GitHub", p) {
                     actions.push(Action::OpenUrl(format!("https://github.com/{}", crate::update::REPO)));
@@ -2493,10 +2486,10 @@ fn tile(
         .inner_margin(margin(space::L))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title.to_uppercase()).size(11.0).semibold().color(p.muted));
+            super::caption(ui, title, p);
             ui.add_space(space::XS);
-            ui.label(RichText::new(value).size(24.0).semibold());
-            ui.label(RichText::new(hint).size(12.0).color(p.muted));
+            ui.label(RichText::new(value).size(super::text::DISPLAY).semibold());
+            ui.label(RichText::new(hint).size(super::text::S).color(p.muted));
             ui.add_space(space::M);
             graph(ui, p, history, floor, label);
         });
