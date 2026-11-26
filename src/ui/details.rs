@@ -64,6 +64,71 @@ fn section(ui: &mut egui::Ui, title: &str, p: &Palette) {
     ui.add_space(space::S);
 }
 
+/// A section whose cards fold away. It keeps the same caption and leading gap as [`section`], and
+/// names what it holds beside the caption, so a folded section still says what is inside it. The
+/// chevron and the caption are one click target; `open` is only the starting state.
+fn fold_section(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    beside: &str,
+    open: bool,
+    p: &Palette,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.id().with(("fold-section", id));
+    let mut is_open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(open);
+    ui.add_space(space::XL);
+    let toggled = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::XS;
+            let chevron = if is_open {
+                super::Icon::ChevronDown
+            } else {
+                super::Icon::ChevronRight
+            };
+            super::glyph::show(ui, chevron, super::glyph::SIZE_S, p.muted);
+            let shown = title.to_uppercase();
+            let caption = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(&shown)
+                            .size(super::text::XS)
+                            .semibold()
+                            .extra_letter_spacing(super::text::CAPTION_SPACING)
+                            .color(p.muted),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            // Announced as a button that is on or off, not as a plain label, so a reader can tell
+            // the section folds.
+            caption.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_open, &shown));
+            let mut clicked = caption.clicked();
+            if !beside.is_empty() {
+                clicked |= ui
+                    .add(
+                        egui::Label::new(RichText::new(beside).size(super::text::S).color(p.muted))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(beside)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            }
+            clicked
+        })
+        .inner;
+    if toggled {
+        is_open = !is_open;
+        ui.data_mut(|d| d.insert_temp(id, is_open));
+    }
+    if is_open {
+        ui.add_space(space::S);
+        add(ui);
+    }
+}
+
 /// The drawer's area id. Its layer is rounded at the window corners with the rest of the page.
 pub fn area_id() -> egui::Id {
     egui::Id::new("details-drawer")
@@ -324,7 +389,7 @@ fn contents(
         return;
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(PAD - space::S);
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut tabs: Vec<(Tab, &str)> = vec![(Tab::Overview, "Overview")];
@@ -681,6 +746,11 @@ impl Stat {
         }
     }
 
+    /// The value as drawn: an en dash where the object does not set one.
+    fn value_or_dash(&self) -> &str {
+        if self.value.is_empty() { "–" } else { &self.value }
+    }
+
     fn color(mut self, color: Color32) -> Self {
         self.color = Some(color);
         self
@@ -692,61 +762,113 @@ impl Stat {
     }
 }
 
-/// A panel of key figures in a grid, two to four to a row depending on the drawer's width.
-fn stats(ui: &mut egui::Ui, items: Vec<Stat>, p: &Palette, actions: &mut Vec<Action>) {
-    ui.add_space(space::S);
+/// A drawer's summary: the figures the eye should land on in one row, then the quieter facts
+/// beneath a hairline. Only the few numbers worth reading at a glance take the large size; the rest
+/// line up in two columns, where a long node name or account shortens instead of crowding a grid.
+fn summary_card(ui: &mut egui::Ui, figures: Vec<Stat>, facts: Vec<Stat>, p: &Palette, actions: &mut Vec<Action>) {
+    ui.add_space(space::M);
     egui::Frame::new()
         .fill(p.tint(p.text, p.panel, 0.03))
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(super::radius::L)
         .inner_margin(super::margin_xy(space::L, space::M))
         .show(ui, |ui| {
-            let width = ui.available_width();
-            let columns = ((width / 112.0).floor() as usize).clamp(2, 4);
-            let gap = space::M;
-            let cell = (width - gap * (columns - 1) as f32) / columns as f32;
-            ui.spacing_mut().item_spacing = egui::vec2(gap, space::M);
-            for row in items.chunks(columns) {
-                ui.horizontal_top(|ui| {
-                    for stat in row {
-                        ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
-                            ui.set_width(cell);
-                            ui.spacing_mut().item_spacing.y = space::XS;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(stat.label.to_uppercase())
-                                        .size(super::text::XS)
-                                        .semibold()
-                                        .extra_letter_spacing(super::text::CAPTION_SPACING)
-                                        .color(p.muted),
-                                )
-                                .truncate(),
-                            );
-                            let value = if stat.value.is_empty() { "–" } else { &stat.value };
-                            let color = match (&stat.link, stat.color) {
-                                (Some(_), _) => p.accent,
-                                (None, Some(c)) => c,
-                                (None, None) => p.text,
-                            };
-                            let text = RichText::new(value).size(super::text::L).color(color);
-                            match &stat.link {
-                                Some(action) => {
-                                    let r = ui
-                                        .add(egui::Label::new(text).truncate().sense(egui::Sense::click()))
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if r.clicked() {
-                                        actions.push(action.clone());
-                                    }
-                                }
-                                None => {
-                                    ui.add(egui::Label::new(text).truncate());
-                                }
-                            }
-                        });
-                    }
-                });
+            ui.set_width(ui.available_width());
+            figures_row(ui, &figures, p, actions);
+            if !facts.is_empty() {
+                ui.add_space(space::M);
+                let r = ui.available_rect_before_wrap();
+                ui.painter()
+                    .hline(r.x_range(), r.top(), Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+                ui.add_space(space::M);
+                facts_grid(ui, &facts, p, actions);
             }
         });
+}
+
+/// The figures across the top of a [`summary_card`]: equal cells, up to four to a row.
+fn figures_row(ui: &mut egui::Ui, items: &[Stat], p: &Palette, actions: &mut Vec<Action>) {
+    let columns = items.len().clamp(1, 4);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::L, space::M);
+        for row in items.chunks(columns) {
+            let cell = (ui.available_width() - space::L * (row.len() - 1) as f32) / row.len() as f32;
+            ui.horizontal_top(|ui| {
+                for stat in row {
+                    ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(cell);
+                        ui.spacing_mut().item_spacing.y = space::XS;
+                        super::caption(ui, stat.label, p);
+                        stat_value(
+                            ui,
+                            stat,
+                            RichText::new(stat.value_or_dash()).size(super::text::DISPLAY).medium(),
+                            false,
+                            p,
+                            actions,
+                        );
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// The quiet half of a [`summary_card`]: captions over values in one or two columns.
+fn facts_grid(ui: &mut egui::Ui, items: &[Stat], p: &Palette, actions: &mut Vec<Action>) {
+    let columns = if items.len() > 2 { 2 } else { 1 };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::M, space::M);
+        for row in items.chunks(columns) {
+            let cell = (ui.available_width() - space::M * (row.len() - 1) as f32) / row.len() as f32;
+            ui.horizontal_top(|ui| {
+                for stat in row {
+                    ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(cell);
+                        ui.spacing_mut().item_spacing.y = space::XXS;
+                        super::caption(ui, stat.label, p);
+                        stat_value(
+                            ui,
+                            stat,
+                            RichText::new(stat.value_or_dash()).size(super::text::M),
+                            true,
+                            p,
+                            actions,
+                        );
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// Draws one figure's value in its own colour, as a link when it opens another object, and shortens
+/// a long one rather than letting it widen the card. Hovering always shows the whole value.
+fn stat_value(ui: &mut egui::Ui, stat: &Stat, text: RichText, truncate: bool, p: &Palette, actions: &mut Vec<Action>) {
+    let color = match (&stat.link, stat.color) {
+        (Some(_), _) => p.accent,
+        (None, Some(c)) => c,
+        (None, None) => p.text,
+    };
+    let mut label = egui::Label::new(text.color(color));
+    if truncate {
+        label = label.truncate();
+    }
+    let linked = stat.link.is_some();
+    if linked {
+        label = label.sense(egui::Sense::click());
+    }
+    let response = ui.add(label).on_hover_text(&stat.value);
+    let response = if linked {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    if response.clicked()
+        && let Some(action) = &stat.link
+    {
+        actions.push(action.clone());
+    }
 }
 
 fn metadata(
@@ -1036,12 +1158,11 @@ fn pod(
     actions: &mut Vec<Action>,
 ) {
     let summary = util::pod_summary(obj);
-    let status = util::pod_status(obj);
     let node = str_at(obj, "/spec/nodeName");
     let ips: Vec<&str> = arr_at(obj, "/status/podIPs").iter().map(|i| vstr(i, "/ip")).collect();
-    let mut node_stat = Stat::new("Node", node);
+    let mut node_fact = Stat::new("Node", node);
     if !node.is_empty() {
-        node_stat = node_stat.link(Action::Select(ObjRef::new("Node", "", node)));
+        node_fact = node_fact.link(Action::Select(ObjRef::new("Node", "", node)));
     }
     let ready_color = if summary.ready == summary.total {
         p.ok
@@ -1049,14 +1170,17 @@ fn pod(
         p.warning
     };
     let restarts_color = if summary.restarts > 0 { p.warning } else { p.text };
-    stats(
+    // The status itself is in the header's pill, which stays in view as the drawer scrolls, so the
+    // figures here are the numbers worth comparing: readiness, restarts and age.
+    summary_card(
         ui,
         vec![
-            Stat::new("Status", &status).color(p.health(util::status_health(&status))),
             Stat::new("Ready", format!("{}/{}", summary.ready, summary.total)).color(ready_color),
             Stat::new("Restarts", summary.restarts.to_string()).color(restarts_color),
             Stat::new("Age", util::age(obj)),
-            node_stat,
+        ],
+        vec![
+            node_fact,
             Stat::new("Pod IP", ips.join(", ")),
             Stat::new("QoS", str_at(obj, "/status/qosClass")),
             Stat::new("Service Account", str_at(obj, "/spec/serviceAccountName")),
@@ -1073,7 +1197,6 @@ fn pod(
         .get(&(util::namespace(obj).into(), util::name(obj).into()))
         .cloned();
     if let Some(u) = usage {
-        section(ui, "Usage", p);
         let cpu = (
             util::pod_resource(obj, "requests", "cpu"),
             util::pod_resource(obj, "limits", "cpu"),
@@ -1082,42 +1205,67 @@ fn pod(
             util::pod_resource(obj, "requests", "memory"),
             util::pod_resource(obj, "limits", "memory"),
         );
-        usage_bar(ui, "CPU", u.cpu, cpu, util::fmt_cpu, p.accent, p);
-        ui.add_space(space::S);
-        usage_bar(ui, "Memory", u.memory, mem, util::fmt_bytes, p.ok, p);
+        resources(
+            ui,
+            vec![
+                Resource {
+                    label: "CPU",
+                    used: u.cpu,
+                    scale: if cpu.1 > 0.0 { cpu.1 } else { cpu.0 },
+                    detail: request_detail(cpu, util::fmt_cpu),
+                    fmt: util::fmt_cpu,
+                    color: p.accent,
+                },
+                Resource {
+                    label: "Memory",
+                    used: u.memory,
+                    scale: if mem.1 > 0.0 { mem.1 } else { mem.0 },
+                    detail: request_detail(mem, util::fmt_bytes),
+                    fmt: util::fmt_bytes,
+                    color: p.ok,
+                },
+            ],
+            p,
+        );
     }
 
     let ns = util::namespace(obj).to_string();
     let pod_name = util::name(obj).to_string();
-    for (title, spec_ptr, status_ptr) in [
-        (
-            "Init Containers",
-            "/spec/initContainers",
-            "/status/initContainerStatuses",
-        ),
-        ("Containers", "/spec/containers", "/status/containerStatuses"),
-    ] {
-        let specs = arr_at(obj, spec_ptr);
-        if specs.is_empty() {
-            continue;
-        }
-        section(ui, &format!("{title} ({})", specs.len()), p);
+    // Init containers are usually finished before the pod starts: a run of them would push the
+    // containers and the events off the first screen, so they fold away unless one did not complete.
+    let init = arr_at(obj, "/spec/initContainers");
+    if !init.is_empty() {
+        let statuses = arr_at(obj, "/status/initContainerStatuses");
+        let status_of = |c: &Value| statuses.iter().find(|s| vstr(s, "/name") == vstr(c, "/name"));
+        let completed = init
+            .iter()
+            .all(|c| status_of(c).is_some_and(|s| vi64(s, "/state/terminated/exitCode") == Some(0)));
+        let names: Vec<&str> = init.iter().map(|c| vstr(c, "/name")).collect();
+        fold_section(
+            ui,
+            ("init-containers", pod_name.as_str()),
+            &format!("Init Containers ({})", init.len()),
+            &names.join(", "),
+            !completed,
+            p,
+            |ui| {
+                for (index, c) in init.iter().enumerate() {
+                    container(ui, conn, c, status_of(c), false, &ns, &pod_name, p, forwards, actions);
+                    if index + 1 < init.len() {
+                        ui.add_space(space::S);
+                    }
+                }
+            },
+        );
+    }
+
+    let specs = arr_at(obj, "/spec/containers");
+    if !specs.is_empty() {
+        section(ui, &format!("Containers ({})", specs.len()), p);
+        let statuses = arr_at(obj, "/status/containerStatuses");
         for c in specs {
-            let st = arr_at(obj, status_ptr)
-                .iter()
-                .find(|s| vstr(s, "/name") == vstr(c, "/name"));
-            container(
-                ui,
-                conn,
-                c,
-                st,
-                title == "Containers",
-                &ns,
-                &pod_name,
-                p,
-                forwards,
-                actions,
-            );
+            let st = statuses.iter().find(|s| vstr(s, "/name") == vstr(c, "/name"));
+            container(ui, conn, c, st, true, &ns, &pod_name, p, forwards, actions);
             ui.add_space(space::S);
         }
     }
@@ -1190,41 +1338,72 @@ fn pod(
     }
 }
 
-/// Usage against the request and limit: a bar scaled to the limit (or the request without one),
-/// with the figures beside the caption.
-fn usage_bar(
-    ui: &mut egui::Ui,
-    label: &str,
+/// One metric in a [`resources`] card: what is used, what the bar and the percentage are measured
+/// against, and the quiet line that says what the figure is allowed.
+struct Resource {
+    label: &'static str,
     used: f64,
-    (request, limit): (f64, f64),
+    /// The figure a full bar means: the limit, else the request, else the node's allocatable.
+    scale: f64,
+    /// The muted line under the bar: the request and limit, or what the node may allocate.
+    detail: String,
     fmt: fn(f64) -> String,
     color: Color32,
-    p: &Palette,
-) {
+}
+
+/// Use against what is allowed, one row per metric in one card, so the figures and the bars line up
+/// with each other instead of floating between sections.
+fn resources(ui: &mut egui::Ui, rows: Vec<Resource>, p: &Palette) {
+    section(ui, "Resources", p);
+    super::card_rows(ui, p, |ui| {
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 {
+                super::row_break(ui, p);
+            }
+            resource_row(ui, row, p);
+        }
+    });
+}
+
+fn resource_row(ui: &mut egui::Ui, row: &Resource, p: &Palette) {
+    let fraction = if row.scale > 0.0 {
+        (row.used / row.scale) as f32
+    } else {
+        0.0
+    };
+    // A figure close to its limit is the one thing that explains a throttled or evicted pod.
+    let tight = row.scale > 0.0 && fraction > 0.9;
+    let color = if tight { p.warning } else { row.color };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(p.muted));
+        ui.label(RichText::new(row.label).medium().color(p.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut parts = Vec::new();
-            if request > 0.0 {
-                parts.push(format!("request {}", fmt(request)));
+            if row.scale > 0.0 {
+                ui.label(
+                    RichText::new(format!("{:.0}%", fraction * 100.0))
+                        .size(super::text::XS)
+                        .color(if tight { p.warning } else { p.muted }),
+                );
+                ui.add_space(space::XS);
             }
-            if limit > 0.0 {
-                parts.push(format!("limit {}", fmt(limit)));
-            }
-            if !parts.is_empty() {
-                ui.label(RichText::new(parts.join(" · ")).size(12.0).color(p.muted));
-            }
-            ui.label(RichText::new(fmt(used)).semibold().color(p.text));
+            ui.label(RichText::new((row.fmt)(row.used)).medium().color(color));
         });
     });
-    let scale = if limit > 0.0 { limit } else { request };
-    let fraction = if scale > 0.0 { (used / scale) as f32 } else { 0.0 };
-    let color = if limit > 0.0 && fraction > 0.9 {
-        p.warning
-    } else {
-        color
-    };
+    ui.add_space(space::XXS);
     super::bar(ui, fraction, color, p);
+    if !row.detail.is_empty() {
+        ui.add_space(space::XXS);
+        ui.label(RichText::new(&row.detail).size(super::text::XS).color(p.muted));
+    }
+}
+
+/// What a pod's container is allowed, as words: `request 100m · limit 500m`, or only the one set.
+fn request_detail((request, limit): (f64, f64), fmt: fn(f64) -> String) -> String {
+    match (request > 0.0, limit > 0.0) {
+        (true, true) => format!("request {}  ·  limit {}", fmt(request), fmt(limit)),
+        (true, false) => format!("request {}  ·  no limit", fmt(request)),
+        (false, true) => format!("limit {}", fmt(limit)),
+        (false, false) => String::new(),
+    }
 }
 
 /// One container as a card: name and state, image, then ports, resources, probes, environment
@@ -1685,7 +1864,7 @@ fn workload(
             ]
         }
     };
-    stats(ui, figures, p, actions);
+    summary_card(ui, figures, Vec::new(), p, actions);
 
     section(ui, "Spec", p);
     super::card_rows(ui, p, |ui| {
@@ -1937,15 +2116,28 @@ fn node(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, 
     if let Some(u) = conn.metrics.read().unwrap().nodes.get(name) {
         let cap_cpu = util::cpu_millis(str_at(obj, "/status/allocatable/cpu"));
         let cap_mem = util::bytes(str_at(obj, "/status/allocatable/memory"));
-        section(ui, "Usage", p);
-        ui.label(format!("CPU {} of {}", util::fmt_cpu(u.cpu), util::fmt_cpu(cap_cpu)));
-        super::bar(ui, (u.cpu / cap_cpu.max(1.0)) as f32, p.accent, p);
-        ui.label(format!(
-            "Memory {} of {}",
-            util::fmt_bytes(u.memory),
-            util::fmt_bytes(cap_mem)
-        ));
-        super::bar(ui, (u.memory / cap_mem.max(1.0)) as f32, p.ok, p);
+        resources(
+            ui,
+            vec![
+                Resource {
+                    label: "CPU",
+                    used: u.cpu,
+                    scale: cap_cpu,
+                    detail: format!("allocatable {}", util::fmt_cpu(cap_cpu)),
+                    fmt: util::fmt_cpu,
+                    color: p.accent,
+                },
+                Resource {
+                    label: "Memory",
+                    used: u.memory,
+                    scale: cap_mem,
+                    detail: format!("allocatable {}", util::fmt_bytes(cap_mem)),
+                    fmt: util::fmt_bytes,
+                    color: p.ok,
+                },
+            ],
+            p,
+        );
     }
     let mut pods: Vec<Arc<DynamicObject>> = conn
         .store("Pod")

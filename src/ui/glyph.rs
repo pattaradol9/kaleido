@@ -1,7 +1,7 @@
 //! The app's icons. Every one is drawn from lines on a 16-unit grid, so they share one stroke
 //! weight and scale together, unlike font glyphs, which differ per font and sit off the baseline.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use eframe::egui::{self, Color32, Pos2, Shape, Stroke, vec2};
 
@@ -71,6 +71,36 @@ pub enum Icon {
     Istio,
     // Dashboard Icons logo, turned into a one-colour silhouette like the others.
     CertManager,
+    // Symbols a cluster avatar can carry instead of its initials.
+    Cloud,
+    Globe,
+    Cube,
+    Rocket,
+    Lock,
+    Key,
+    Bug,
+    Wrench,
+    Gauge,
+    Code,
+    Branch,
+    Flame,
+    Bolt,
+    Tag,
+    Folder,
+    Book,
+    Pin,
+    Anchor,
+    Eye,
+    Compass,
+    Flag,
+    Chart,
+    Moon,
+    Sun,
+    Snowflake,
+    Waves,
+    Signal,
+    Person,
+    Bell,
 }
 
 impl Icon {
@@ -101,6 +131,25 @@ impl Icon {
         };
         let dot = |cx: f32, cy: f32| {
             painter.circle_filled(p(cx, cy), 1.0 * k.max(0.8), color);
+        };
+        // Points along an arc of `r` about (cx, cy), from `from` to `to` radians. Angles run the way
+        // egui draws: 0 is right, PI / 2 is down, so the upper half of a circle is PI to TAU.
+        let arc = |cx: f32, cy: f32, r: f32, from: f32, to: f32| -> Vec<(f32, f32)> {
+            (0..=24)
+                .map(|i| {
+                    let a = from + (to - from) * i as f32 / 24.0;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect()
+        };
+        // An ellipse's outline, for globes and bugs, whose bodies are not circles.
+        let oval = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<(f32, f32)> {
+            (0..=24)
+                .map(|i| {
+                    let a = TAU * i as f32 / 24.0;
+                    (cx + rx * a.cos(), cy + ry * a.sin())
+                })
+                .collect()
         };
         match self {
             Icon::Menu => {
@@ -371,6 +420,220 @@ impl Icon {
                 circle(0.0, 0.0, 6.0);
                 dot(0.0, -3.0);
                 line(&[(0.0, -0.5), (0.0, 3.5)]);
+            }
+            Icon::Cloud => {
+                // Three humps on one base: the shape every weather icon agrees on.
+                line(&[(-6.0, 3.5), (6.0, 3.5)]);
+                line(&arc(-3.4, 3.5, 2.6, PI, TAU));
+                line(&arc(0.6, 3.5, 3.6, PI, TAU));
+                line(&arc(4.6, 3.5, 2.5, PI, TAU));
+            }
+            Icon::Globe => {
+                circle(0.0, 0.0, 6.5);
+                line(&[(-6.5, 0.0), (6.5, 0.0)]);
+                closed(&oval(0.0, 0.0, 2.9, 6.5));
+            }
+            Icon::Cube => {
+                // An isometric box: the top face, then the two sides hanging off it.
+                closed(&[(0.0, -6.5), (5.5, -3.2), (0.0, 0.0), (-5.5, -3.2)]);
+                line(&[(-5.5, -3.2), (-5.5, 3.2), (0.0, 6.5), (0.0, 0.0)]);
+                line(&[(5.5, -3.2), (5.5, 3.2), (0.0, 6.5)]);
+            }
+            Icon::Rocket => {
+                closed(&[
+                    (0.0, -7.0),
+                    (2.6, -1.5),
+                    (2.6, 2.5),
+                    (0.0, 5.0),
+                    (-2.6, 2.5),
+                    (-2.6, -1.5),
+                ]);
+                circle(0.0, -1.5, 1.6);
+                line(&[(2.6, 0.5), (5.2, 3.0), (2.6, 3.0)]);
+                line(&[(-2.6, 0.5), (-5.2, 3.0), (-2.6, 3.0)]);
+            }
+            Icon::Lock => {
+                // A shackle over a body, with a keyhole in it.
+                line(&arc(0.0, 0.0, 3.2, PI, TAU));
+                line(&[(-3.2, 0.0), (-3.2, 1.5)]);
+                line(&[(3.2, 0.0), (3.2, 1.5)]);
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(p(0.0, 4.0), vec2(10.0, 6.5) * k),
+                    1.4 * k,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                dot(0.0, 3.0);
+                line(&[(0.0, 3.0), (0.0, 5.2)]);
+            }
+            Icon::Key => {
+                circle(-4.0, -1.0, 2.6);
+                line(&[(-1.4, -1.0), (5.6, -1.0)]);
+                line(&[(1.6, -1.0), (1.6, 2.0)]);
+                line(&[(4.6, -1.0), (4.6, 3.0)]);
+            }
+            Icon::Bug => {
+                closed(&oval(0.0, 1.2, 3.4, 4.2));
+                circle(0.0, -4.6, 1.7);
+                line(&[(-1.1, -5.8), (-2.8, -7.0)]);
+                line(&[(1.1, -5.8), (2.8, -7.0)]);
+                for (y, dy) in [(-1.5, -1.2), (1.2, 0.0), (3.9, 1.2)] {
+                    line(&[(-3.2, y), (-6.0, y + dy)]);
+                    line(&[(3.2, y), (6.0, y + dy)]);
+                }
+            }
+            Icon::Wrench => {
+                // An open jaw on a handle running down to the right.
+                line(&arc(-3.9, -3.9, 3.0, 0.35 * PI, 1.65 * PI));
+                line(&[(-2.0, -2.0), (5.6, 5.6)]);
+            }
+            Icon::Gauge => {
+                // A dial with its needle, for usage and limits.
+                line(&arc(0.0, 1.5, 5.5, PI, TAU));
+                line(&[(-5.5, 1.5), (-4.3, 1.5)]);
+                line(&[(4.3, 1.5), (5.5, 1.5)]);
+                line(&[(0.0, 1.5), (3.6, -3.0)]);
+                dot(0.0, 1.5);
+            }
+            Icon::Code => {
+                line(&[(-3.6, -4.4), (-7.0, 0.0), (-3.6, 4.4)]);
+                line(&[(3.6, -4.4), (7.0, 0.0), (3.6, 4.4)]);
+                line(&[(1.4, -5.6), (-1.4, 5.6)]);
+            }
+            Icon::Branch => {
+                circle(-3.6, -4.8, 1.6);
+                circle(-3.6, 4.8, 1.6);
+                circle(3.6, 3.4, 1.6);
+                line(&[(-3.6, -3.2), (-3.6, 3.2)]);
+                line(&[(-3.6, 0.4), (-1.4, 1.2), (1.8, 2.2), (3.6, 2.6)]);
+            }
+            Icon::Flame => {
+                closed(&[
+                    (0.0, -7.0),
+                    (3.2, -2.0),
+                    (3.8, 1.5),
+                    (2.2, 4.8),
+                    (0.0, 6.0),
+                    (-2.2, 4.8),
+                    (-3.8, 1.5),
+                    (-3.2, -2.0),
+                ]);
+                line(&[(0.0, 0.5), (1.6, 3.0), (0.0, 5.0), (-1.6, 3.0), (0.0, 0.5)]);
+            }
+            Icon::Bolt => closed(&[
+                (1.6, -7.0),
+                (-4.2, 0.6),
+                (-0.6, 0.6),
+                (-1.6, 7.0),
+                (4.2, -0.6),
+                (0.6, -0.6),
+            ]),
+            Icon::Tag => {
+                closed(&[(-7.0, 0.0), (-3.2, -4.4), (6.0, -4.4), (6.0, 4.4), (-3.2, 4.4)]);
+                circle(-2.0, 0.0, 1.2);
+            }
+            Icon::Folder => {
+                line(&[(-6.5, -4.4), (-1.6, -4.4), (-0.6, -2.0), (6.5, -2.0)]);
+                line(&[(-6.5, -4.4), (-6.5, 5.5), (6.5, 5.5), (6.5, -2.0)]);
+            }
+            Icon::Book => {
+                closed(&[(-6.2, -4.2), (-0.5, -5.2), (-0.5, 4.8), (-6.2, 4.0)]);
+                closed(&[(0.5, -5.2), (6.2, -4.2), (6.2, 4.0), (0.5, 4.8)]);
+            }
+            Icon::Pin => {
+                circle(0.0, -3.0, 3.4);
+                line(&[(-2.4, 0.4), (0.0, 7.0)]);
+                line(&[(2.4, 0.4), (0.0, 7.0)]);
+                dot(0.0, -3.0);
+            }
+            Icon::Anchor => {
+                circle(0.0, -5.6, 1.5);
+                line(&[(0.0, -4.1), (0.0, 6.2)]);
+                line(&[(-3.6, -2.6), (3.6, -2.6)]);
+                line(&arc(0.0, 1.0, 5.2, 0.15 * PI, 0.85 * PI));
+            }
+            Icon::Eye => {
+                // Two arcs meeting at the corners: a lens, with a pupil inside it.
+                let top: Vec<(f32, f32)> = (0..=16)
+                    .map(|i| {
+                        let x = -6.4 + 12.8 * i as f32 / 16.0;
+                        (x, -4.4 * (1.0 - (x / 6.4).powi(2)))
+                    })
+                    .collect();
+                let mut outline = top.clone();
+                outline.extend(top.iter().rev().map(|&(x, y)| (x, -y)));
+                closed(&outline);
+                circle(0.0, 0.0, 2.0);
+            }
+            Icon::Compass => {
+                circle(0.0, 0.0, 6.5);
+                closed(&[(0.0, -4.6), (1.9, 0.0), (0.0, 4.6), (-1.9, 0.0)]);
+            }
+            Icon::Flag => {
+                line(&[(-4.6, -6.8), (-4.6, 6.8)]);
+                closed(&[(-4.6, -6.4), (5.8, -6.4), (5.8, -0.6), (-4.6, -0.6)]);
+            }
+            Icon::Chart => {
+                // Three bars, filled so they read at avatar size.
+                for (x, top) in [(-5.4, 1.4), (0.0, -3.0), (5.4, 3.2)] {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(p(x - 1.2, top), p(x + 1.2, 6.0)),
+                        0.5 * k,
+                        color,
+                    );
+                }
+            }
+            Icon::Moon => {
+                // A crescent: the left of one circle, closed by the left of another beside it.
+                line(&arc(0.0, 0.0, 6.4, 0.425 * PI, 1.575 * PI));
+                line(&arc(3.0, 0.0, 6.4, 1.425 * PI, 0.575 * PI));
+            }
+            Icon::Sun => {
+                circle(0.0, 0.0, 3.2);
+                for i in 0..8 {
+                    let a = TAU * i as f32 / 8.0;
+                    line(&[(4.6 * a.cos(), 4.6 * a.sin()), (6.8 * a.cos(), 6.8 * a.sin())]);
+                }
+            }
+            Icon::Snowflake => {
+                for i in 0..3 {
+                    let a = TAU * i as f32 / 3.0 - TAU / 4.0;
+                    let (dx, dy) = (6.6 * a.cos(), 6.6 * a.sin());
+                    line(&[(-dx, -dy), (dx, dy)]);
+                    for side in [-1.0f32, 1.0] {
+                        let b = a + side * 0.6;
+                        let (x, y) = (dx * 0.62, dy * 0.62);
+                        line(&[(x, y), (x + 2.6 * b.cos(), y + 2.6 * b.sin())]);
+                    }
+                }
+            }
+            Icon::Waves => {
+                for y in [-4.0, 0.0, 4.0] {
+                    let wave: Vec<(f32, f32)> = (0..=16)
+                        .map(|i| {
+                            let x = -6.5 + 13.0 * i as f32 / 16.0;
+                            (x, y + 1.5 * (x * 1.1).sin())
+                        })
+                        .collect();
+                    line(&wave);
+                }
+            }
+            Icon::Signal => {
+                dot(0.0, 5.2);
+                for r in [3.2, 5.8, 8.2] {
+                    line(&arc(0.0, 5.2, r, 1.25 * PI, 1.75 * PI));
+                }
+            }
+            Icon::Person => {
+                circle(0.0, -3.4, 2.8);
+                line(&arc(0.0, 6.0, 5.2, 1.15 * PI, 1.85 * PI));
+            }
+            Icon::Bell => {
+                line(&arc(0.0, 1.0, 4.6, PI, TAU));
+                line(&[(-4.6, 1.0), (-4.6, 4.4)]);
+                line(&[(4.6, 1.0), (4.6, 4.4)]);
+                line(&[(-6.2, 4.4), (6.2, 4.4)]);
+                dot(0.0, 6.2);
             }
         }
     }

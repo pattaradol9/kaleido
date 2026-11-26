@@ -950,12 +950,16 @@ pub fn avatar_color(name: &str) -> Color32 {
     egui::ecolor::Hsva::new(hue, 0.55, 0.62, 1.0).into()
 }
 
-/// Up to two initials for a cluster avatar: `gke-prod-asia` → `GP`.
-pub fn initials(name: &str) -> String {
-    let parts: Vec<&str> = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
+/// The words a cluster name is made of, split on anything that isn't a letter or a digit.
+fn words(name: &str) -> Vec<&str> {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
-        .collect();
+        .collect()
+}
+
+/// Up to two initials for a cluster name: `gke-prod-asia` → `GP`.
+pub fn initials(name: &str) -> String {
+    let parts = words(name);
     let mut out: String = parts.iter().take(2).filter_map(|s| s.chars().next()).collect();
     if out.len() < 2
         && let Some(first) = parts.first()
@@ -963,6 +967,42 @@ pub fn initials(name: &str) -> String {
         out = first.chars().take(2).collect();
     }
     out.to_uppercase()
+}
+
+/// Words that name the environment a cluster runs in. A project's clusters are usually called
+/// `<platform>-<project>-<env>`, so the environment is the part that tells them apart.
+const ENVIRONMENTS: [&str; 13] = [
+    "dev",
+    "develop",
+    "development",
+    "prd",
+    "prod",
+    "production",
+    "uat",
+    "sit",
+    "stg",
+    "stage",
+    "staging",
+    "test",
+    "qa",
+];
+
+/// What a cluster avatar shows: the environment the cluster runs in when its name has one, else
+/// its [`initials`]. `GKE TAGTHAi DEV`, `GKE TAGTHAi PRD` and `GKE TAGTHAi UAT` all shorten to
+/// `GT`, which makes three different clusters look the same; `DEV`, `PRD` and `UAT` do not.
+pub fn avatar_label(name: &str) -> String {
+    fn is_env(part: &str) -> bool {
+        ENVIRONMENTS.iter().any(|e| part.eq_ignore_ascii_case(e))
+    }
+    let parts = words(name);
+    // The name needs two words of its own besides the environment: `dev-1` is one of several dev
+    // clusters and keeps `D1`, while the environment shows on names that would collide without it.
+    if parts.iter().filter(|part| !is_env(part)).count() >= 2
+        && let Some(env) = parts.iter().rev().find(|part| is_env(part))
+    {
+        return env.chars().take(3).collect::<String>().to_uppercase();
+    }
+    initials(name)
 }
 
 pub const DEFAULT_UI_FONT: &str = "Open Sans";
@@ -1405,6 +1445,44 @@ mod tests {
             assert!(contrast(danger, Color32::WHITE) >= 4.5, "{}: danger button", t.name);
             assert_eq!(p.is_dark(), t.dark, "{}: is_dark", t.name);
         }
+    }
+
+    #[test]
+    fn avatar_labels_tell_a_project_s_clusters_apart() {
+        // Same project, different environment: the environment is what changes, so it is what the
+        // avatar shows instead of the identical `GT` both words give.
+        assert_eq!(avatar_label("GKE TAGTHAi DEV"), "DEV");
+        assert_eq!(avatar_label("GKE TAGTHAi PRD"), "PRD");
+        assert_eq!(avatar_label("GKE TAGTHAi UAT"), "UAT");
+        // GKE's own context naming works too, with the environment in the middle.
+        assert_eq!(
+            avatar_label("gke_tagthai-dev_asia-southeast1_tagthai-dev-standard-istio-cluster"),
+            "DEV"
+        );
+        assert_eq!(
+            avatar_label("gke_tagthai-prod_asia-southeast1_tagthai-prod-standard-istio-cluster"),
+            "PRO"
+        );
+        // A name with no environment word keeps its initials.
+        assert_eq!(avatar_label("staging-mirror"), "SM");
+        // `gke-prod-asia` has two words of its own, so the environment is what it shows.
+        assert_eq!(avatar_label("gke-prod-asia"), "PRO");
+        // One of several dev clusters is told apart by its own words, not by the environment.
+        assert_eq!(avatar_label("dev-1"), "D1");
+        assert_eq!(avatar_label("qa-1"), "Q1");
+        // A cluster named for itself isn't mistaken for an environment of another name.
+        assert_eq!(avatar_label("dev"), "DE");
+        assert_eq!(avatar_label("production"), "PR");
+        // The last environment word wins, so `dev` beside `prd` doesn't hide `prd`.
+        assert_eq!(avatar_label("dev-to-prd-migration"), "PRD");
+        assert_eq!(avatar_label(""), "");
+    }
+
+    #[test]
+    fn initials_fall_back_to_two_letters_of_one_word() {
+        assert_eq!(initials("gke-prod-asia"), "GP");
+        assert_eq!(initials("prod"), "PR");
+        assert_eq!(initials(""), "");
     }
 
     #[test]

@@ -196,6 +196,28 @@ at_sizes!(configure, |h| {
     settle(&mut h);
 });
 
+/// Completed init containers fold away, so the containers and the events stay on the first screen;
+/// clicking the caption opens them, and with a failed one they start open.
+#[test]
+fn completed_init_containers_fold_away() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    assert_eq!(
+        h.query_all_by_label("istio-init").count(),
+        1,
+        "only the folded section's caption names the init container"
+    );
+    h.get_by_label_contains("INIT CONTAINERS").click();
+    settle(&mut h);
+    assert_eq!(
+        h.query_all_by_label("istio-init").count(),
+        2,
+        "clicking the caption opens the init container's card"
+    );
+    h.snapshot("details_init_containers_open");
+}
+
 /// A pod with several containers asks which one: a drop-down with the names on the left, after a
 /// dot that tells running containers from finished ones.
 #[test]

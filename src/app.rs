@@ -235,6 +235,8 @@ pub enum Action {
     EditIcon(String),
     /// Sets the avatar colour; `None` goes back to the default.
     SetClusterColor(String, Option<String>),
+    /// Sets what the avatar draws on its colour: initials, nothing, or a symbol.
+    SetClusterMark(String, crate::settings::AvatarMark),
     /// Opens a file dialog for the cluster's picture.
     PickClusterImage(String),
     SetClusterImage(String, PathBuf),
@@ -1474,6 +1476,11 @@ impl App {
             Action::EditIcon(id) => self.catalog_view.icon_editor = Some(id),
             Action::SetClusterColor(id, color) => {
                 if self.edit_icon(&id, |icon| icon.color = color) {
+                    self.settings.save();
+                }
+            }
+            Action::SetClusterMark(id, mark) => {
+                if self.edit_icon(&id, |icon| icon.mark = mark) {
                     self.settings.save();
                 }
             }

@@ -9,6 +9,7 @@ use crate::k8s::kinds::Page;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::catalog::ClusterEntry;
+use crate::settings::AvatarMark;
 use crate::theme::Weight as _;
 use crate::theme::{self, Palette};
 
@@ -50,8 +51,130 @@ fn parse_hex(hex: &str) -> Option<Color32> {
     Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
-/// A cluster's avatar: its uploaded picture, else its chosen colour, else the default colour with
-/// its initials. Used everywhere a cluster is shown with an icon.
+/// The symbols a cluster avatar can carry instead of its initials: the id settings store, the icon
+/// drawn on the colour, and the name the icon editor lists it under.
+pub const SYMBOLS: [(&str, super::Icon, &str); 43] = [
+    ("cluster", super::Icon::Cluster, "Cluster"),
+    ("kubernetes", super::Icon::Kubernetes, "Kubernetes"),
+    ("helm", super::Icon::Helm, "Helm"),
+    ("istio", super::Icon::Istio, "Istio"),
+    ("cert-manager", super::Icon::CertManager, "cert-manager"),
+    ("server", super::Icon::Server, "Server"),
+    ("database", super::Icon::Database, "Database"),
+    ("cube", super::Icon::Cube, "Cube"),
+    ("layers", super::Icon::Layers, "Layers"),
+    ("network", super::Icon::Network, "Network"),
+    ("cloud", super::Icon::Cloud, "Cloud"),
+    ("globe", super::Icon::Globe, "Globe"),
+    ("signal", super::Icon::Signal, "Signal"),
+    ("terminal", super::Icon::Terminal, "Terminal"),
+    ("code", super::Icon::Code, "Code"),
+    ("branch", super::Icon::Branch, "Git branch"),
+    ("folder", super::Icon::Folder, "Folder"),
+    ("book", super::Icon::Book, "Book"),
+    ("tag", super::Icon::Tag, "Tag"),
+    ("shield", super::Icon::Shield, "Shield"),
+    ("lock", super::Icon::Lock, "Lock"),
+    ("key", super::Icon::Key, "Key"),
+    ("eye", super::Icon::Eye, "Eye"),
+    ("compass", super::Icon::Compass, "Compass"),
+    ("pin", super::Icon::Pin, "Pin"),
+    ("flag", super::Icon::Flag, "Flag"),
+    ("anchor", super::Icon::Anchor, "Anchor"),
+    ("rocket", super::Icon::Rocket, "Rocket"),
+    ("gauge", super::Icon::Gauge, "Gauge"),
+    ("chart", super::Icon::Chart, "Chart"),
+    ("pulse", super::Icon::Pulse, "Pulse"),
+    ("flame", super::Icon::Flame, "Flame"),
+    ("bolt", super::Icon::Bolt, "Bolt"),
+    ("bug", super::Icon::Bug, "Bug"),
+    ("wrench", super::Icon::Wrench, "Wrench"),
+    ("bell", super::Icon::Bell, "Bell"),
+    ("person", super::Icon::Person, "Person"),
+    ("sun", super::Icon::Sun, "Sun"),
+    ("moon", super::Icon::Moon, "Moon"),
+    ("snowflake", super::Icon::Snowflake, "Snowflake"),
+    ("waves", super::Icon::Waves, "Waves"),
+    ("diamond", super::Icon::Diamond, "Diamond"),
+    ("sparkle", super::Icon::Sparkle, "Sparkle"),
+];
+
+/// The size of one avatar style tile in the icon editor.
+const TILE: f32 = 32.0;
+/// How many rows of avatar styles the icon editor shows before they scroll.
+const TILE_ROWS: usize = 3;
+
+/// The icon a saved symbol id names, if this build still has it.
+fn symbol_icon(id: &str) -> Option<super::Icon> {
+    SYMBOLS
+        .iter()
+        .find(|(symbol, ..)| *symbol == id)
+        .map(|(_, icon, _)| *icon)
+}
+
+/// What the icon editor calls a mark, for the tooltip on its tile.
+fn mark_label(mark: &AvatarMark) -> &str {
+    match mark {
+        AvatarMark::Initials => "Initials",
+        AvatarMark::Plain => "Plain colour",
+        AvatarMark::Symbol(id) => SYMBOLS
+            .iter()
+            .find(|(symbol, ..)| symbol == id)
+            .map_or("Symbol", |(_, _, label)| label),
+    }
+}
+
+/// Ink that reads on a cluster colour: dark on a light colour the user picked, white otherwise.
+fn avatar_ink(color: Color32, chosen: bool) -> Color32 {
+    let bright = (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) > 150.0;
+    if chosen && bright {
+        Color32::from_gray(20)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Paints a cluster's colour across `rect` and draws what sits on it: its initials, a symbol, or
+/// nothing at all.
+fn paint_avatar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+    ink: Color32,
+    mark: &AvatarMark,
+    name: &str,
+) {
+    let size = rect.width();
+    painter.rect_filled(rect, size * 0.24, color);
+    match mark {
+        AvatarMark::Plain => {}
+        AvatarMark::Symbol(id) => {
+            if let Some(icon) = symbol_icon(id) {
+                icon.paint(painter, rect.center(), size * 0.58, ink);
+            }
+        }
+        AvatarMark::Initials => {
+            let label = theme::avatar_label(name);
+            // A three-letter label (`DEV`) needs a size down from two-letter initials so that it
+            // keeps its margins.
+            let font = if label.chars().count() > 2 {
+                size * 0.32
+            } else {
+                size * 0.4
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &label,
+                egui::FontId::new(font, theme::semibold()),
+                ink,
+            );
+        }
+    }
+}
+
+/// A cluster's avatar: its uploaded picture, else its chosen colour with its initials, a symbol, or
+/// nothing on it. Used everywhere a cluster is shown with an icon.
 pub fn cluster_avatar(ui: &mut egui::Ui, app: &App, id: &str, name: &str, size: f32) -> egui::Response {
     avatar_in(ui, &app.icon_textures, &app.settings.cluster_icons, id, name, size)
 }
@@ -66,28 +189,21 @@ pub fn avatar_in(
     size: f32,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
-    let corner = size * 0.24;
     if let Some(texture) = textures.get(id) {
-        egui::Image::new(texture).corner_radius(corner).paint_at(ui, rect);
+        egui::Image::new(texture).corner_radius(size * 0.24).paint_at(ui, rect);
         return response;
     }
-    let chosen = icons.get(id).and_then(|icon| icon.color.as_deref()).and_then(parse_hex);
+    let icon = icons.get(id);
+    let chosen = icon.and_then(|icon| icon.color.as_deref()).and_then(parse_hex);
     let color = chosen.unwrap_or_else(|| theme::avatar_color(name));
-    // Light colours need dark initials to stay readable.
-    let bright = (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) > 150.0;
-    let ink = if chosen.is_some() && bright {
-        Color32::from_gray(20)
-    } else {
-        Color32::WHITE
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, corner, color);
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        theme::initials(name),
-        egui::FontId::proportional(size * 0.4),
-        ink,
+    let mark = icon.map(|icon| icon.mark.clone()).unwrap_or_default();
+    paint_avatar(
+        ui.painter(),
+        rect,
+        color,
+        avatar_ink(color, chosen.is_some()),
+        &mark,
+        name,
     );
     response
 }
@@ -698,6 +814,44 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
             }
 
             ui.add_space(space::L);
+            caption(ui, "SYMBOL", &p);
+            ui.label(
+                RichText::new("Initials, the colour on its own, or a symbol on the colour.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.add_space(space::S);
+            // A few rows of styles at a time: the rest scroll, so the dialog keeps its height.
+            let marks_height = TILE * TILE_ROWS as f32 + space::S * (TILE_ROWS as f32 - 1.0);
+            super::scroll_within(
+                ui,
+                0.0,
+                egui::ScrollArea::vertical().max_height(marks_height),
+                |area, ui| {
+                    area.show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
+                            let ink = avatar_ink(start, chosen.is_some());
+                            for mark in [AvatarMark::Initials, AvatarMark::Plain] {
+                                let selected = current.mark == mark;
+                                if mark_tile(ui, start, ink, &mark, &name, selected, &p).clicked() {
+                                    actions.push(Action::SetClusterMark(id.clone(), mark));
+                                }
+                            }
+                            for (symbol, ..) in SYMBOLS {
+                                let selected =
+                                    matches!(&current.mark, AvatarMark::Symbol(saved) if saved.as_str() == symbol);
+                                let mark = AvatarMark::Symbol(symbol.to_string());
+                                if mark_tile(ui, start, ink, &mark, &name, selected, &p).clicked() {
+                                    actions.push(Action::SetClusterMark(id.clone(), mark));
+                                }
+                            }
+                        });
+                    })
+                },
+            );
+
+            ui.add_space(space::L);
             caption(ui, "PICTURE", &p);
             egui::Frame::new()
                 .fill(p.tint(p.text, p.panel, 0.03))
@@ -739,6 +893,39 @@ fn caption(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.add_space(space::XS);
 }
 
+/// One avatar style in the icon editor: drawn exactly as the avatar will look, ringed while it is
+/// the chosen one.
+fn mark_tile(
+    ui: &mut egui::Ui,
+    color: Color32,
+    ink: Color32,
+    mark: &AvatarMark,
+    name: &str,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(TILE, TILE), egui::Sense::click());
+    paint_avatar(ui.painter(), rect, color, ink, mark, name);
+    if selected {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            radius::M,
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Outside,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            radius::M,
+            Stroke::new(1.5, p.muted),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(mark_label(mark))
+}
+
 /// A colour choice: a rounded tile in the colour, with a check and an accent ring when chosen.
 fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
@@ -772,4 +959,35 @@ fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, p: &Palette) -> egu
         );
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_ids_and_labels_are_unique() {
+        let mut ids: Vec<&str> = SYMBOLS.iter().map(|(id, ..)| *id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), SYMBOLS.len(), "two symbols share an id");
+
+        let mut labels: Vec<&str> = SYMBOLS.iter().map(|(_, _, label)| *label).collect();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), SYMBOLS.len(), "two symbols share a label");
+    }
+
+    #[test]
+    fn every_symbol_finds_its_icon_and_is_named() {
+        for (id, icon, label) in SYMBOLS {
+            assert_eq!(symbol_icon(id), Some(icon), "{id}");
+            assert_eq!(mark_label(&AvatarMark::Symbol(id.to_string())), label, "{id}");
+        }
+        // A symbol saved by an older build that this one no longer has draws nothing, and says so.
+        assert_eq!(symbol_icon("no-such-symbol"), None);
+        assert_eq!(mark_label(&AvatarMark::Symbol("gone".into())), "Symbol");
+        assert_eq!(mark_label(&AvatarMark::Initials), "Initials");
+        assert_eq!(mark_label(&AvatarMark::Plain), "Plain colour");
+    }
 }

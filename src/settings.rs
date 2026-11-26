@@ -119,7 +119,20 @@ fn forward_active_by_default() -> bool {
     true
 }
 
-/// How a cluster's avatar looks. Both parts are optional: without them the avatar is the default
+/// What a cluster avatar draws on its colour.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AvatarMark {
+    /// The cluster's initials: what a cluster with no icon of its own shows.
+    #[default]
+    Initials,
+    /// The colour on its own, with nothing drawn on it.
+    Plain,
+    /// One of the built-in symbols, by id (see `ui::catalog::SYMBOLS`).
+    Symbol(String),
+}
+
+/// How a cluster's avatar looks. Every part is optional: without them the avatar is the default
 /// colour with the cluster's initials.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClusterIcon {
@@ -127,6 +140,10 @@ pub struct ClusterIcon {
     pub color: Option<String>,
     /// File name of the uploaded picture in the icons folder (see [`crate::icons`]).
     pub image: Option<String>,
+    /// What is drawn on the colour when there is no picture. Settings written before symbols
+    /// existed leave it out, and read back as initials.
+    #[serde(default)]
+    pub mark: AvatarMark,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +439,36 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avatar_marks_round_trip_and_settings_without_them_read_as_initials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // Written before avatars could carry symbols: the `mark` key is not there at all.
+        std::fs::write(
+            &path,
+            r##"{"cluster_icons":{"c#one":{"color":"#123456","image":null}}}"##,
+        )
+        .unwrap();
+        let mut settings = Settings::load_from(&path);
+        assert_eq!(settings.cluster_icons["c#one"].mark, AvatarMark::Initials);
+
+        settings.cluster_icons.insert(
+            "c#two".into(),
+            ClusterIcon {
+                color: None,
+                image: None,
+                mark: AvatarMark::Symbol("database".into()),
+            },
+        );
+        settings.save_to(&path).unwrap();
+        let restored = Settings::load_from(&path);
+        assert_eq!(
+            restored.cluster_icons["c#two"].mark,
+            AvatarMark::Symbol("database".into())
+        );
+        assert_eq!(restored.cluster_icons["c#one"].mark, AvatarMark::Initials);
+    }
 
     #[test]
     fn ai_connections_use_default_then_list_order_and_skip_removed_keys() {
