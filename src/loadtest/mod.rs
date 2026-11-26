@@ -1,19 +1,19 @@
-//! Load testing with k6: Kaleido's copy of a script and what it needs, trial runs with AI fixes
-//! until it passes, checks against the cluster, the run itself with the cluster's figures recorded
-//! beside it, and the report made from both. k6 runs on this computer, so its requests take the
-//! same road into the cluster as anyone else's. See `docs/load-test.md`.
+//! Load testing with k6: static script analysis to discover target routes and which cluster
+//! workloads to focus on, preflight checks against the cluster, the run itself with the cluster's
+//! figures recorded beside it, and the report made from both. k6 runs on this computer, so its
+//! requests take the same road into the cluster as anyone else's. See `docs/load-test.md`.
 
 pub mod analyze;
-pub mod fixer;
+pub(crate) mod envoy;
 pub mod k6;
 pub mod library;
 pub mod preflight;
 pub mod record;
 pub mod report;
 pub mod run;
-pub mod session;
+pub mod scaling;
 pub mod stats;
-pub mod verify;
+mod targets;
 
 /// Whether a variable of this name is likely to hold a secret: it is typed into a masked field and
 /// its value is never written to disk.

@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::k6::{Inspect, Smoke, SmokeRequest};
+use super::record::{WorkloadRef, workload_of};
 use crate::k8s::util;
 
 /// How much a finding matters, the most important first.
@@ -347,6 +348,8 @@ pub struct Cluster {
     pub context: String,
     pub ingresses: Vec<Arc<DynamicObject>>,
     pub virtual_services: Vec<Arc<DynamicObject>>,
+    pub istio_gateways: Vec<Arc<DynamicObject>>,
+    pub workload_specs: Vec<Arc<DynamicObject>>,
     pub http_routes: Vec<Arc<DynamicObject>>,
     pub services: Vec<Arc<DynamicObject>>,
     pub pods: Vec<Arc<DynamicObject>>,
@@ -370,102 +373,236 @@ pub struct Route {
     pub workloads: Vec<String>,
     pub ready: usize,
     pub pods: usize,
+    pub ambiguous: bool,
 }
 
-/// A rule of a route object: which hosts and paths it sends to which service.
+/// A path match interpreted by the resource that owns the rule.
+enum PathMatch {
+    Exact(String),
+    SegmentPrefix(String),
+    StringPrefix(String),
+    Regex(Regex),
+}
+
+impl PathMatch {
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Exact(exact) => path == exact,
+            Self::SegmentPrefix(prefix) => path
+                .strip_prefix(prefix.trim_end_matches('/'))
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/')),
+            Self::StringPrefix(prefix) => path.starts_with(prefix),
+            Self::Regex(pattern) => pattern.is_match(path),
+        }
+    }
+
+    fn priority(&self) -> (usize, bool) {
+        match self {
+            Self::Exact(path) => (path.len(), true),
+            Self::SegmentPrefix(path) | Self::StringPrefix(path) => (path.len(), false),
+            Self::Regex(_) => (0, false),
+        }
+    }
+}
+
 struct Rule<'a> {
     object: &'a DynamicObject,
     kind: &'static str,
-    /// Empty means any host.
-    host: String,
-    path: String,
-    exact: bool,
+    hosts: Vec<&'a str>,
+    path: PathMatch,
+    method: Option<&'a str>,
+    gateways: Vec<String>,
+    conditional: bool,
+    backends: Vec<Backend>,
+    response: Option<&'static str>,
+}
+
+struct Backend {
     namespace: String,
     service: String,
+    detail: String,
+}
+
+impl Backend {
+    fn service(namespace: &str, service: &str) -> Option<Self> {
+        (!service.is_empty()).then(|| Self {
+            namespace: namespace.into(),
+            service: service.into(),
+            detail: String::new(),
+        })
+    }
+}
+
+fn values_or_default<'a>(values: &'a [Value], default: &'a Value) -> &'a [Value] {
+    if values.is_empty() {
+        std::slice::from_ref(default)
+    } else {
+        values
+    }
+}
+
+fn istio_gateways(values: &[Value], namespace: &str) -> Vec<String> {
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|name| *name != "mesh")
+        .map(|name| {
+            if name.contains('/') {
+                name.to_string()
+            } else {
+                format!("{namespace}/{name}")
+            }
+        })
+        .collect()
+}
+
+fn istio_backends(http: &Value, namespace: &str) -> Vec<Backend> {
+    let routes = util::varr(http, "/route");
+    routes
+        .iter()
+        .filter_map(|route| {
+            let weight = route.get("weight").and_then(Value::as_u64).unwrap_or_default();
+            if routes.len() > 1 && weight == 0 {
+                return None;
+            }
+            let host = util::vstr(route, "/destination/host");
+            let parts: Vec<_> = host.trim_end_matches('.').split('.').collect();
+            let (service, ns) = match parts.as_slice() {
+                [service] => (*service, namespace),
+                [service, ns] | [service, ns, "svc", ..] => (*service, *ns),
+                _ => return None,
+            };
+            let mut backend = Backend::service(ns, service)?;
+            let subset = util::vstr(route, "/destination/subset");
+            backend.detail = [
+                (routes.len() > 1).then(|| format!("{weight}%")),
+                (!subset.is_empty()).then(|| format!("subset {subset}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            Some(backend)
+        })
+        .collect()
 }
 
 fn rules(cluster: &Cluster) -> Vec<Rule<'_>> {
     let mut rules = Vec::new();
     for object in &cluster.ingresses {
-        let ns = util::namespace(object).to_string();
-        let mut add = |host: &str, path: &str, exact: bool, backend: &Value| {
-            let service = util::vstr(backend, "/service/name");
-            if !service.is_empty() {
-                rules.push(Rule {
-                    object,
-                    kind: "Ingress",
-                    host: host.to_string(),
-                    path: path.to_string(),
-                    exact,
-                    namespace: ns.clone(),
-                    service: service.to_string(),
-                });
-            }
+        let mut add = |host, path, backend: &Value| {
+            rules.push(Rule {
+                object,
+                kind: "Ingress",
+                hosts: vec![host],
+                path,
+                method: None,
+                gateways: Vec::new(),
+                conditional: false,
+                backends: Backend::service(util::namespace(object), util::vstr(backend, "/service/name"))
+                    .into_iter()
+                    .collect(),
+                response: None,
+            });
         };
         for rule in util::arr_at(object, "/spec/rules") {
             for path in util::varr(rule, "/http/paths") {
-                // A regular expression is matched by the plain text before it.
-                let text = util::vstr(path, "/path");
-                let plain = text.split(['(', '[', '*', '$']).next().unwrap_or_default();
-                add(
-                    util::vstr(rule, "/host"),
-                    plain,
-                    util::vstr(path, "/pathType") == "Exact",
-                    &path["backend"],
-                );
+                let raw = util::vstr(path, "/path");
+                let matched = match util::vstr(path, "/pathType") {
+                    "Exact" => PathMatch::Exact(raw.into()),
+                    "ImplementationSpecific"
+                        if util::str_at(object, "/metadata/annotations/nginx.ingress.kubernetes.io~1use-regex")
+                            == "true" =>
+                    {
+                        let Ok(regex) = Regex::new(&format!("(?i)^(?:{raw})")) else {
+                            continue;
+                        };
+                        PathMatch::Regex(regex)
+                    }
+                    "ImplementationSpecific" if raw.ends_with("/*") => {
+                        PathMatch::SegmentPrefix(raw.trim_end_matches('*').into())
+                    }
+                    _ => PathMatch::SegmentPrefix(raw.into()),
+                };
+                add(util::vstr(rule, "/host"), matched, &path["backend"]);
             }
         }
         if let Some(backend) = util::get(object, "/spec/defaultBackend") {
-            add("", "", false, backend);
+            add("", PathMatch::SegmentPrefix(String::new()), backend);
         }
     }
     for object in &cluster.virtual_services {
         let ns = util::namespace(object);
-        let hosts = util::arr_at(object, "/spec/hosts");
+        let gateways = util::arr_at(object, "/spec/gateways");
+        let hosts: Vec<_> = util::arr_at(object, "/spec/hosts")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
         for http in util::arr_at(object, "/spec/http") {
-            let Some(destination) = util::varr(http, "/route")
-                .first()
-                .map(|r| util::vstr(r, "/destination/host"))
-            else {
-                continue;
-            };
-            let mut parts = destination.split('.');
-            let service = parts.next().unwrap_or_default();
-            let namespace = parts.next().unwrap_or(ns);
-            let matches = util::varr(http, "/match");
-            let paths: Vec<(String, bool)> = if matches.is_empty() {
-                vec![(String::new(), false)]
-            } else {
-                matches
-                    .iter()
-                    .map(|m| {
-                        let exact = util::vstr(m, "/uri/exact");
-                        if exact.is_empty() {
-                            (util::vstr(m, "/uri/prefix").to_string(), false)
-                        } else {
-                            (exact.to_string(), true)
-                        }
-                    })
-                    .collect()
-            };
-            for host in hosts.iter().filter_map(Value::as_str) {
-                for (path, exact) in &paths {
-                    rules.push(Rule {
-                        object,
-                        kind: "VirtualService",
-                        host: host.to_string(),
-                        path: path.clone(),
-                        exact: *exact,
-                        namespace: namespace.to_string(),
-                        service: service.to_string(),
-                    });
+            for condition in values_or_default(util::varr(http, "/match"), &Value::Null) {
+                let match_gateways = util::varr(condition, "/gateways");
+                let gateways = istio_gateways(
+                    if match_gateways.is_empty() {
+                        gateways
+                    } else {
+                        match_gateways
+                    },
+                    ns,
+                );
+                if gateways.is_empty() {
+                    continue;
                 }
+                let path = if let Some(exact) = condition.pointer("/uri/exact").and_then(Value::as_str) {
+                    PathMatch::Exact(exact.into())
+                } else if let Some(pattern) = condition.pointer("/uri/regex").and_then(Value::as_str) {
+                    let Ok(regex) = Regex::new(&format!("^(?:{pattern})$")) else {
+                        continue;
+                    };
+                    PathMatch::Regex(regex)
+                } else {
+                    PathMatch::StringPrefix(util::vstr(condition, "/uri/prefix").into())
+                };
+                rules.push(Rule {
+                    object,
+                    kind: "Istio VS",
+                    hosts: hosts.clone(),
+                    path,
+                    method: condition.pointer("/method/exact").and_then(Value::as_str),
+                    gateways,
+                    conditional: condition.as_object().is_some_and(|m| {
+                        m.keys()
+                            .any(|k| !matches!(k.as_str(), "name" | "uri" | "gateways" | "method"))
+                    }) || condition.get("method").is_some_and(|m| m.get("exact").is_none()),
+                    backends: istio_backends(http, ns),
+                    response: if http.get("redirect").is_some() {
+                        Some("Redirect")
+                    } else if http.get("directResponse").is_some() {
+                        Some("Direct response")
+                    } else if http.get("delegate").is_some() {
+                        Some("Delegated route")
+                    } else {
+                        None
+                    },
+                });
             }
         }
     }
     for object in &cluster.http_routes {
+        if util::arr_at(object, "/spec/parentRefs").is_empty() {
+            continue;
+        }
+        let parents = util::arr_at(object, "/status/parents");
+        if !parents.is_empty()
+            && !parents.iter().any(|p| {
+                util::varr(p, "/conditions")
+                    .iter()
+                    .any(|c| util::vstr(c, "/type") == "Accepted" && util::vstr(c, "/status") == "True")
+            })
+        {
+            continue;
+        }
         let ns = util::namespace(object);
-        let mut hosts: Vec<&str> = util::arr_at(object, "/spec/hostnames")
+        let mut hosts: Vec<_> = util::arr_at(object, "/spec/hostnames")
             .iter()
             .filter_map(Value::as_str)
             .collect();
@@ -473,69 +610,69 @@ fn rules(cluster: &Cluster) -> Vec<Rule<'_>> {
             hosts.push("");
         }
         for rule in util::arr_at(object, "/spec/rules") {
-            let Some(backend) = util::varr(rule, "/backendRefs").first() else {
-                continue;
-            };
-            let namespace = Some(util::vstr(backend, "/namespace"))
-                .filter(|n| !n.is_empty())
-                .unwrap_or(ns);
-            let matches = util::varr(rule, "/matches");
-            let paths: Vec<(String, bool)> = if matches.is_empty() {
-                vec![(String::new(), false)]
-            } else {
-                matches
-                    .iter()
-                    .map(|m| {
-                        (
-                            util::vstr(m, "/path/value").to_string(),
-                            util::vstr(m, "/path/type") == "Exact",
-                        )
-                    })
-                    .collect()
-            };
-            for host in &hosts {
-                for (path, exact) in &paths {
-                    rules.push(Rule {
-                        object,
-                        kind: "HTTPRoute",
-                        host: (*host).to_string(),
-                        path: path.clone(),
-                        exact: *exact,
-                        namespace: namespace.to_string(),
-                        service: util::vstr(backend, "/name").to_string(),
-                    });
-                }
+            for condition in values_or_default(util::varr(rule, "/matches"), &Value::Null) {
+                let value = util::vstr(condition, "/path/value");
+                let path = match util::vstr(condition, "/path/type") {
+                    "Exact" => PathMatch::Exact(value.into()),
+                    "RegularExpression" => {
+                        let Ok(regex) = Regex::new(&format!("^(?:{value})$")) else {
+                            continue;
+                        };
+                        PathMatch::Regex(regex)
+                    }
+                    _ => PathMatch::SegmentPrefix(value.into()),
+                };
+                rules.push(Rule {
+                    object,
+                    kind: "HTTPRoute",
+                    hosts: hosts.clone(),
+                    path,
+                    method: condition.get("method").and_then(Value::as_str),
+                    gateways: Vec::new(),
+                    conditional: ["/headers", "/queryParams"]
+                        .iter()
+                        .any(|p| !util::varr(condition, p).is_empty()),
+                    backends: util::varr(rule, "/backendRefs")
+                        .iter()
+                        .filter_map(|backend| {
+                            let kind = util::vstr(backend, "/kind");
+                            let group = util::vstr(backend, "/group");
+                            if !group.is_empty()
+                                || !matches!(kind, "" | "Service")
+                                || backend.get("weight").and_then(Value::as_u64) == Some(0)
+                            {
+                                return None;
+                            }
+                            let ns = backend.get("namespace").and_then(Value::as_str).unwrap_or(ns);
+                            Backend::service(ns, util::vstr(backend, "/name"))
+                        })
+                        .collect(),
+                    response: util::varr(rule, "/filters")
+                        .iter()
+                        .any(|f| util::vstr(f, "/type") == "RequestRedirect")
+                        .then_some("Redirect"),
+                });
             }
         }
     }
     rules
 }
 
-/// How well `pattern` covers `host`: higher is more specific, `None` not at all.
-fn host_score(pattern: &str, host: &str) -> Option<usize> {
+fn host_score(pattern: &str, host: &str) -> Option<(u8, usize)> {
     if pattern.is_empty() || pattern == "*" {
-        return Some(0);
+        return Some((0, 0));
     }
     if pattern.eq_ignore_ascii_case(host) {
-        return Some(2);
+        return Some((2, pattern.len()));
     }
-    let suffix = pattern.strip_prefix('*')?;
+    let suffix = pattern.strip_prefix("*.")?;
     host.to_ascii_lowercase()
-        .ends_with(&suffix.to_ascii_lowercase())
-        .then_some(1)
+        .strip_suffix(&suffix.to_ascii_lowercase())
+        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+        .then_some((1, suffix.len()))
 }
 
-fn path_matches(rule: &Rule, path: &str) -> bool {
-    if rule.exact {
-        return rule.path == path;
-    }
-    let prefix = rule.path.trim_end_matches('/');
-    path.starts_with(prefix)
-        && (path.len() == prefix.len() || path[prefix.len()..].starts_with('/') || rule.path.is_empty())
-}
-
-/// The host of an origin, without the port.
-fn host_of(origin: &str) -> &str {
+pub(super) fn host_of(origin: &str) -> &str {
     let authority = origin.split_once("://").map_or(origin, |(_, a)| a);
     if let Some(v6) = authority.strip_prefix('[') {
         return v6.split(']').next().unwrap_or_default();
@@ -543,81 +680,584 @@ fn host_of(origin: &str) -> &str {
     authority.split(':').next().unwrap_or_default()
 }
 
-fn workload_of(pod: &DynamicObject) -> String {
-    let Some((kind, name)) = util::controlled_by(pod) else {
-        return util::name(pod).to_string();
-    };
-    let hash = pod.metadata.labels.as_ref().and_then(|l| l.get("pod-template-hash"));
-    match hash {
-        Some(hash) if kind == "ReplicaSet" => name.strip_suffix(&format!("-{hash}")).unwrap_or(&name).to_string(),
-        _ => name,
+pub(super) fn pod_ready(pod: &DynamicObject) -> bool {
+    pod.metadata.deletion_timestamp.is_none()
+        && util::arr_at(pod, "/status/conditions")
+            .iter()
+            .any(|c| util::vstr(c, "/type") == "Ready" && util::vstr(c, "/status") == "True")
+}
+
+/// One hop in a traced traffic chain from entry to backend workload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteHop {
+    pub kind: &'static str,
+    pub namespace: String,
+    pub name: String,
+    pub detail: String,
+    pub problem: Option<&'static str>,
+}
+
+impl RouteHop {
+    fn object(kind: &'static str, object: &DynamicObject) -> Self {
+        Self {
+            kind,
+            namespace: util::namespace(object).into(),
+            name: util::name(object).into(),
+            detail: String::new(),
+            problem: None,
+        }
     }
 }
 
-fn pod_ready(pod: &DynamicObject) -> bool {
-    util::arr_at(pod, "/status/conditions")
-        .iter()
-        .any(|c| util::vstr(c, "/type") == "Ready" && util::vstr(c, "/status") == "True")
+/// One possible path for a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrafficChain {
+    pub target: super::stats::HttpTarget,
+    pub hops: Vec<RouteHop>,
+    pub ambiguous: bool,
 }
 
-/// The route of each distinct requested path, and the requests no route object covers.
-fn routes<'a>(cluster: &'a Cluster, requests: &[SmokeRequest]) -> (Vec<(Route, &'a DynamicObject)>, Vec<String>) {
-    let rules = rules(cluster);
+fn entry_rules<'r, 'a>(rules: &'r [Rule<'a>], host: &str, request: &SmokeRequest) -> Vec<&'r Rule<'a>> {
+    let mut candidates: Vec<_> = rules
+        .iter()
+        .filter(|r| r.kind != "Istio VS")
+        .filter_map(|r| {
+            let host = r.hosts.iter().filter_map(|pattern| host_score(pattern, host)).max()?;
+            r.matches(request)
+                .then(|| ((host, r.path.priority(), r.method.is_some()), r))
+        })
+        .collect();
+    candidates.sort_by(|(score_a, _), (score_b, _)| score_b.cmp(score_a));
+    let best = candidates
+        .iter()
+        .find(|(_, r)| !r.uncertain(request))
+        .map(|(score, _)| *score);
+    candidates
+        .into_iter()
+        .take_while(|(score, _)| best.is_none_or(|best| *score >= best))
+        .map(|(_, r)| r)
+        .collect()
+}
+
+impl Rule<'_> {
+    fn matches(&self, request: &SmokeRequest) -> bool {
+        self.path.matches(&request.path)
+            && self
+                .method
+                .is_none_or(|m| request.method.is_empty() || m == request.method)
+    }
+
+    fn uncertain(&self, request: &SmokeRequest) -> bool {
+        self.conditional || (self.method.is_some() && request.method.is_empty())
+    }
+}
+
+fn service<'a>(cluster: &'a Cluster, namespace: &str, service: &str) -> Option<&'a DynamicObject> {
+    cluster
+        .services
+        .iter()
+        .find(|s| util::namespace(s) == namespace && util::name(s) == service)
+        .map(Arc::as_ref)
+}
+
+fn gateways_for<'a>(cluster: &'a Cluster, entry: Option<&Rule<'_>>) -> Vec<&'a DynamicObject> {
+    let service_selector = entry.and_then(|r| {
+        let [backend] = r.backends.as_slice() else { return None };
+        util::get(
+            service(cluster, &backend.namespace, &backend.service)?,
+            "/spec/selector",
+        )?
+        .as_object()
+    });
+    cluster
+        .istio_gateways
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|gateway| {
+            entry.is_none()
+                || service_selector.is_some_and(|selector| {
+                    util::get(gateway, "/spec/selector")
+                        .and_then(Value::as_object)
+                        .is_some_and(|required| {
+                            !required.is_empty() && required.iter().all(|(key, value)| selector.get(key) == Some(value))
+                        })
+                })
+        })
+        .collect()
+}
+
+fn gateway_accepts(gateway: &DynamicObject, host: &str, vs: &DynamicObject) -> bool {
+    let ns = util::namespace(vs);
+    let gateway_ns = util::namespace(gateway);
+    let exports = util::arr_at(vs, "/spec/exportTo");
+    if !exports.is_empty()
+        && !exports
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|allowed| allowed == "*" || allowed == gateway_ns || (allowed == "." && ns == gateway_ns))
+    {
+        return false;
+    }
+    util::arr_at(gateway, "/spec/servers").iter().any(|server| {
+        let http = match util::vstr(server, "/port/protocol") {
+            "HTTPS" => !matches!(util::vstr(server, "/tls/mode"), "PASSTHROUGH" | "AUTO_PASSTHROUGH"),
+            "HTTP" | "HTTP2" | "GRPC" => true,
+            _ => false,
+        };
+        http && util::varr(server, "/hosts")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|pattern| {
+                let (scope, pattern) = pattern.split_once('/').unwrap_or(("*", pattern));
+                (scope == "*" || scope == ns || (scope == "." && ns == gateway_ns))
+                    && host_score(pattern, host).is_some()
+            })
+    })
+}
+
+fn istio_rules<'r, 'a>(
+    rules: &'r [Rule<'a>],
+    gateway: &DynamicObject,
+    host: &str,
+    request: &SmokeRequest,
+) -> Vec<&'r Rule<'a>> {
+    let gateway_name = format!("{}/{}", util::namespace(gateway), util::name(gateway));
+    let mut matched = Vec::new();
+    let mut first_definite = BTreeSet::new();
+    for rule in rules.iter().filter(|r| r.kind == "Istio VS") {
+        let key = (util::namespace(rule.object), util::name(rule.object));
+        if first_definite.contains(&key)
+            || !rule.gateways.contains(&gateway_name)
+            || !gateway_accepts(gateway, host, rule.object)
+            || !rule.hosts.iter().any(|pattern| host_score(pattern, host).is_some())
+            || !rule.matches(request)
+        {
+            continue;
+        }
+        matched.push(rule);
+        if !rule.uncertain(request) {
+            first_definite.insert(key);
+        }
+    }
+    matched
+}
+
+fn template_matches(selector: &Value, workload: &DynamicObject) -> bool {
+    let Some(selector) = selector.as_object().filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let Some(labels) = util::get(workload, "/spec/template/metadata/labels").and_then(Value::as_object) else {
+        return false;
+    };
+    selector.iter().all(|(key, value)| labels.get(key) == Some(value))
+}
+
+fn service_pods(cluster: &Cluster, namespace: &str, name: &str) -> (Vec<String>, usize, usize) {
+    let Some(selector) = service(cluster, namespace, name)
+        .and_then(|s| util::get(s, "/spec/selector"))
+        .filter(|s| s.as_object().is_some_and(|m| !m.is_empty()))
+    else {
+        return (Vec::new(), 0, usize::MAX);
+    };
+    let backing: Vec<_> = cluster
+        .pods
+        .iter()
+        .filter(|pod| util::namespace(pod) == namespace && util::selector_matches(selector, pod))
+        .collect();
+    let mut workloads: BTreeSet<_> = backing.iter().map(|p| workload_of(p)).collect();
+    workloads.extend(
+        cluster
+            .workload_specs
+            .iter()
+            .filter(|w| util::namespace(w) == namespace && template_matches(selector, w))
+            .map(|w| util::name(w).to_string()),
+    );
+    let ready = backing.iter().filter(|p| pod_ready(p)).count();
+    (workloads.into_iter().collect(), ready, backing.len())
+}
+
+type TracedRoutes<'a> = (Vec<TrafficChain>, Vec<(Route, &'a DynamicObject)>, Vec<String>);
+
+fn trace_routes<'a>(cluster: &'a Cluster, requests: &[SmokeRequest]) -> TracedRoutes<'a> {
+    let all_rules = rules(cluster);
+    let mut chains = Vec::new();
     let mut found = Vec::new();
-    let mut missing = Vec::new();
+    let mut missing = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for request in requests {
         let host = host_of(&request.origin);
         let text = format!("{host}{}", request.path);
-        if !seen.insert(text.clone()) {
+        if !seen.insert((&request.origin, &request.path, &request.method)) {
             continue;
         }
-        let best = rules
-            .iter()
-            .filter(|r| path_matches(r, &request.path))
-            .filter_map(|r| Some(((host_score(&r.host, host)?, r.exact, r.path.len()), r)))
-            // Of equally specific rules, the first listed wins.
-            .rev()
-            .max_by_key(|(score, _)| *score);
-        let Some((_, rule)) = best else {
-            missing.push(text);
-            continue;
+        let target = super::stats::HttpTarget {
+            origin: request.origin.clone(),
+            path: request.path.clone(),
+            method: request.method.clone(),
         };
-        let selector = cluster
-            .services
+        let entries = entry_rules(&all_rules, host, request);
+        let mut choices = Vec::new();
+        for entry in entries
             .iter()
-            .find(|s| util::namespace(s) == rule.namespace && util::name(s) == rule.service)
-            .and_then(|s| util::get(s, "/spec/selector"));
-        let backing: Vec<&Arc<DynamicObject>> = cluster
-            .pods
-            .iter()
-            .filter(|pod| util::namespace(pod) == rule.namespace)
-            .filter(|pod| selector.is_some_and(|s| util::selector_matches(s, pod)))
-            .collect();
-        let workloads: BTreeSet<String> = backing.iter().map(|p| workload_of(p)).collect();
-        found.push((
-            Route {
-                request: text,
-                via: format!(
-                    "{} {}/{}",
-                    rule.kind,
-                    util::namespace(rule.object),
-                    util::name(rule.object)
-                ),
-                namespace: rule.namespace.clone(),
-                service: rule.service.clone(),
-                workloads: workloads.into_iter().collect(),
-                ready: backing.iter().filter(|p| pod_ready(p)).count(),
-                // A service without a selector is fed by something these checks can't follow.
-                pods: if selector.is_some() { backing.len() } else { usize::MAX },
-            },
-            rule.object,
-        ));
+            .copied()
+            .map(Some)
+            .chain(entries.is_empty().then_some(None))
+        {
+            let prefix = entry.map(|e| RouteHop::object(e.kind, e.object));
+            let mut istio = false;
+            for gateway in gateways_for(cluster, entry) {
+                for rule in istio_rules(&all_rules, gateway, host, request) {
+                    let hops = prefix
+                        .iter()
+                        .cloned()
+                        .chain([
+                            RouteHop::object("Istio Gateway", gateway),
+                            RouteHop::object(rule.kind, rule.object),
+                        ])
+                        .collect::<Vec<_>>();
+                    choices.push((rule, entry.unwrap_or(rule).object, hops));
+                    istio = true;
+                }
+            }
+            if let Some(entry) = entry.filter(|_| !istio) {
+                choices.push((entry, entry.object, prefix.into_iter().collect()));
+            }
+        }
+        if choices.is_empty() {
+            missing.insert(text);
+            continue;
+        }
+        let ambiguous = choices.len() > 1 || choices.iter().all(|(r, _, _)| r.uncertain(request));
+        for (rule, entry_object, mut hops) in choices {
+            let via = hops
+                .iter()
+                .map(|h| format!("{} {}/{}", h.kind, h.namespace, h.name))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            if rule.backends.is_empty() {
+                hops.push(RouteHop {
+                    kind: rule.response.unwrap_or("Unknown backend"),
+                    namespace: String::new(),
+                    name: rule.response.unwrap_or("Service unresolved").into(),
+                    detail: String::new(),
+                    problem: rule.response.is_none().then_some("Service unresolved"),
+                });
+                push_chain(&mut chains, &target, hops, ambiguous);
+                continue;
+            }
+            for backend in &rule.backends {
+                let (workloads, ready, pods) = service_pods(cluster, &backend.namespace, &backend.service);
+                let mut hops = hops.clone();
+                hops.push(RouteHop {
+                    kind: "Service",
+                    namespace: backend.namespace.clone(),
+                    name: backend.service.clone(),
+                    detail: backend.detail.clone(),
+                    problem: if ready == 0
+                        && pods != usize::MAX
+                        && !cluster.unreadable.iter().any(|kind| kind == "Pods")
+                    {
+                        Some("No ready backend pods")
+                    } else if service(cluster, &backend.namespace, &backend.service).is_none()
+                        && !cluster.unreadable.iter().any(|kind| kind == "Services")
+                    {
+                        Some("Service missing")
+                    } else {
+                        None
+                    },
+                });
+                if workloads.is_empty() {
+                    push_chain(&mut chains, &target, hops, ambiguous);
+                } else {
+                    for workload in &workloads {
+                        let (ready, total) = workload_pods(cluster, &backend.namespace, workload)
+                            .fold((0, 0), |(r, n), pod| (r + usize::from(pod_ready(pod)), n + 1));
+                        let mut hops = hops.clone();
+                        hops.push(RouteHop {
+                            kind: "Workload",
+                            namespace: backend.namespace.clone(),
+                            name: workload.clone(),
+                            detail: format!("{ready}/{total} ready"),
+                            problem: (ready == 0 && !cluster.unreadable.iter().any(|kind| kind == "Pods"))
+                                .then_some("No ready pods"),
+                        });
+                        push_chain(&mut chains, &target, hops, ambiguous);
+                    }
+                }
+                let route = Route {
+                    request: text.clone(),
+                    via: via.clone(),
+                    namespace: backend.namespace.clone(),
+                    service: backend.service.clone(),
+                    workloads,
+                    ready,
+                    pods,
+                    ambiguous,
+                };
+                if !found.iter().any(|(existing, _)| existing == &route) {
+                    found.push((route, entry_object));
+                }
+            }
+        }
     }
-    (found, missing)
+    (chains, found, missing.into_iter().collect())
 }
 
-/// What the cluster says about the requests the trial made.
+fn push_chain(chains: &mut Vec<TrafficChain>, target: &super::stats::HttpTarget, hops: Vec<RouteHop>, ambiguous: bool) {
+    let chain = TrafficChain {
+        target: target.clone(),
+        hops,
+        ambiguous,
+    };
+    if !chains.contains(&chain) {
+        chains.push(chain);
+    }
+}
+
+fn workload_pods<'a>(
+    cluster: &'a Cluster,
+    namespace: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = &'a DynamicObject> {
+    cluster
+        .pods
+        .iter()
+        .map(Arc::as_ref)
+        .filter(move |pod| util::namespace(pod) == namespace && workload_of(pod) == name)
+}
+
+/// A workload behind the script's target routes that should be watched during a load test.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusWorkload {
+    pub namespace: String,
+    pub name: String,
+    /// Route descriptions that reach this workload (e.g. `host/path -> Ingress ns/name -> Service svc`).
+    pub routes: Vec<String>,
+    pub ready: usize,
+    pub pods: usize,
+    pub cpu_request: String,
+    pub cpu_limit: String,
+    pub memory_request: String,
+    pub memory_limit: String,
+    pub has_cpu_request: bool,
+    pub autoscaler: Option<String>,
+    pub notes: Vec<&'static str>,
+}
+
+/// Traces `requests` through Ingress/HTTPRoute -> VirtualService -> Service -> Pods -> Workloads
+/// and returns the focus workloads, the full traffic chains, the matched routes, and unmatched requests.
+pub fn focus_workloads(
+    cluster: &Cluster,
+    requests: &[SmokeRequest],
+) -> (Vec<FocusWorkload>, Vec<TrafficChain>, Vec<Route>, Vec<String>) {
+    let (chains, found, missing) = trace_routes(cluster, requests);
+    let mut by_workload: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (r, _) in &found {
+        let route_desc = format!("{} -> {} -> service {}/{}", r.request, r.via, r.namespace, r.service);
+        for w in &r.workloads {
+            let routes = by_workload.entry((r.namespace.clone(), w.clone())).or_default();
+            if !routes.contains(&route_desc) {
+                routes.push(route_desc.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for ((namespace, workload), route_list) in by_workload {
+        let pods: Vec<_> = workload_pods(cluster, &namespace, &workload).collect();
+        let ready = pods.iter().filter(|p| pod_ready(p)).count();
+        let template = cluster
+            .workload_specs
+            .iter()
+            .find(|w| util::namespace(w) == namespace && util::name(w) == workload)
+            .and_then(|w| util::get(w, "/spec/template/spec"));
+        let containers = template
+            .and_then(|spec| spec.get("containers"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .or_else(|| pods.first().map(|pod| util::arr_at(pod, "/spec/containers")));
+        let (cpu_request, cpu_limit, memory_request, memory_limit, has_cpu_request) = match containers {
+            Some(containers) => (
+                container_quantity(containers, "requests", "cpu"),
+                container_quantity(containers, "limits", "cpu"),
+                container_quantity(containers, "requests", "memory"),
+                container_quantity(containers, "limits", "memory"),
+                container_resource(containers, "requests", "cpu") > 0.0,
+            ),
+            None => (
+                "unknown".into(),
+                "unknown".into(),
+                "unknown".into(),
+                "unknown".into(),
+                false,
+            ),
+        };
+        let scaler = cluster
+            .autoscalers
+            .iter()
+            .find(|h| util::namespace(h) == namespace && util::str_at(h, "/spec/scaleTargetRef/name") == workload);
+        let mut notes = Vec::new();
+        let autoscaler = match scaler {
+            None => {
+                notes.push("No autoscaler");
+                None
+            }
+            Some(h) => {
+                let min = util::i64_at(h, "/spec/minReplicas").unwrap_or(1);
+                let current = util::i64_at(h, "/status/currentReplicas").unwrap_or_default();
+                let max = util::i64_at(h, "/spec/maxReplicas").unwrap_or_default();
+                if max > 0 && current >= max {
+                    notes.push("Autoscaler at maximum");
+                }
+                Some(format!("min {min} · current {current} · max {max}"))
+            }
+        };
+        if pods.len() == 1 && scaler.is_none() {
+            notes.push("Single pod");
+        }
+        if containers.is_some() && !has_cpu_request {
+            notes.push("No CPU request");
+        }
+        if ready == 0 {
+            notes.push("No ready pods");
+        }
+        let pod_count = pods.len();
+        out.push(FocusWorkload {
+            namespace,
+            name: workload,
+            routes: route_list,
+            ready,
+            pods: pod_count,
+            cpu_request,
+            cpu_limit,
+            memory_request,
+            memory_limit,
+            has_cpu_request,
+            autoscaler,
+            notes,
+        });
+    }
+    let matched_routes = found.into_iter().map(|(r, _)| r).collect();
+    (out, chains, matched_routes, missing)
+}
+
+/// Suggests workloads in `cluster` whose name or namespace matches tokens from `script_name` and
+/// `requests` (hostnames and paths), used when no Ingress/VirtualService/HTTPRoute matched pods.
+pub fn suggest_workloads(cluster: &Cluster, script_name: &str, requests: &[SmokeRequest]) -> Vec<FocusWorkload> {
+    let mut name_tokens: BTreeSet<String> = BTreeSet::new();
+    let stem = script_name
+        .rsplit_once('.')
+        .map_or(script_name, |(s, _)| s)
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-')
+        .to_ascii_lowercase();
+    if stem.len() >= 3 {
+        name_tokens.insert(stem.clone());
+    }
+    for part in stem.split(['_', '-', '.']) {
+        if part.len() >= 3 {
+            name_tokens.insert(part.to_string());
+        }
+    }
+    for req in requests {
+        let host = host_of(&req.origin).to_ascii_lowercase();
+        for part in host.split(['.', '-']) {
+            if part.len() >= 3 && !matches!(part, "com" | "net" | "org" | "www" | "api" | "svc" | "local") {
+                name_tokens.insert(part.to_string());
+            }
+        }
+        for seg in req.path.split('/') {
+            let seg = seg.trim().to_ascii_lowercase();
+            if seg.len() >= 3
+                && !seg.starts_with(':')
+                && !matches!(seg.as_str(), "api" | "v1" | "v2" | "static" | "images")
+            {
+                name_tokens.insert(seg);
+            }
+        }
+    }
+    if name_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_workload: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for pod in &cluster.pods {
+        let ns = util::namespace(pod).to_string();
+        let wl = workload_of(pod);
+        if ns.is_empty() || wl.is_empty() {
+            continue;
+        }
+        let ns_lower = ns.to_ascii_lowercase();
+        let wl_lower = wl.to_ascii_lowercase();
+        let mut score = 0usize;
+        for tok in &name_tokens {
+            if wl_lower == *tok {
+                score += 4;
+            } else if wl_lower.contains(tok.as_str()) {
+                score += 2;
+            }
+            if ns_lower.contains(tok.as_str()) {
+                score += 1;
+            }
+        }
+        // Require at least a workload name match so we don't list every pod in a matching namespace.
+        let wl_matched = name_tokens.iter().any(|t| wl_lower.contains(t.as_str()));
+        if wl_matched && score >= 2 {
+            let entry = by_workload.entry((ns, wl)).or_insert(0);
+            *entry = (*entry).max(score);
+        }
+    }
+
+    let mut scored: Vec<((String, String), usize)> = by_workload.into_iter().collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(8);
+
+    scored
+        .into_iter()
+        .map(|((namespace, workload), _)| {
+            let pods: Vec<&Arc<DynamicObject>> = cluster
+                .pods
+                .iter()
+                .filter(|p| util::namespace(p) == namespace && workload_of(p) == workload)
+                .collect();
+            let ready = pods.iter().filter(|p| pod_ready(p)).count();
+            let (cpu_request, cpu_limit, memory_request, memory_limit, has_cpu_request) = match pods.first() {
+                Some(pod) => (
+                    quantity(pod, "requests", "cpu"),
+                    quantity(pod, "limits", "cpu"),
+                    quantity(pod, "requests", "memory"),
+                    quantity(pod, "limits", "memory"),
+                    util::pod_resource(pod, "requests", "cpu") > 0.0,
+                ),
+                None => ("none".into(), "none".into(), "none".into(), "none".into(), false),
+            };
+            let scaler = cluster
+                .autoscalers
+                .iter()
+                .find(|h| util::namespace(h) == namespace && util::str_at(h, "/spec/scaleTargetRef/name") == workload);
+            let autoscaler = scaler.map(|h| {
+                let min = util::i64_at(h, "/spec/minReplicas").unwrap_or(1);
+                let current = util::i64_at(h, "/status/currentReplicas").unwrap_or_default();
+                let max = util::i64_at(h, "/spec/maxReplicas").unwrap_or_default();
+                format!("min {min} · current {current} · max {max}")
+            });
+            FocusWorkload {
+                namespace,
+                name: workload,
+                routes: vec!["Matched by script / endpoint name".to_string()],
+                ready,
+                pods: pods.len(),
+                cpu_request,
+                cpu_limit,
+                memory_request,
+                memory_limit,
+                has_cpu_request,
+                autoscaler,
+                notes: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// What the cluster says about the requests the script targets.
 pub fn cluster(cluster: &Cluster, inspect: Option<&Inspect>, smoke: Option<&Smoke>) -> (Vec<Finding>, Vec<Route>) {
     let g = Group::Cluster;
     let mut out = Vec::new();
@@ -650,7 +1290,7 @@ pub fn cluster(cluster: &Cluster, inspect: Option<&Inspect>, smoke: Option<&Smok
         out.push(finding(g, Level::Pending, "Reading the cluster…", ""));
         return (out, Vec::new());
     }
-    let (found, missing) = routes(cluster, &smoke.requests);
+    let (chains, found, missing) = trace_routes(cluster, &smoke.requests);
     if !missing.is_empty() {
         out.push(
             finding(
@@ -687,7 +1327,7 @@ pub fn cluster(cluster: &Cluster, inspect: Option<&Inspect>, smoke: Option<&Smok
         .join("\n");
     let dead: Vec<String> = found
         .iter()
-        .filter(|(r, _)| r.ready == 0 && r.pods != usize::MAX)
+        .filter(|(r, _)| !r.ambiguous && r.ready == 0 && r.pods != usize::MAX)
         .map(|(r, _)| format!("service {}/{} for {}", r.namespace, r.service, r.request))
         .collect();
     if !dead.is_empty() {
@@ -700,13 +1340,25 @@ pub fn cluster(cluster: &Cluster, inspect: Option<&Inspect>, smoke: Option<&Smok
             )
             .detail(dead.join("\n")),
         );
-    } else if !found.is_empty() {
+    } else if !found.is_empty() && found.iter().all(|(r, _)| !r.ambiguous && r.ready > 0) {
         out.push(
             finding(
                 g,
                 Level::Ok,
                 format!("{} path(s) lead to services with ready pods", found.len()),
                 "",
+            )
+            .detail(table.clone()),
+        );
+    }
+
+    if chains.iter().any(|chain| chain.ambiguous) {
+        out.push(
+            finding(
+                g,
+                Level::Warn,
+                "Some target paths have more than one possible route",
+                "The exact backend cannot be determined from the script and the cluster configuration.",
             )
             .detail(table),
         );
@@ -891,7 +1543,21 @@ fn workloads(out: &mut Vec<Finding>, cluster: &Cluster, found: &[(Route, &Dynami
 }
 
 fn quantity(pod: &DynamicObject, field: &str, resource: &str) -> String {
-    let total = util::pod_resource(pod, field, resource);
+    container_quantity(util::arr_at(pod, "/spec/containers"), field, resource)
+}
+
+fn container_resource(containers: &[Value], field: &str, resource: &str) -> f64 {
+    let parse = if resource == "cpu" {
+        util::cpu_millis
+    } else {
+        util::bytes
+    };
+    let pointer = format!("/resources/{field}/{resource}");
+    containers.iter().map(|c| parse(util::vstr(c, &pointer))).sum()
+}
+
+fn container_quantity(containers: &[Value], field: &str, resource: &str) -> String {
+    let total = container_resource(containers, field, resource);
     match (total > 0.0, resource) {
         (false, _) => "none".into(),
         (true, "cpu") => util::fmt_cpu(total),
@@ -951,21 +1617,24 @@ pub fn generator(inspect: &Inspect, open_files: Option<(u64, u64)>, cpus: usize,
 }
 
 /// Whether the report will have the cluster's figures.
-pub fn data(namespaces: &BTreeSet<String>, metrics: Option<bool>) -> Vec<Finding> {
+pub fn data(workloads: &BTreeSet<WorkloadRef>, metrics: Option<bool>) -> Vec<Finding> {
     let g = Group::Data;
     let mut out = Vec::new();
-    if namespaces.is_empty() {
+    if workloads.is_empty() {
         out.push(finding(
             g,
             Level::Warn,
-            "No namespace is watched",
-            "The report will have no workload CPU, memory, restarts or events. Choose the namespaces under test.",
+            "No workload is selected",
+            "The report will have no workload CPU, memory, restarts or events. Choose the workloads under test.",
         ));
     } else {
         out.push(finding(
             g,
             Level::Ok,
-            format!("Watching {}", namespaces.iter().cloned().collect::<Vec<_>>().join(", ")),
+            format!(
+                "Watching {}",
+                workloads.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+            ),
             "",
         ));
     }
@@ -1146,6 +1815,78 @@ export default function () {
         );
         assert!(warnings.contains(&"A workload has no CPU request"));
         assert!(warnings.contains(&"A workload runs a single pod"));
+    }
+
+    #[test]
+    fn ingress_routing_does_not_change_when_the_longer_match_has_no_pods() {
+        let mut cluster = shop(None, "True");
+        cluster.pods.retain(|pod| util::name(pod).starts_with("cart"));
+        let (_, _, routes, _) = focus_workloads(&cluster, &trial().requests);
+        assert_eq!(routes[1].service, "checkout");
+        assert_eq!(routes[1].ready, 0);
+        assert!(routes[1].workloads.is_empty());
+    }
+
+    #[test]
+    fn overlapping_istio_routes_show_both_workloads_including_scaled_to_zero() {
+        let mut cluster = shop(None, "True");
+        let gateway_selector = json!({"app": "proxy"});
+        cluster.istio_gateways = vec![object(json!({
+            "metadata": {"namespace": "infra", "name": "edge"},
+            "spec": {"selector": gateway_selector, "servers": [{"hosts": ["shop.example.com"], "port": {"protocol": "HTTP"}}]}
+        }))];
+        cluster.ingresses = vec![object(json!({
+            "metadata": {"namespace": "infra", "name": "public"},
+            "spec": {"rules": [{"host": "shop.example.com", "http": {"paths": [{
+                "path": "/*", "pathType": "ImplementationSpecific", "backend": {"service": {"name": "proxy"}}
+            }]}}]}
+        }))];
+        cluster.services.push(object(json!({
+            "metadata": {"namespace": "infra", "name": "proxy"},
+            "spec": {"selector": gateway_selector}
+        })));
+        cluster.pods.retain(|pod| util::name(pod).starts_with("cart"));
+        cluster.workload_specs.push(object(json!({
+            "metadata": {"namespace": "shop", "name": "checkout-web"},
+            "spec": {"replicas": 0, "template": {"metadata": {"labels": {"app": "checkout"}},
+                "spec": {"containers": [{"resources": {"requests": {"cpu": "200m"}}}]}}}
+        })));
+        cluster.virtual_services = ["cart", "checkout", "unrelated"].map(|name| {
+            object(json!({
+                "metadata": {"namespace": "shop", "name": name},
+                "spec": {"hosts": ["shop.example.com"],
+                    "gateways": [if name == "unrelated" {"infra/other"} else {"infra/edge"}],
+                    "http": [
+                        {"match": [{"uri": {"prefix": "/"}}], "route": [{"destination": {"host": name}}]},
+                        {"match": [{"uri": {"exact": "/api/checkout"}}], "route": [{"destination": {"host": "wrong"}}]}
+                    ]}
+            }))
+        }).to_vec();
+        let smoke = Smoke {
+            requests: vec![trial().requests[1].clone()],
+            ..Default::default()
+        };
+        let (focus, chains, routes, missing) = focus_workloads(&cluster, &smoke.requests);
+        assert_eq!(
+            routes.iter().map(|r| r.service.as_str()).collect::<Vec<_>>(),
+            ["cart", "checkout"]
+        );
+        assert!(routes.iter().all(|r| r.ambiguous));
+        assert!(missing.is_empty());
+        assert_eq!(
+            chains[1].hops.iter().map(|hop| hop.kind).collect::<Vec<_>>(),
+            ["Ingress", "Istio Gateway", "Istio VS", "Service", "Workload"]
+        );
+        assert_eq!(focus[1].name, "checkout-web");
+        assert_eq!(focus[1].pods, 0);
+        assert_eq!(focus[1].cpu_request, "200m");
+        let (findings, _) = super::cluster(&cluster, None, Some(&smoke));
+        assert!(titles(&findings, Level::Block).is_empty());
+        assert!(
+            titles(&findings, Level::Warn)
+                .iter()
+                .any(|title| title.contains("possible route"))
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::time::Duration;
 use kube::api::{DynamicObject, ListParams};
 use serde::{Deserialize, Serialize};
 
+use super::scaling::Hpa;
 use crate::k8s::conn::{Connection, Usage, node_usage, pod_usage};
 use crate::k8s::util;
 
@@ -21,12 +22,34 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 /// How many events a report keeps.
 const MAX_EVENTS: usize = 200;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkloadRef {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl WorkloadRef {
+    pub fn new(namespace: &str, name: &str) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkloadRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.name)
+    }
+}
+
 /// One reading of a workload. `cpu` (millicores) and `memory` (bytes) are averages per pod.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkloadSample {
     pub t: f64,
     pub replicas: usize,
+    pub ready: Option<usize>,
     pub cpu: Option<f64>,
     pub memory: Option<f64>,
 }
@@ -44,6 +67,11 @@ pub struct Workload {
     pub memory_limit: f64,
     pub restarts: i64,
     pub samples: Vec<WorkloadSample>,
+    pub autoscalers: Vec<Hpa>,
+    /// None in older reports and when the HPA API could not be read.
+    pub hpa_read: Option<bool>,
+    /// Creation times of distinct pod UIDs seen by the recorder.
+    pub pod_creations: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -76,9 +104,11 @@ pub struct Event {
 #[derive(Default)]
 pub struct Reading {
     pub pods: Vec<DynamicObject>,
+    pod_namespaces: BTreeSet<String>,
     /// Usage by `(namespace, pod)`; `None` when metrics-server did not answer.
     pub pod_usage: Option<BTreeMap<(String, String), Usage>>,
     pub autoscalers: Vec<DynamicObject>,
+    hpa_namespaces: BTreeSet<String>,
     pub warnings: Vec<DynamicObject>,
     pub nodes: Vec<DynamicObject>,
     pub node_usage: Option<BTreeMap<String, Usage>>,
@@ -89,6 +119,7 @@ pub struct Recording {
     /// Unix milliseconds that times are counted from.
     origin: i64,
     workloads: BTreeMap<(String, String), Workload>,
+    scope: Option<BTreeSet<WorkloadRef>>,
     nodes: BTreeMap<String, Node>,
     pub generator: Vec<GeneratorSample>,
     pub events: Vec<Event>,
@@ -99,6 +130,7 @@ pub struct Recording {
     replicas: BTreeMap<(String, String), usize>,
     desired: BTreeMap<(String, String), i64>,
     seen_warnings: BTreeSet<String>,
+    seen_pods: BTreeSet<String>,
     readings: usize,
 }
 
@@ -108,6 +140,22 @@ impl Recording {
             origin: origin_ms,
             ..Default::default()
         }
+    }
+
+    pub fn focused(origin_ms: i64, selection: &[WorkloadRef]) -> Self {
+        let mut recording = Self::new(origin_ms);
+        recording.scope = Some(selection.iter().cloned().collect());
+        for workload in selection {
+            recording.workloads.insert(
+                (workload.namespace.clone(), workload.name.clone()),
+                Workload {
+                    namespace: workload.namespace.clone(),
+                    name: workload.name.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        recording
     }
 
     pub fn workloads(&self) -> Vec<Workload> {
@@ -122,8 +170,19 @@ impl Recording {
     pub fn rebase(&mut self, origin_ms: i64) {
         let shift = (self.origin - origin_ms) as f64 / 1000.0;
         self.origin = origin_ms;
-        for sample in self.workloads.values_mut().flat_map(|w| &mut w.samples) {
-            sample.t += shift;
+        for workload in self.workloads.values_mut() {
+            for sample in &mut workload.samples {
+                sample.t += shift;
+            }
+            for time in workload.pod_creations.iter_mut().flatten() {
+                *time += shift;
+            }
+            for sample in workload.autoscalers.iter_mut().flat_map(|hpa| &mut hpa.samples) {
+                sample.t += shift;
+                if let Some(time) = &mut sample.last_scale_at {
+                    *time += shift;
+                }
+            }
         }
         self.generator.iter_mut().for_each(|s| s.t += shift);
         self.events.iter_mut().for_each(|e| e.t += shift);
@@ -142,16 +201,34 @@ impl Recording {
         self.readings += 1;
 
         let mut groups: BTreeMap<(String, String), Vec<&DynamicObject>> = BTreeMap::new();
+        let mut pod_names = BTreeSet::new();
+        let mut owners = BTreeSet::new();
+        let mut nodes = BTreeSet::new();
         for pod in &reading.pods {
+            let ns = util::namespace(pod);
+            let workload = workload_of(pod);
+            if self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.contains(&WorkloadRef::new(ns, &workload)))
+            {
+                continue;
+            }
+            pod_names.insert((ns, util::name(pod)));
+            owners.extend(
+                pod.metadata
+                    .owner_references
+                    .iter()
+                    .flatten()
+                    .map(|owner| (ns, owner.kind.as_str(), owner.name.as_str())),
+            );
+            nodes.insert(util::str_at(pod, "/spec/nodeName"));
             let phase = util::str_at(pod, "/status/phase");
             // Finished jobs hold no CPU and are not part of what is under load.
             if phase == "Succeeded" || phase == "Failed" {
                 continue;
             }
-            groups
-                .entry((util::namespace(pod).to_string(), workload_of(pod)))
-                .or_default()
-                .push(pod);
+            groups.entry((ns.to_string(), workload)).or_default().push(pod);
         }
         for (key, pods) in &groups {
             let used: Vec<Usage> = pods
@@ -170,6 +247,7 @@ impl Recording {
             let sample = WorkloadSample {
                 t,
                 replicas: pods.len(),
+                ready: Some(pods.iter().filter(|pod| super::preflight::pod_ready(pod)).count()),
                 cpu: average(|u| u.cpu),
                 memory: average(|u| u.memory),
             };
@@ -183,6 +261,15 @@ impl Recording {
             workload.cpu_limit = util::pod_resource(pod, "limits", "cpu");
             workload.memory_request = util::pod_resource(pod, "requests", "memory");
             workload.memory_limit = util::pod_resource(pod, "limits", "memory");
+            let creation_times = workload.pod_creations.get_or_insert_default();
+            for pod in pods {
+                if let (Some(uid), Some(created)) = (&pod.metadata.uid, &pod.metadata.creation_timestamp)
+                    && self.seen_pods.insert(uid.clone())
+                    && created.0.as_millisecond() <= now_ms
+                {
+                    creation_times.push((created.0.as_millisecond() - self.origin) as f64 / 1000.0);
+                }
+            }
             for container in util::arr_at(pod, "/spec/containers") {
                 let image = util::vstr(container, "/image").to_string();
                 if !image.is_empty() && !workload.images.contains(&image) {
@@ -196,9 +283,60 @@ impl Recording {
             }
         }
         self.restarts(t, first, &groups);
+        let mut scaled_down = Vec::new();
+        if let Some(scope) = &self.scope {
+            for workload in scope {
+                let key = (workload.namespace.clone(), workload.name.clone());
+                if !groups.contains_key(&key) && reading.pod_namespaces.contains(&workload.namespace) {
+                    if let Some(record) = self.workloads.get_mut(&key) {
+                        record.pod_creations.get_or_insert_default();
+                        record.samples.push(WorkloadSample {
+                            t,
+                            ready: Some(0),
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(before) = self.replicas.insert(key, 0).filter(|&n| n > 0) {
+                        scaled_down.push(format!("{workload}: {before} to 0 pods"));
+                    }
+                }
+            }
+        }
 
+        for message in scaled_down {
+            self.event(t, message);
+        }
+        for workload in self.workloads.values_mut() {
+            if reading.hpa_namespaces.contains(&workload.namespace) {
+                workload.hpa_read = Some(true);
+            }
+        }
+        let mut autoscalers = BTreeSet::new();
         for scaler in &reading.autoscalers {
-            let key = (util::namespace(scaler).to_string(), util::name(scaler).to_string());
+            let ns = util::namespace(scaler);
+            let target = util::str_at(scaler, "/spec/scaleTargetRef/name");
+            if self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| !scope.contains(&WorkloadRef::new(ns, target)))
+            {
+                continue;
+            }
+            if let Some(workload) = self.workloads.get_mut(&(ns.to_string(), target.to_string())) {
+                workload.hpa_read = Some(true);
+                let name = util::name(scaler);
+                let index = workload
+                    .autoscalers
+                    .iter()
+                    .position(|hpa| hpa.name == name)
+                    .unwrap_or_else(|| {
+                        workload.autoscalers.push(Hpa::default());
+                        workload.autoscalers.len() - 1
+                    });
+                workload.autoscalers[index].record(scaler, t, self.origin);
+            }
+            autoscalers.insert((ns, util::name(scaler)));
+            let key = (ns.to_string(), util::name(scaler).to_string());
             let Some(desired) = util::i64_at(scaler, "/status/desiredReplicas") else {
                 continue;
             };
@@ -216,6 +354,21 @@ impl Recording {
             // The same event repeating keeps its object and raises its count.
             let reason = util::str_at(warning, "/reason");
             let object = util::str_at(warning, "/involvedObject/name");
+            let kind = util::str_at(warning, "/involvedObject/kind");
+            let namespace = util::namespace(warning);
+            if let Some(scope) = &self.scope {
+                let related = match kind {
+                    "Pod" => pod_names.contains(&(namespace, object)),
+                    "HorizontalPodAutoscaler" => autoscalers.contains(&(namespace, object)),
+                    "Deployment" | "StatefulSet" | "DaemonSet" | "Job" => {
+                        scope.contains(&WorkloadRef::new(namespace, object))
+                    }
+                    _ => owners.contains(&(namespace, kind, object)),
+                };
+                if !related {
+                    continue;
+                }
+            }
             let key = format!("{}/{reason}/{object}", util::namespace(warning));
             let last = [
                 util::str_at(warning, "/lastTimestamp"),
@@ -235,6 +388,9 @@ impl Recording {
         }
         for node in &reading.nodes {
             let name = util::name(node).to_string();
+            if self.scope.is_some() && !nodes.contains(name.as_str()) {
+                continue;
+            }
             let entry = self.nodes.entry(name.clone()).or_insert_with(|| Node {
                 name: name.clone(),
                 ..Default::default()
@@ -302,7 +458,7 @@ fn max(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 }
 
 /// The Deployment, StatefulSet and so on that a pod belongs to, or the pod itself.
-fn workload_of(pod: &DynamicObject) -> String {
+pub(crate) fn workload_of(pod: &DynamicObject) -> String {
     let Some((kind, name)) = util::controlled_by(pod) else {
         return util::name(pod).to_string();
     };
@@ -345,7 +501,10 @@ async fn read(conn: &Connection, namespaces: &[String]) -> (Reading, Vec<String>
             list(conn, "Event", ns, &warnings),
         );
         match pods {
-            Ok(pods) => reading.pods.extend(pods),
+            Ok(pods) => {
+                reading.pod_namespaces.insert(namespace.clone());
+                reading.pods.extend(pods);
+            }
             Err(err) => gaps.push(err),
         }
         match usage {
@@ -360,7 +519,10 @@ async fn read(conn: &Connection, namespaces: &[String]) -> (Reading, Vec<String>
             Err(err) => gaps.push(err),
         }
         match scalers {
-            Ok(items) => reading.autoscalers.extend(items),
+            Ok(items) => {
+                reading.hpa_namespaces.insert(namespace.clone());
+                reading.autoscalers.extend(items);
+            }
             Err(err) => gaps.push(err),
         }
         match events {
@@ -492,6 +654,32 @@ mod tests {
             )])),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn selected_workload_excludes_neighbors_in_the_same_namespace() {
+        let mut neighbor = pod("pay-admin-1", 1);
+        neighbor.metadata.owner_references.as_mut().unwrap()[0].name = "pay-admin-abc".into();
+        let mut snapshot = reading(vec![pod("pay-1", 0), neighbor], 100.0, 1);
+        snapshot.pod_namespaces.insert("shop".into());
+        let warning = |name| {
+            object(json!({
+                "metadata": {"name": name, "namespace":"shop"},
+                "lastTimestamp": "1970-01-01T00:00:01Z",
+                "reason": "Unhealthy",
+                "involvedObject":{"kind":"Pod", "name":name}
+            }))
+        };
+        snapshot.warnings = vec![warning("pay-1"), warning("pay-admin-1")];
+        let mut recording = Recording::focused(0, &[WorkloadRef::new("shop", "pay")]);
+        recording.add(1000, &snapshot);
+        assert_eq!(recording.workloads().len(), 1);
+        assert_eq!(recording.workloads()[0].samples[0].replicas, 1);
+        assert_eq!(recording.events.len(), 1);
+        assert!(recording.events[0].text.contains("shop/pay-1"));
+        snapshot.pods.remove(0);
+        recording.add(2000, &snapshot);
+        assert_eq!(recording.workloads()[0].samples[1].replicas, 0);
     }
 
     #[test]

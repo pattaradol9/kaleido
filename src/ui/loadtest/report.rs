@@ -261,6 +261,14 @@ fn body(ui: &mut egui::Ui, report: &mut Report, p: &Palette) -> bool {
                 format!("{} requests", figure(t.requests as f64)),
                 p.accent,
             ),
+            (
+                "Iterations",
+                t.iterations.map_or("—".into(), |count| figure(count as f64)),
+                t.iterations_per_second.map_or("rate unavailable".into(), |rate| {
+                    format!("{} TPS · iterations/s", figure(rate))
+                }),
+                p.accent,
+            ),
             last,
         ],
         p,
@@ -274,8 +282,16 @@ fn body(ui: &mut egui::Ui, report: &mut Report, p: &Palette) -> bool {
                 kit::kv(ui, "Target", report.targets.join(", "), p);
             }
             kit::kv(ui, "Cluster", report.context.clone(), p);
-            if !report.namespaces.is_empty() {
-                kit::kv(ui, "Watched", report.namespaces.join(", "), p);
+            if let Some(workloads) = &report.selected_workloads {
+                let names = workloads.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                kit::kv(
+                    ui,
+                    "Recorded workloads",
+                    if names.is_empty() { "None".into() } else { names },
+                    p,
+                );
+            } else if !report.namespaces.is_empty() {
+                kit::kv(ui, "Recorded namespaces", report.namespaces.join(", "), p);
             }
             let script = match report.script_version {
                 0 => report.script.clone(),

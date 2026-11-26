@@ -28,6 +28,20 @@ their defaults), the names it asks of `k6/secrets`, protocols, hosts, downloaded
 `k6/x/…` extensions (not supported), secrets written into the file and whether it sends requests
 that change data. These are text rules: a computed name is reported, not guessed.
 
+**Analyze** resolves targets from k6 HTTP and WebSocket calls, including common batch forms,
+simple variables, and local imports. It reads configuration without running the script. When an
+expression cannot be resolved, the page shows its source location.
+
+The traffic pipeline follows matching Ingress, Gateway API and Istio routes to Kubernetes
+Services and their workloads. Workloads with zero replicas can be identified from their pod
+templates. When multiple routes are possible, the page shows the candidates and leaves those
+workloads available for manual selection. Workload suggestions based on names also require a
+manual selection.
+
+Choose individual workloads under **Workloads to record** or click their boxes in the traffic
+pipeline. The report includes their pods, autoscalers and related events. Selections are saved
+per script and cluster.
+
 Secrets for `k6/secrets` are given to k6 in a file only you can read. k6 gets the values typed on
 the page plus what it needs to run (`PATH`, `HOME`, proxy and certificate settings, `K6_*`); the
 rest of this computer's environment is not passed to the script.
@@ -65,7 +79,7 @@ report will have. Nothing changes the cluster.
 | Script | secrets written in the file, thresholds (including one on errors), `check()`, `sleep()`, URLs with changing values and no `name`, virtual users against arrival rate, TLS verification |
 | Cluster | production-looking context, URLs that match no route, services with no ready pod, ingress-nginx rate and connection limits against the estimated load, workloads without CPU requests or autoscalers, single pods, autoscalers at maximum, nearly full quotas |
 | This computer | open-file limit, free memory against the number of VUs |
-| Data | watched namespaces, metrics-server |
+| Data | selected workloads, metrics-server |
 
 ## Run
 
@@ -73,15 +87,36 @@ Available once the present version has passed with the present values. Kaleido r
 for the chosen time, runs k6, records again, and opens the report. You can stop it; a second press
 kills k6 without waiting for requests in flight.
 
+The traffic pipeline shows shared hops once and branches where routes diverge. During load,
+new HTTP samples from k6 release particles along the connections between boxes. For overlapping
+Istio routes, Kaleido reads the gateway replicas' active Envoy route order through Kubernetes
+pod port-forwarding. A single destination agreed by the replicas lets particles follow the
+matching branch. When the route is uncertain or the proxy configuration is unavailable, particles
+go only as far as the shared path. Request counts and failures cover the last six seconds.
+
+DNS, TCP and TLS failures and HTTP responses that k6 marks as failed are shown on the Endpoint
+box. Kubernetes readiness problems are shown on the affected Service or Workload. An HTTP error
+response alone leaves the responding cluster hop unverified.
+
 ## The report
 
-Result and thresholds, p50/p95/p99, failures, requests per second, the load before p95 stayed over
+Result and thresholds, p50/p95/p99, failures, completed k6 iterations, HTTP requests, the load before p95 stayed over
 a `p(95)<N` threshold, time per request phase, endpoints, CPU and memory per workload (average per
 pod), restarts, autoscaling and warning events, node peaks, and this computer's CPU and memory.
 Notes typed on a report are saved with it.
 
 Reports are kept in `loadtests/` in Kaleido's settings folder and listed under **Reports**.
-**Export HTML** is optional and writes one self-contained file.
+**Export HTML** writes one self-contained file. Use **Rate unit** to view iterations and requests
+per second, minute or hour. TPS treats one completed k6 iteration as one transaction. Reports
+saved before Kaleido collected the k6 iteration counter may lack that total and rate.
+
+The HTML workload card aligns the Pods, CPU and Memory charts on the same time axis. For workloads
+with an HPA, it shows desired replicas alongside observed and ready Pods. The scale-up table uses
+the controller's latest scale timestamp when it falls between the samples that detected the change.
+The table also shows the first samples that reached the desired Pod count and Ready count.
+New Pod counts use the creation timestamps of distinct Pods seen by the recorder, including any
+replacements. The report can suggest tuning when this run shows a blocked metric, replica limit,
+or readiness delay. Earlier exports without HPA samples show their observed Pod counts.
 
 ## Privacy
 

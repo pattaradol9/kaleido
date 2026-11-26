@@ -5,16 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Load test report</title>
 <style>
-:root{--page:#f4f4f7;--card:#fff;--ink:#191919;--muted:#62656f;--grid:#e7e7ec;--axis:#c2c2c8;--border:#e1e2e8;--accent:#5b5ff0;--s1:#257de0;--s2:#f47230;--s3:#00b894;--crit:#dc3c3d;--goodink:#006c10;--critink:#b42324;--band:rgba(91,95,240,.055);--soft:#f6f6f9}
-:root[data-theme="dark"]{--page:#0b0b0d;--card:#191919;--ink:#efefef;--muted:#9c9ea8;--grid:#2c2d33;--axis:#474850;--border:#2c2d34;--accent:#7178f8;--s1:#338ced;--s2:#e76624;--s3:#00a888;--goodink:#53c556;--critink:#ff8586;--band:rgba(113,120,248,.09);--soft:#202127}
+:root{color-scheme:light;--page:#f4f5f9;--card:#fff;--ink:#1c2030;--muted:#5d6377;--grid:#e7e9f2;--axis:#c5c9da;--border:#dce0eb;--accent:#474ec0;--s1:#5258dc;--s2:#a95420;--s3:#117667;--crit:#c63b4a;--goodink:#127052;--critink:#a92d3b;--band:rgba(82,88,220,.063);--soft:#f6f7fc}
+:root[data-theme="dark"]{color-scheme:dark;--page:#111218;--card:#181a23;--ink:#f1f2fa;--muted:#a9aec2;--grid:#2d3041;--axis:#474c64;--border:#333649;--accent:#a9adff;--s1:#8e94ff;--s2:#f2a568;--s3:#4aceb1;--crit:#ff7081;--goodink:#62d8a4;--critink:#ff8996;--band:rgba(127,130,248,.10);--soft:#202330}
 *{box-sizing:border-box}
 body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1120px;margin:0 auto;padding:20px 16px 48px}
-.toolbar{display:flex;justify-content:flex-end;margin-bottom:10px}
-button{font:inherit;font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--border);border-radius:6px;padding:4px 12px;cursor:pointer}
-section{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px 20px;margin-bottom:14px}
-h1{font-size:22px;margin:0;overflow-wrap:anywhere}
-h2{font-size:15px;margin:0 0 12px}
+main{max-width:1240px;margin:0 auto;padding:26px clamp(14px,3vw,38px) 48px}
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700}
+.brand svg{width:24px;height:24px;color:var(--accent)}
+.brand span{font-weight:500;color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;gap:10px 18px;margin:0 0 16px;font-size:13px}
+nav a{color:var(--accent);text-decoration:none}nav a:hover{text-decoration:underline}
+.controls,.section-head{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap}
+.section-head{margin-bottom:10px}.section-head h2{margin:0}
+.control{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}
+button,select{font:inherit;font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--border);border-radius:6px;padding:4px 12px;cursor:pointer}
+section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:clamp(14px,2vw,23px);margin-bottom:16px;scroll-margin-top:12px}
+h1{font-size:clamp(22px,3vw,34px);line-height:1.2;letter-spacing:-.025em;margin:0;overflow-wrap:anywhere}
+h2{font-size:18px;margin:0 0 12px}
 h3{font-size:13px;margin:0;font-weight:600;overflow-wrap:anywhere}
 .sub{color:var(--muted);font-size:13px;font-weight:400}
 .head{display:flex;gap:16px;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}
@@ -23,10 +31,10 @@ h3{font-size:13px;margin:0;font-weight:600;overflow-wrap:anywhere}
 .badge.failed,.badge.error{border-color:var(--crit);color:var(--critink)}
 .meta{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 16px;margin:14px 0;overflow-wrap:anywhere}
 .meta span{display:block;color:var(--muted);font-size:12px}
-.tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:4px 0 16px}
-.tile{background:var(--soft);border-radius:8px;padding:10px 12px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,148px),1fr));gap:10px;margin:8px 0 18px}
+.tile{background:var(--soft);border:1px solid var(--grid);border-radius:9px;padding:11px 13px;min-width:0}.tile.primary{border-color:var(--accent)}
 .tile span,.tile small{display:block;color:var(--muted);font-size:12px}
-.tile b{font-size:25px;font-weight:650;line-height:1.3}
+.tile b{font-size:25px;font-weight:650;line-height:1.35;font-variant-numeric:tabular-nums}.tile .unit{font-size:12px;font-weight:600;color:var(--muted)}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;color:var(--muted);font-weight:500;font-size:12px;border-bottom:1px solid var(--axis);padding:5px 8px}
 td{border-bottom:1px solid var(--grid);padding:6px 8px;vertical-align:top;overflow-wrap:anywhere}
@@ -36,43 +44,62 @@ td{border-bottom:1px solid var(--grid);padding:6px 8px;vertical-align:top;overfl
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 22px}
 .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 18px}
 .chart{min-width:0}
+.workload{border:1px solid var(--border);border-radius:9px;padding:14px;margin-top:12px}
+.workload h3{font-size:16px}.workload .meta{margin:9px 0 12px}
+.workload-grid{--plot-height:140px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.chart-heading{display:flex;flex-direction:column;gap:3px}
+.workload-grid .chart-heading{height:48px}
+.workload-grid svg,.plot-empty{height:var(--plot-height)}
+.plot-empty{display:grid;place-items:center;color:var(--muted);background:var(--soft);font-size:12px;border-radius:6px}
+.scaling{border-top:1px solid var(--grid);margin-top:16px;padding-top:14px}
+.scaling h4{margin:12px 0 5px;font-size:13px}
+.scaling p{margin:6px 0}
+.scaling ul{margin:6px 0;padding-left:20px}
+.scaling li+li{margin-top:5px}
+details{margin:10px 0 0;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+summary{cursor:pointer}.thresholds{border-top:1px solid var(--border);padding-top:10px}.thresholds summary{color:var(--ink);font-weight:600}.thresholds[open] summary{margin-bottom:8px}
 svg{display:block;width:100%;overflow:visible}
 svg text{font:11px system-ui,sans-serif;fill:var(--muted);font-variant-numeric:tabular-nums}
-.legend{display:flex;gap:14px;font-size:12px;color:var(--muted);margin:2px 0}
+.legend{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--muted);margin:2px 0}
 .legend i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
 .bar{height:10px;border-radius:0 4px 4px 0;background:var(--s1);min-width:2px;margin-top:5px}
 #tip{position:fixed;pointer-events:none;background:var(--card);border:1px solid var(--axis);border-radius:7px;padding:6px 10px;font-size:12px;display:none;white-space:nowrap}
 .text{white-space:pre-wrap;overflow-wrap:anywhere}
 .foot{color:var(--muted);font-size:12px}
-@media (max-width:820px){.meta,.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.grid2,.grid3{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:820px){.meta{grid-template-columns:repeat(2,minmax(0,1fr))}.grid2,.grid3,.workload-grid{grid-template-columns:minmax(0,1fr)}}
 @media print{body{background:#fff}.toolbar{display:none}section{break-inside:avoid}}
 </style>
 </head>
 <body>
 <main>
-  <div class="toolbar"><button id="theme">Light / dark</button></div>
-  <section>
-    <div class="head"><div><h1 id="title"></h1><div class="sub">Load test report</div></div><div class="badge" id="verdict"></div></div>
+  <header class="toolbar">
+    <div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1 22 6.5v11L12 23 2 17.5v-11L12 1Zm0 0v11m10-5.5L12 12m0 0L2 6.5m10 5.5v11m0-11 10 5.5m-10-5.5L2 17.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>Kaleido <span>Load Test</span></div>
+    <button type="button" id="theme">Dark theme</button>
+  </header>
+  <nav aria-label="Report sections"><a href="#overview">Overview</a><a href="#workloadBox" id="workloadLink">Workloads</a><a href="#k6Box" id="metricsLink">Timeline</a><a href="#endpointBox" id="endpointLink">Endpoints</a></nav>
+  <section id="overview">
+    <div class="head"><h1 id="title"></h1><div class="badge" id="verdict"></div></div>
     <div class="meta" id="meta"></div>
+    <div class="section-head"><h2>Run summary</h2><div class="control"><label for="rateUnit">Rate unit</label><select id="rateUnit"><option value="1">Per second</option><option value="60">Per minute</option><option value="3600">Per hour</option></select></div></div>
     <div class="tiles" id="tiles"></div>
-    <div class="scroll"><table id="thresholds"></table></div>
-    <p class="text" id="message"></p>
+    <div class="sub" id="estimateNote"></div>
+    <details class="thresholds" id="thresholdBox"><summary id="thresholdSummary">Thresholds</summary><div class="scroll"><table id="thresholds"></table></div></details>
+    <div class="text" id="message"></div>
+  </section>
+  <section id="workloadBox">
+    <div class="section-head"><h2>Recorded workloads</h2><span class="sub" id="workloadScope"></span></div>
+    <div id="workloadCharts"></div>
   </section>
   <section id="notesBox"><h2>Notes</h2><div class="text" id="notes"></div></section>
   <section id="k6Box">
     <h2>Load over time <span class="sub">Shaded: while k6 was running</span></h2>
     <div class="grid2">
       <div class="chart" style="grid-column:1/-1" id="cLatency"></div>
-      <div class="chart" id="cRps"></div><div class="chart" id="cVus"></div>
+      <div class="chart" id="cIterations"></div><div class="chart" id="cRps"></div><div class="chart" id="cVus"></div>
       <div class="chart" id="cErr"></div><div id="phases"></div>
     </div>
   </section>
   <section id="endpointBox"><h2>Endpoints</h2><div class="scroll"><table id="endpoints"></table></div></section>
-  <section id="workloadBox">
-    <h2>Workloads <span class="sub">Average per pod</span></h2>
-    <div class="grid2" id="workloadCharts"></div>
-    <div class="scroll" style="margin-top:16px"><table id="workloads"></table></div>
-  </section>
   <section id="eventBox"><h2>Events during the run</h2><div class="scroll"><table id="events"></table></div></section>
   <section id="machineBox">
     <h2>Nodes and load generator</h2>
@@ -97,17 +124,43 @@ document.title = 'Load test: ' + D.script;
 $('#title').textContent = D.script;
 $('#verdict').textContent = D.verdict_label;
 $('#verdict').classList.add(D.verdict);
-$('#meta').innerHTML = [['Started', D.when], ['Target', D.targets.join(', ') || '—'], ['Cluster', D.context], ['Watched namespaces', D.namespaces.join(', ') || '—'],
-  ['Load duration', clock(D.duration_secs)], ['k6', D.k6_version], ['Virtual users (peak)', T.max_vus], ['Tester', D.tester || '—']]
+const selected = D.selected_workloads;
+const workloadKeys = selected == null ? null : new Set(selected.map(w => w.namespace + '/' + w.name));
+const workloads = workloadKeys == null ? D.workloads : D.workloads.filter(w => workloadKeys.has(w.namespace + '/' + w.name));
+const count = value => value == null ? '—' : new Intl.NumberFormat('en-US').format(value);
+const rawRate = value => value == null ? '—' : new Intl.NumberFormat('en-US', {maximumFractionDigits:3}).format(value);
+const interval = () => Number($('#rateUnit').value);
+const period = () => ({1:'s',60:'min',3600:'h'})[interval()];
+const rate = value => value == null ? '—' : rawRate(value * interval());
+$('#meta').innerHTML = [['Started', D.when], ['Target', D.targets.join(', ') || '—'], ['Cluster', D.context],
+  ['Load duration', clock(D.duration_secs)], ['k6', D.k6_version], ['Peak virtual users', T.max_vus], ['Tester', D.tester || '—']]
   .map(([k, v]) => `<div><span>${k}</span>${esc(v)}</div>`).join('');
-$('#tiles').innerHTML = [
-  ['p95 response time', num(T.p95, ' ms'), 'p50 ' + num(T.p50, ' ms')],
-  ['p99 response time', num(T.p99, ' ms'), ''],
-  ['Failed requests', num(T.errors, ' %'), T.checks_passed + T.checks_failed ? `${T.checks_failed} failed checks` : ''],
-  ['Throughput', num(T.rps, '/s'), num(T.requests) + ' requests'],
-  D.knee ? ['Within the p95 limit', '≈ ' + num(D.knee.rps_within, '/s'), `over ${num(D.knee.limit_ms)} ms from ~${num(D.knee.vus)} VUs (${clock(D.knee.t)})`]
-         : ['Dropped iterations', num(T.dropped), T.dropped ? 'k6 could not keep up' : '']
-].map(([a, b, c]) => `<div class="tile"><span>${a}</span><b>${b}</b><small>${c}</small></div>`).join('');
+
+function drawTiles() {
+  const iterationUnit = interval() === 1 ? 'TPS' : 'iter/' + period();
+  const estimate = T.iterations == null ? D.iteration_estimate : null;
+  const iterationCount = T.iterations ?? estimate?.count;
+  const iterationRate = T.iterations_per_second ?? (estimate && D.duration_secs > 0 ? estimate.count / D.duration_secs : null);
+  const data = [
+    [estimate ? 'Estimated iterations' : 'Completed iterations', count(iterationCount), '',
+      estimate ? 'From GET / · k6 counter unavailable' : T.iterations == null ? 'Iteration counter unavailable' : count(T.dropped) + ' dropped', true],
+    [estimate ? 'Estimated iteration rate' : 'Iteration rate', rate(iterationRate), iterationRate == null ? '' : iterationUnit,
+      interval() === 1 ? 'One k6 iteration counts as one transaction' : 'Iterations per ' + ({60:'minute',3600:'hour'})[interval()], true],
+    ['HTTP requests', count(T.requests), '', rate(T.rps) + ' req/' + period(), false],
+    ['p95 response time', num(T.p95, ' ms'), '', 'p99 ' + num(T.p99, ' ms'), false],
+    ['Failed HTTP requests', num(T.errors, ' %'), '', '', false],
+    ['Script checks', count((T.checks_passed || 0) + (T.checks_failed || 0)), '', count(T.checks_failed) + ' failed', false]
+  ];
+  $('#tiles').innerHTML = data.map(([title, value, unit, note, primary]) => `<div class="tile${primary ? ' primary' : ''}"><span>${title}</span><b>${value}${unit ? ' <span style="display:inline" class="unit">' + unit + '</span>' : ''}</b><small>${note}</small></div>`).join('');
+}
+drawTiles();
+if (T.iterations == null && D.iteration_estimate) {
+  $('#estimateNote').textContent = 'This script makes one GET / per iteration. The historical export contains that request count and duration. It does not contain the k6 iteration counter.';
+}
+const failedThresholds = D.thresholds.filter(t => !t.passed).length;
+hide('#thresholdBox', !D.thresholds.length);
+$('#thresholdSummary').textContent = 'Thresholds · ' + (D.thresholds.length - failedThresholds) + ' passed · ' + failedThresholds + ' failed';
+$('#thresholdBox').open = failedThresholds > 0;
 $('#thresholds').innerHTML = D.thresholds.length ? row(['Metric', 'Threshold', ['Measured'], 'Result'], 'th') + D.thresholds.map(t =>
   row([esc(t.metric), esc(t.expression), [esc(t.actual)], t.passed ? '<span class="ok">✓ Passed</span>' : '<span class="bad">✕ Failed</span>'])).join('') : '';
 $('#message').textContent = D.message;
@@ -115,14 +168,22 @@ hide('#message', !D.message);
 $('#notes').textContent = D.notes;
 hide('#notesBox', !D.notes);
 
-const allT = [...D.points.map(p => p.t), ...D.generator.map(g => g.t), ...D.workloads.flatMap(w => w.samples.map(s => s.t))];
-const t0 = Math.min(0, ...allT), t1 = Math.max(D.duration_secs, 1, ...allT);
+let t0 = 0, t1 = Math.max(D.duration_secs, 1);
+for (const samples of [D.points, D.generator, ...workloads.flatMap(w => [w.samples, ...(w.autoscalers ?? []).map(hpa => hpa.samples)])]) {
+  for (const {t} of samples) { t0 = Math.min(t0,t); t1 = Math.max(t1,t); }
+}
 const tip = $('#tip');
-const nice = m => { if (!(m > 0)) return 1; const p = 10 ** Math.floor(Math.log10(m)); return [1, 2, 2.5, 5, 10].map(f => f * p).find(v => v >= m * 1.05); };
+const nice = m => { if (!(m > 0)) return 1; const headroom=m*1.05, p=10 ** Math.floor(Math.log10(headroom)); return [1,2,2.5,5,10].map(f => f*p).find(v => v >= headroom) ?? 10*p; };
+const WORKLOAD_PLOT_HEIGHT = 140;
+function chartHeading(title, series) {
+  const legend = series.length > 1 ? '<div class="legend">' + series.map(s =>
+    `<span><i style="background:${s.color}"></i>${s.name}</span>`).join('') + '</div>' : '';
+  return `<div class="chart-heading"><h3>${esc(title)}</h3>${legend}</div>`;
+}
 function chart(el, title, unit, series, opts = {}) {
   const W = Math.max(240, el.clientWidth), H = opts.height || 150, L = 48, R = 10, Top = 8, B = 20;
   const values = series.flatMap(s => s.data.map(d => d[1])).filter(v => v != null);
-  const top = nice(Math.max(0, ...values, opts.limit || 0));
+  const top = nice(values.reduce((peak, value) => Math.max(peak, value), opts.limit || 0));
   const X = t => L + (t - t0) / (t1 - t0) * (W - L - R), Y = v => Top + (1 - Math.min(v, top) / top) * (H - Top - B);
   let g = `<rect x="${X(0)}" y="${Top}" width="${Math.max(0, X(D.duration_secs) - X(0))}" height="${H - Top - B}" fill="var(--band)"/>`;
   for (const f of [0, .5, 1]) g += `<line x1="${L}" x2="${W - R}" y1="${Y(top * f)}" y2="${Y(top * f)}" stroke="${f ? 'var(--grid)' : 'var(--axis)'}"/><text x="${L - 6}" y="${Y(top * f) + 4}" text-anchor="end">${num(top * f)}</text>`;
@@ -131,20 +192,33 @@ function chart(el, title, unit, series, opts = {}) {
   const step = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600].find(s => (t1 - t0) / s <= room) || (t1 - t0) / room;
   for (let i = Math.ceil(t0 / step); i <= Math.floor(t1 / step); i++) g += `<text x="${Math.min(Math.max(X(i * step), L + 14), W - R - 14)}" y="${H - 5}" text-anchor="middle">${clock(i * step)}</text>`;
   if (opts.limit) g += `<line x1="${L}" x2="${W - R}" y1="${Y(opts.limit)}" y2="${Y(opts.limit)}" stroke="var(--crit)" stroke-width="1.5" stroke-dasharray="5 4"/><text x="${L + 6}" y="${Y(opts.limit) - 5}">limit ${num(opts.limit)} ${unit}</text>`;
+  for (const marker of opts.markers ?? []) {
+    g += `<line x1="${X(marker)}" x2="${X(marker)}" y1="${Top}" y2="${H - B}" stroke="var(--s2)" stroke-dasharray="3 3"/>`;
+  }
   for (const s of series) {
-    const pts = s.data.filter(d => d[1] != null).map(d => `${X(d[0])},${Y(d[1])}`);
+    const pts = [];
+    let previous;
+    for (const [t, value] of s.data) {
+      if (value == null) continue;
+      if (s.steps && previous != null) pts.push(`${X(t)},${Y(previous)}`);
+      pts.push(`${X(t)},${Y(value)}`);
+      previous = value;
+    }
     if (pts.length === 1) g += `<circle cx="${pts[0].split(',')[0]}" cy="${pts[0].split(',')[1]}" r="4" fill="${s.color}"/>`;
-    if (pts.length > 1) g += `<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round"/>`;
+    if (pts.length > 1) g += `<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round"${s.dashed ? ' stroke-dasharray="5 3"' : ''}/>`;
   }
   g += `<line class="cross" y1="${Top}" y2="${H - B}" stroke="var(--ink)" opacity="0"/>`;
-  el.innerHTML = `<h3>${esc(title)}</h3>` + (series.length > 1 ? '<div class="legend">' + series.map(s => `<span><i style="background:${s.color}"></i>${s.name}</span>`).join('') + '</div>' : '') + `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(title)}">${g}</svg>`;
-  const svg = el.querySelector('svg'), cross = el.querySelector('.cross'), times = series[0].data.map(d => d[0]);
+  el.innerHTML = chartHeading(title, series) + `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(title)}">${g}</svg>`;
+  const svg = el.querySelector('svg'), cross = el.querySelector('.cross');
+  const times = [...new Set(series.flatMap(s => s.data.filter(([,v]) => v != null).map(([t]) => t)))].sort((a,b) => a-b);
+  const byTime = series.map(s => new Map(s.data));
   svg.onpointermove = e => {
     if (!times.length) return;
     const box = svg.getBoundingClientRect(), t = t0 + ((e.clientX - box.left) * W / box.width - L) / (W - L - R) * (t1 - t0);
     let i = 0; for (let j = 1; j < times.length; j++) if (Math.abs(times[j] - t) < Math.abs(times[i] - t)) i = j;
     cross.setAttribute('x1', X(times[i])); cross.setAttribute('x2', X(times[i])); cross.setAttribute('opacity', .35);
-    tip.innerHTML = clock(times[i]) + '<br>' + series.map(s => `${s.name} <b>${num(s.data[i]?.[1])} ${unit}</b>`).join('<br>');
+    tip.innerHTML = clock(times[i]) + '<br>' + series.map((s,j) =>
+      `${s.name} <b>${num(byTime[j].get(times[i]), ' ' + unit)}</b>`).join('<br>');
     tip.style.display = 'block'; tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px'; tip.style.top = (e.clientY + 14) + 'px';
   };
   svg.onpointerleave = () => { tip.style.display = 'none'; cross.setAttribute('opacity', 0); };
@@ -156,15 +230,30 @@ function draw() {
   const one = (name, data) => [{ name, data, color: 'var(--s1)' }];
   if (D.points.length) {
     chart($('#cLatency'), 'Response time (ms)', 'ms', [{ name: 'p50', data: series('p50'), color: 'var(--s1)' }, { name: 'p95', data: series('p95'), color: 'var(--s2)' }, { name: 'p99', data: series('p99'), color: 'var(--s3)' }], { height: 220, limit: D.knee?.limit_ms });
-    chart($('#cRps'), 'Throughput (requests/s)', 'req/s', one('req/s', series('rps')));
+    const scaled = key => series(key).map(([t, value]) => [t, value == null ? null : value * interval()]);
+    const iu = 'iter/' + period(), ru = 'req/' + period();
+    if (D.points.some(p => p.iterations_per_second != null)) {
+      chart($('#cIterations'), 'Iteration rate (' + iu + ')', iu, one('Iterations', scaled('iterations_per_second')));
+    }
+    chart($('#cRps'), 'HTTP request rate (' + ru + ')', ru, one('HTTP requests', scaled('rps')));
     chart($('#cVus'), 'Virtual users', 'VUs', one('VUs', series('vus')));
     chart($('#cErr'), 'Failed requests (%)', '%', one('failed', series('errors')));
   }
-  $('#workloadCharts').innerHTML = D.workloads.map((w, i) => `<div class="chart" id="wc${i}"></div><div class="chart" id="wm${i}"></div>`).join('');
-  D.workloads.forEach((w, i) => {
-    const name = w.namespace + '/' + w.name;
-    chart($('#wc' + i), name + ' · CPU (millicores)', 'm', one('CPU', w.samples.map(s => [s.t, s.cpu])), { height: 130, limit: w.cpu_limit || null });
-    chart($('#wm' + i), name + ' · Memory (MiB)', 'MiB', one('memory', w.samples.map(s => [s.t, mi(s.memory)])), { height: 130, limit: mi(w.memory_limit) || null });
+  workloads.forEach((w, i) => {
+    if (!w.samples.length) return;
+    const hpas = w.autoscalers ?? [];
+    const desired = hpas.length === 1 ? hpas[0].samples.filter(s => s.desired != null).map(s => [s.t, s.desired]) : [];
+    chart($('#wp' + i), 'Pods', 'pods', [
+      {name:'Observed', data:w.samples.map(s => [s.t, s.replicas]), color:'var(--s1)', steps:true},
+      ...(w.samples.some(s => s.ready != null) ? [{name:'Ready', data:w.samples.map(s => [s.t, s.ready]), color:'var(--s3)', steps:true}] : []),
+      ...(desired.length ? [{name:'HPA desired', data:desired, color:'var(--s2)', steps:true, dashed:true}] : [])
+    ], {height:WORKLOAD_PLOT_HEIGHT, markers:hpas.flatMap(h => h.analysis?.decisions.map(decision => decision.t) ?? [])});
+    if (w.samples.some(s => s.cpu != null)) {
+      chart($('#wc' + i), 'CPU per pod', 'm', one('CPU', w.samples.map(s => [s.t, s.cpu])), {height:WORKLOAD_PLOT_HEIGHT, limit:w.cpu_limit || null});
+    }
+    if (w.samples.some(s => s.memory != null)) {
+      chart($('#wm' + i), 'Memory per pod', 'MiB', one('Memory', w.samples.map(s => [s.t, mi(s.memory)])), {height:WORKLOAD_PLOT_HEIGHT, limit:mi(w.memory_limit) || null});
+    }
   });
   if (D.generator.length) {
     chart($('#cGenCpu'), 'Load generator · CPU (%)', '%', one('CPU', D.generator.map(g => [g.t, g.cpu])), { height: 130 });
@@ -173,19 +262,83 @@ function draw() {
 }
 
 hide('#k6Box', !D.points.length);
+hide('#cIterations', !D.points.some(p => p.iterations_per_second != null));
 const widest = Math.max(1e-9, ...D.phases.map(p => p.avg));
 $('#phases').innerHTML = D.phases.length ? '<h3>Average time per request phase (ms)</h3><table>' + D.phases.map(p => `<tr><td style="width:42%">${esc(p.name)}</td><td><div class="bar" style="width:${p.avg / widest * 100}%"></div></td><td class="num">${num(p.avg)}</td></tr>`).join('') + '</table>' : '';
 hide('#endpointBox', !D.endpoints.length);
 $('#endpoints').innerHTML = row(['Endpoint', ['Requests'], ['p50'], ['p95'], ['p99'], ['Failed']], 'th') + D.endpoints.map(e =>
   row([esc(e.method + ' ' + e.path), [num(e.requests)], [num(e.p50, ' ms')], [num(e.p95, ' ms')], [num(e.p99, ' ms')], [num(e.errors, ' %')]])).join('');
 const most = (w, k) => w.samples.reduce((m, s) => s[k] == null ? m : Math.max(m ?? 0, s[k]), null);
-const range = w => { const r = w.samples.map(s => s.replicas); const a = Math.min(...r), b = Math.max(...r); return a === b ? a : a + '–' + b; };
+const range = w => {
+  if (!w.samples.length) return '—';
+  const values = w.samples.map(s => s.replicas), a = Math.min(...values), b = Math.max(...values);
+  return a === b ? a : a + '–' + b;
+};
 const per = (req, lim, f) => `${req ? f(req) : '—'} / ${lim ? f(lim) : '—'}`;
-const cpu = v => num(v) + 'm', mem = v => num(mi(v)) + ' MiB';
-hide('#workloadBox', !D.workloads.length);
-$('#workloads').innerHTML = row(['Workload', 'Images', ['Pods'], ['CPU request / limit'], ['Memory request / limit'], ['Peak CPU'], ['Peak memory'], ['Restarts']], 'th') + D.workloads.map(w =>
-  row([esc(w.namespace + '/' + w.name), w.images.map(esc).join('<br>'), [range(w)], [per(w.cpu_request, w.cpu_limit, cpu)], [per(w.memory_request, w.memory_limit, mem)],
-    [most(w, 'cpu') == null ? '—' : cpu(most(w, 'cpu'))], [most(w, 'memory') == null ? '—' : mem(most(w, 'memory'))], [w.restarts]])).join('');
+const cpu = v => num(v, ' m'), mem = v => num(mi(v), ' MiB');
+hide('#workloadBox', !workloads.length && selected == null);
+hide('#workloadLink', !workloads.length && selected == null);
+hide('#metricsLink', !D.points.length);
+hide('#endpointLink', !D.endpoints.length);
+$('#workloadScope').textContent = selected == null ? 'Namespace scope from an earlier report'
+  : selected.length ? selected.length + ' selected · CPU and memory averaged per pod' : 'No workloads selected';
+function scaling(w) {
+  const hpas = w.autoscalers ?? [];
+  if (!hpas.length) {
+    if (w.hpa_read === true) return '<div class="scaling sub">No HPA was found for this workload during recording.</div>';
+    const counts = w.samples.filter(s => s.t >= 0 && s.t <= D.duration_secs).map(s => s.replicas);
+    const activity = counts.length ? ` Observed pod counts during load ranged from ${Math.min(...counts)} to ${Math.max(...counts)}.` : '';
+    return '<div class="scaling sub">HPA history is unavailable for this run.' + activity + '</div>';
+  }
+  const observedAt = t => t == null ? 'Not observed' : clock(t);
+  return hpas.map(hpa => {
+    const analysis = hpa.analysis;
+    const policy = [hpa.scale_up_policy, hpa.scale_up_window_secs == null ? null : hpa.scale_up_window_secs + ' s stabilization'].filter(Boolean);
+    const settings = [
+      `Min ${count(hpa.min)} · Max ${count(hpa.max)}`,
+      ...hpa.targets,
+      policy.length ? 'Scale-up policy: ' + policy.join(' · ') : null
+    ].filter(Boolean).map(esc).join(' · ');
+    const conditions = [...new Set(hpa.samples.filter(s => s.t >= 0 && s.t <= D.duration_secs)
+      .flatMap(s => [s.inactive, s.limited]).filter(Boolean))];
+    const decisions = analysis?.decisions ?? [];
+    return `<div class="scaling"><h3>Autoscaling</h3><p class="sub">${esc(hpa.name)} · ${settings}</p>
+      ${analysis ? `<div class="meta">
+        <div><span>Observed at start / peak</span>${count(analysis.start_pods)} / ${count(analysis.peak_pods)}</div>
+        <div><span>Peak ready pods</span>${count(analysis.peak_ready)}</div>
+        <div><span>New pods seen during load</span>${count(analysis.created)}</div>
+        <div><span>Scale-up decisions observed</span>${count(decisions.length)}</div>
+      </div>` : ''}
+      ${decisions.length ? `<div class="scroll"><table><thead>${row(['During load','Desired replicas',['New pods seen'],'Observed target','Ready target'],'th')}</thead><tbody>
+        ${decisions.map(s => row([clock(s.t) + (s.reported_time ? '' : ' · sampled'), `${s.from} → ${s.to} (+${s.to-s.from})`, [count(s.created)],
+          observedAt(s.pods_at), observedAt(s.ready_at)])).join('')}</tbody></table></div>
+        <p class="sub">Pod counts are sampled. New pods include any replacements observed, and readiness times are the first matching samples.</p>`
+        : `<p class="sub">${analysis?.load_samples ? 'No increase in desired replicas observed during load.' : 'No HPA status samples were captured during load.'}</p>`}
+      ${conditions.length ? `<p class="sub">HPA conditions during load: ${conditions.map(esc).join(', ')}</p>` : ''}
+      ${analysis?.suggestions.length ? `<h4>HPA tuning suggestions</h4><ul>${analysis.suggestions.map(s => '<li>' + esc(s) + '</li>').join('')}</ul>` : ''}
+    </div>`;
+  }).join('');
+}
+function missingChart(title, message) {
+  return chartHeading(title, []) + `<div class="plot-empty">${message}</div>`;
+}
+$('#workloadCharts').innerHTML = workloads.map((w, i) => {
+  const metrics = [
+    ['Pods observed', range(w)],
+    ['Restarts during run', count(w.restarts)],
+    ['CPU peak · request / limit', cpu(most(w, 'cpu')) + ' · ' + per(w.cpu_request, w.cpu_limit, cpu)],
+    ['Memory peak · request / limit', mem(most(w, 'memory')) + ' · ' + per(w.memory_request, w.memory_limit, mem)]
+  ];
+  const cpuChart = w.samples.some(s => s.cpu != null), memoryChart = w.samples.some(s => s.memory != null);
+  return `<article class="workload"><h3>${esc(w.name)}</h3><div class="sub">${esc(w.namespace)}</div>
+    <div class="meta">${metrics.map(([k,v]) => `<div><span>${k}</span>${v}</div>`).join('')}</div>
+    ${w.samples.length ? `<div class="workload-grid"><div class="chart" id="wp${i}"></div>
+    <div class="chart" id="wc${i}">${cpuChart ? '' : missingChart('CPU per pod', 'No CPU samples')}</div>
+    <div class="chart" id="wm${i}">${memoryChart ? '' : missingChart('Memory per pod', 'No memory samples')}</div></div>`
+    : '<p class="sub">No pod samples were captured.</p>'}
+    ${scaling(w)}
+    ${w.images.length ? `<details><summary>Container images</summary>${w.images.map(esc).join('<br>')}</details>` : ''}</article>`;
+}).join('');
 hide('#eventBox', !D.events.length);
 $('#events').innerHTML = row([['Time'], 'Event'], 'th') + D.events.map(e => row([[clock(e.t)], esc(e.text)])).join('');
 hide('#machineBox', !D.generator.length && !D.nodes.length);
@@ -196,7 +349,13 @@ $('#warnings').textContent = D.warnings.join('\n');
 
 draw();
 let timer; addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(draw, 150); });
-$('#theme').onclick = () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark'; };
+$('#rateUnit').onchange = () => { drawTiles(); draw(); };
+$('#theme').onclick = () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme !== 'dark';
+  root.dataset.theme = dark ? 'dark' : 'light';
+  $('#theme').textContent = dark ? 'Light theme' : 'Dark theme';
+};
 </script>
 </body>
 </html>

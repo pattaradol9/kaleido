@@ -282,6 +282,12 @@ impl Library {
             "choose a k6 script: a .js or .ts file"
         );
         let found = follow(&source)?;
+        // A report id also names this script's folder; it is picked again if one exists, so an
+        // upload can never land on the files of a script that is already in the library.
+        let mut id = super::report::new_id();
+        while self.folder(&id).is_ok_and(|folder| folder.exists()) {
+            id = super::report::new_id();
+        }
         let base = common_folder(found.present.iter().chain(&found.missing));
         let relative = |path: &Path| {
             path.strip_prefix(&base)
@@ -289,7 +295,7 @@ impl Library {
                 .context("a file is outside the folder")
         };
         let mut script = Script {
-            id: super::report::new_id(),
+            id,
             name: source
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())

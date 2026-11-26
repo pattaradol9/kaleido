@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use eframe::egui;
 use kaleido::loadtest::report::{self, Verdict};
+use kaleido::loadtest::stats::Failure;
 use kaleido::loadtest::{k6, preflight, run};
 
 const SCRIPT: &str = r#"
@@ -82,7 +83,7 @@ fn plan(setup: &Setup, thresholds: k6::Inspect, quiet: Duration, save: &std::pat
         vars: setup.vars.clone(),
         script_version: 1,
         thresholds: thresholds.thresholds,
-        namespaces: vec!["shop".into()],
+        workloads: vec![kaleido::loadtest::record::WorkloadRef::new("shop", "web")],
         quiet,
         cluster_id: "demo".into(),
         context: "demo".into(),
@@ -135,6 +136,10 @@ async fn inspect_trial_run_and_report() {
         .collect();
     assert_eq!(passed, [("http_req_duration", true), ("http_req_failed", false)]);
     assert!(report.totals.requests > 60, "{:?}", report.totals);
+    assert_eq!(report.totals.iterations, Some(report.totals.requests));
+    assert!(report.totals.iterations_per_second.is_some_and(|rate| rate > 0.0));
+    assert_eq!(report.workloads.len(), 1);
+    assert_eq!(report.workloads[0].name, "web");
     assert!(report.totals.p99.is_some());
     assert!(report.totals.errors > 10.0);
     assert!(!report.points.is_empty());
@@ -201,6 +206,23 @@ async fn stopping_a_run_still_gives_a_report() {
     })
     .await
     .expect("the live figures arrive while k6 runs");
+    {
+        let live = live.lock().unwrap();
+        let requests = live
+            .traffic
+            .iter()
+            .flat_map(|sample| &sample.activity)
+            .collect::<Vec<_>>();
+        assert!(requests.iter().any(|(target, activity)| {
+            target
+                .as_ref()
+                .is_some_and(|t| t.path.starts_with("/items/") && !t.path.contains('?'))
+                && activity.responses > 0
+        }));
+        assert!(requests.iter().any(|(target, activity)| {
+            target.as_ref().is_some_and(|t| t.path == "/missing") && activity.failures.contains_key(&Failure::Http(404))
+        }));
+    }
     stop.send_modify(|n| *n += 1);
     let report = tokio::time::timeout(Duration::from_secs(45), task)
         .await

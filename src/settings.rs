@@ -97,6 +97,7 @@ pub struct Settings {
 #[serde(default)]
 pub struct LoadTestPrefs {
     pub namespaces: Vec<String>,
+    pub workloads_by_script: BTreeMap<String, Vec<crate::loadtest::record::WorkloadRef>>,
     /// Seconds recorded before and after the load.
     pub quiet_secs: u64,
     pub tester: String,

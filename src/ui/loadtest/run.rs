@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 use tokio::sync::watch;
 
+use super::pipeline;
 use super::report::{load_charts, millis, tiles};
 use super::workspace::{Running, Step, Workspace};
 use super::{Ask, Env, LoadTestState, bullets, code, dialog, muted, titled, toast_error};
 use crate::app::Action;
 use crate::k8s::util;
 use crate::loadtest::k6::Inspect;
-use crate::loadtest::preflight::{self, Finding, Group, Level};
+use crate::loadtest::preflight::{Finding, Group, Level};
 use crate::loadtest::report::{self as reports, figure};
 use crate::loadtest::run;
 use crate::task::Task;
@@ -138,30 +139,70 @@ fn row(ui: &mut egui::Ui, workspace: &mut Workspace, finding: &Finding, p: &Pale
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions: &mut Vec<Action>) {
     let p = env.p;
-    let namespaces = state.namespaces.clone();
     let Some(workspace) = &mut state.workspace else {
         return;
     };
+    workspace.check_cluster(ui.ctx(), env.conn, &env.context);
+    workspace.check_gateways(ui.ctx(), env.conn);
     if workspace.running.is_some() {
         flow::body(ui, "loadtest-live", -flow::FOOTER_HEIGHT, |ui| live(ui, workspace, p));
         return;
     }
-    let Some(verified) = workspace.verified() else {
-        workspace.step = Step::Verify;
+    workspace.ensure_inspect(ui.ctx(), &env.library);
+    let Some(inspected) = workspace.inspected() else {
+        let inspect_error = workspace.inspect_error.clone();
+        flow::body(ui, "loadtest-run", 0.0, |ui| {
+            if let Some(err) = &inspect_error {
+                titled(ui, "Couldn't inspect the script with k6", "", p, |ui| {
+                    code(ui, err, p);
+                });
+            } else {
+                titled(ui, "Inspecting script with k6…", "", p, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.add_space(space::S);
+                        muted(ui, "Reading scenarios and thresholds without sending requests…", p);
+                    });
+                });
+            }
+        });
+        let mut back = false;
+        let mut retry = false;
+        flow::footer(
+            ui,
+            |ui| {
+                back = ui.add(Button::new("Analyze", p).icon(Icon::ChevronLeft)).clicked();
+            },
+            |ui| {
+                if inspect_error.is_some() {
+                    retry = ui.add(Button::new("Try again", p)).clicked();
+                }
+            },
+        );
+        if back {
+            workspace.step = Step::Analyze;
+        } else if retry {
+            workspace.inspect_error = None;
+        }
         return;
     };
-    let Some(inspect) = verified.verification.inspect.clone() else {
-        return;
-    };
-    let smoke = verified.verification.smoke.clone();
-    workspace.check_cluster(ui.ctx(), env.conn, &env.context);
-    let findings = workspace.findings(env.conn, &namespaces);
+    let inspect = inspected.inspect.clone();
+    let findings = workspace.findings(env.conn);
     let count = |level: Level| findings.iter().filter(|f| f.level == level).count();
     flow::body(ui, "loadtest-run", 0.0, |ui| {
         if let Some(error) = &workspace.run_error {
             titled(ui, "The last run did not finish", "", p, |ui| code(ui, error, p));
         }
-        let estimate = smoke.as_ref().and_then(|s| preflight::estimated_rps(&inspect, s));
+        if !workspace.cluster.chains.is_empty() {
+            let label = if workspace.cluster.chains.iter().any(|chain| chain.ambiguous) {
+                "Multiple routes possible"
+            } else {
+                "Configured routes"
+            };
+            titled(ui, "Traffic pipeline", label, p, |ui| {
+                pipeline::show(ui, &workspace.cluster.chains, pipeline::Mode::Preview, p);
+            });
+        }
         let blocks = count(Level::Block);
         let warnings = count(Level::Warn);
         tiles(
@@ -180,9 +221,9 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
                     p.accent,
                 ),
                 (
-                    "Requests/s",
-                    estimate.map_or("—".into(), |r| format!("≈ {}", figure(r.round()))),
-                    "estimated without load".into(),
+                    "Scenarios",
+                    inspect.scenarios.len().to_string(),
+                    "in the script".into(),
                     p.accent,
                 ),
                 (
@@ -236,7 +277,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
     flow::footer(
         ui,
         |ui| {
-            back = ui.add(Button::new("Verify", p).icon(Icon::ChevronLeft)).clicked();
+            back = ui.add(Button::new("Analyze", p).icon(Icon::ChevronLeft)).clicked();
             if blocked > 0 {
                 kit::dot(ui, p.error);
                 ui.label(RichText::new(format!("{blocked} check(s) must be fixed")).color(p.muted));
@@ -249,7 +290,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
         },
     );
     if back {
-        workspace.step = Step::Verify;
+        workspace.step = Step::Analyze;
     }
     if start {
         actions.push(Action::SaveLoadTest(env.cluster_id.clone(), state.prefs()));
@@ -263,25 +304,30 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut LoadTestState, env: &Env,
         state.ask = None;
         return;
     };
-    let Some(inspect) = workspace.verified().and_then(|v| v.verification.inspect.clone()) else {
+    let Some(inspected) = workspace.inspected() else {
         state.ask = None;
         return;
     };
+    let inspect = inspected.inspect.clone();
     let mut notes = Vec::new();
     if workspace.needs.writes {
         notes.push("The script sends POST, PUT, PATCH or DELETE requests, which can change real data.".to_string());
     }
-    if let Some(smoke) = workspace.verified().and_then(|v| v.verification.smoke.as_ref()) {
-        let targets: BTreeSet<&str> = smoke.requests.iter().map(|r| r.origin.as_str()).collect();
-        if !targets.is_empty() {
-            notes.push(format!(
-                "Target: {}",
-                targets.into_iter().collect::<Vec<_>>().join(", ")
-            ));
-        }
+    let targets: BTreeSet<_> = workspace
+        .cluster
+        .targets
+        .requests
+        .iter()
+        .map(|r| r.origin.as_str())
+        .collect();
+    if !targets.is_empty() {
+        notes.push(format!(
+            "Target: {}",
+            targets.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     let blocked: Vec<String> = workspace
-        .findings(env.conn, &state.namespaces)
+        .findings(env.conn)
         .into_iter()
         .filter(|f| f.level == Level::Block)
         .map(|f| format!("Not fixed: {}", f.title))
@@ -322,27 +368,24 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut LoadTestState, env: &Env,
 }
 
 fn start(ctx: &egui::Context, state: &mut LoadTestState, env: &Env, actions: &mut Vec<Action>) {
-    let namespaces = state.namespaces.iter().cloned().collect();
     let (quiet, tester) = (state.quiet_secs, state.tester.trim().to_string());
     let Some(workspace) = &mut state.workspace else {
         return;
     };
-    let Some(verified) = workspace.verified() else { return };
-    let Some(inspect) = verified.verification.inspect.clone() else {
-        return;
-    };
+    let Some(inspected) = workspace.inspected() else { return };
+    let inspect = inspected.inspect.clone();
     let entry = match env.library.entry(&workspace.script) {
         Ok(entry) => entry,
         Err(err) => return toast_error(actions, &err),
     };
     let plan = run::Plan {
-        k6: verified.machine.k6.clone(),
-        k6_version: verified.machine.k6_version.clone(),
+        k6: inspected.machine.k6.clone(),
+        k6_version: inspected.machine.k6_version.clone(),
         script: entry,
-        script_version: verified.version,
-        vars: verified.vars.clone(),
+        script_version: inspected.version,
+        vars: inspected.vars.clone(),
         thresholds: inspect.thresholds.clone(),
-        namespaces,
+        workloads: workspace.watched.iter().cloned().collect(),
         quiet: Duration::from_secs(quiet),
         cluster_id: env.cluster_id.clone(),
         context: env.context.clone(),
@@ -400,6 +443,32 @@ fn live(ui: &mut egui::Ui, workspace: &mut Workspace, p: &Palette) {
             p,
         );
     });
+    let samples = live.traffic.clone();
+    drop(live);
+    let label = match stage {
+        run::Stage::Load
+            if samples
+                .back()
+                .is_none_or(|sample| sample.at.elapsed() > run::TRAFFIC_WINDOW) =>
+        {
+            "Waiting for HTTP activity"
+        }
+        run::Stage::Load => "Live k6 samples · configured hops",
+        _ => "Recording cluster",
+    };
+    titled(ui, "Traffic pipeline", label, p, |ui| {
+        pipeline::show(
+            ui,
+            &workspace.cluster.chains,
+            pipeline::Mode::Live {
+                samples: &samples,
+                sending: stage == run::Stage::Load,
+                envoy: workspace.gateway_routes(),
+            },
+            p,
+        );
+    });
+    let live = running.live.lock().unwrap();
     if stage != run::Stage::Before {
         // The newest step is still filling up, so the one before it is the latest whole figure.
         let latest = live.points.iter().rev().nth(1).or(live.points.last());
@@ -424,6 +493,14 @@ fn live(ui: &mut egui::Ui, workspace: &mut Workspace, p: &Palette) {
                     format!("{} %", figure(live.errors)),
                     "of all requests".into(),
                     failed,
+                ),
+                (
+                    "Iterations",
+                    figure(live.iterations as f64),
+                    latest
+                        .and_then(|p| p.iterations_per_second)
+                        .map_or_else(|| "completed".into(), |rate| format!("{} iter/s", figure(rate))),
+                    p.accent,
                 ),
                 (
                     "Virtual users",

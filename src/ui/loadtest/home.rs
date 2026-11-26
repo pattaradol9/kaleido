@@ -5,7 +5,6 @@ use eframe::egui::{self, Align, Layout, RichText};
 use super::workspace::Workspace;
 use super::{Ask, Env, HomeTab, LoadTestState, titled, toast_error, verdict_color, when};
 use crate::app::Action;
-use crate::loadtest::library::Script;
 use crate::loadtest::report::{self as reports, figure};
 use crate::task::Task;
 use crate::theme::{Palette, Weight as _};
@@ -27,9 +26,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
     }
     let mut upload = false;
     kit::toolbar(ui, |ui| {
-        let chosen = usize::from(state.home_tab == HomeTab::Reports);
-        if let Some(index) = kit::segmented(ui, &["Scripts", "Reports"], chosen, p) {
-            state.home_tab = if index == 1 { HomeTab::Reports } else { HomeTab::Scripts };
+        for (tab, label) in [(HomeTab::Scripts, "Scripts"), (HomeTab::Reports, "Reports")] {
+            if kit::tab(ui, label, state.home_tab == tab, p).clicked() {
+                state.home_tab = tab;
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             upload = upload_button(ui, state.upload.is_some(), p);
@@ -45,7 +45,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
 }
 
 fn upload_button(ui: &mut egui::Ui, busy: bool, p: &Palette) -> bool {
-    let label = if busy { "Uploading…" } else { "Upload script…" };
+    let label = if busy { "Uploading" } else { "Upload script" };
     ui.add_enabled(!busy, Button::new(label, p).icon(Icon::Plus).primary())
         .on_hover_text("Copy a k6 script and the files it asks for into Kaleido")
         .clicked()
@@ -86,8 +86,8 @@ fn welcome(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env) {
         ui.add_space(space::XS);
         ui.label(
             RichText::new(
-                "Upload a script. Kaleido works out what it needs, fixes it until a trial run passes, \
-                 then records your cluster while it runs.",
+                "Upload a script. Kaleido analyzes its target routes to show which cluster workloads \
+                 to watch, then records their CPU and memory while k6 runs.",
             )
             .color(p.muted),
         );
@@ -105,38 +105,24 @@ fn welcome(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env) {
     }
 }
 
-fn status(script: &Script, p: &Palette) -> (&'static str, egui::Color32) {
-    if !script.missing.is_empty() {
-        ("Missing files", p.warning)
-    } else if script.verified == Some(script.current) {
-        ("Verified", p.ok)
-    } else if script.verified.is_some() {
-        ("Changed", p.warning)
-    } else {
-        ("Not verified", p.muted)
-    }
-}
-
 fn script_list(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions: &mut Vec<Action>) {
     let p = env.p;
     let Some(scripts) = &state.scripts else { return };
     if scripts.is_empty() {
-        kit::empty(ui, "No scripts yet", "Upload one to run it from here.", p);
+        kit::empty(ui, "No scripts yet", "Upload one to analyze or run it from here.", p);
         return;
     }
     enum Do {
         Open,
         Refresh,
-        Export,
         Delete,
     }
     let mut chosen = None;
-    titled(ui, "", "", p, |ui| {
+    kit::card(ui, p, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let headers = [
-            ("Script", Some(220.0)),
-            ("Status", Some(140.0)),
-            ("Version", Some(80.0)),
-            ("Changed", Some(150.0)),
+            ("Script", Some(240.0)),
+            ("Changed", Some(160.0)),
             ("Uploaded from", None),
             ("", Some(44.0)),
         ];
@@ -149,22 +135,15 @@ fn script_list(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions:
                     }
                 }
                 1 => {
-                    let (word, color) = status(script, p);
-                    kit::pill(ui, word, color, p);
-                }
-                2 => {
-                    ui.label(format!("v{}", script.current));
-                }
-                3 => {
                     ui.label(when(script.updated_ms));
                 }
-                4 => {
+                2 => {
                     let path = script.source.display().to_string();
                     ui.add(egui::Label::new(RichText::new(&path).color(p.muted)).truncate())
                         .on_hover_text(path.clone());
                 }
                 _ => {
-                    let more = kit::more_button(ui, p);
+                    let more = kit::more_button_centered(ui, p);
                     egui::Popup::menu(&more).width(240.0).show(|ui| {
                         ui.set_min_width(224.0);
                         let mut item = |ui: &mut egui::Ui, label: &str, action: Do| {
@@ -175,7 +154,6 @@ fn script_list(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions:
                         };
                         item(ui, "Open", Do::Open);
                         item(ui, "Read the original again", Do::Refresh);
-                        item(ui, "Export a copy…", Do::Export);
                         item(ui, "Delete", Do::Delete);
                     });
                 }
@@ -191,26 +169,10 @@ fn script_list(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions:
         },
         Do::Refresh => {
             match env.library.refresh(&mut script) {
-                Ok(()) => actions.push(Action::Toast(
-                    format!("{} is now version {}", script.name, script.current),
-                    false,
-                )),
+                Ok(()) => actions.push(Action::Toast(format!("Reloaded {} from disk", script.name), false)),
                 Err(err) => toast_error(actions, &err),
             }
             state.scripts = None;
-        }
-        Do::Export => {
-            let library = env.library.clone();
-            state.export = Some(Task::spawn(ui.ctx(), async move {
-                let picked = rfd::AsyncFileDialog::new()
-                    .set_title("Export a copy of the script into…")
-                    .pick_folder()
-                    .await;
-                match picked {
-                    Some(folder) => library.export(&script, folder.path()).map(Some),
-                    None => Ok(None),
-                }
-            }));
         }
         Do::Delete => state.ask = Some(Ask::DeleteScript(script.id)),
     }

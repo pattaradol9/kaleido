@@ -1,7 +1,7 @@
 //! A load test from start to report: a quiet stretch before, k6 itself, a quiet stretch after,
 //! with the cluster and this computer recorded throughout.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -15,9 +15,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::k6::{self, TempDir};
-use super::record::{self, Recording};
+use super::record::{self, Recording, WorkloadRef};
 use super::report::{self, Ending, Report};
-use super::stats::{Aggregator, Point};
+use super::stats::{Aggregator, HttpBatch, Point};
 use crate::k8s::conn::Connection;
 
 /// How long k6 may take to finish up after being asked to stop, before it is killed.
@@ -25,6 +25,15 @@ const STOP_GRACE: Duration = Duration::from_secs(40);
 
 /// How often k6's output is read and the live figures renewed.
 const TICK: Duration = Duration::from_secs(1);
+
+/// Retain recent failures long enough to read them on the live page.
+pub const TRAFFIC_WINDOW: Duration = Duration::from_secs(6);
+const MAX_TRAFFIC_BATCHES: usize = 8;
+
+pub struct TrafficSample {
+    pub at: Instant,
+    pub activity: HttpBatch,
+}
 
 /// Lines of k6's own output kept to show.
 const LOG_LINES: usize = 200;
@@ -38,7 +47,7 @@ pub struct Plan {
     pub script_version: u32,
     pub vars: k6::Vars,
     pub thresholds: BTreeMap<String, Vec<String>>,
-    pub namespaces: Vec<String>,
+    pub workloads: Vec<WorkloadRef>,
     /// How long to record before the load starts and after it ends.
     pub quiet: Duration,
     pub cluster_id: String,
@@ -61,10 +70,12 @@ pub struct Live {
     pub stage: Option<(Stage, Instant)>,
     pub points: Vec<Point>,
     pub requests: u64,
+    pub iterations: u64,
     /// Share of requests that failed, in percent.
     pub errors: f64,
     pub dropped: u64,
     pub log: VecDeque<String>,
+    pub traffic: VecDeque<Arc<TrafficSample>>,
 }
 
 /// Aborts a task when dropped, so nothing keeps recording after a run ends or is abandoned.
@@ -94,10 +105,17 @@ pub async fn run(
     let dir = TempDir::new("run")?;
     let points = dir.path().join("points.json");
     let summary = dir.path().join("summary.json");
-    let recording = Arc::new(Mutex::new(Recording::new(now_ms())));
+    let namespaces: Vec<_> = plan
+        .workloads
+        .iter()
+        .map(|w| w.namespace.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let recording = Arc::new(Mutex::new(Recording::focused(now_ms(), &plan.workloads)));
     let _cluster = Aborted(tokio::spawn(record::watch_cluster(
         conn,
-        plan.namespaces.clone(),
+        namespaces.clone(),
         recording.clone(),
     )));
     let _generator = Aborted(tokio::spawn(record::watch_generator(recording.clone())));
@@ -167,7 +185,7 @@ pub async fn run(
                     let _ = child.start_kill();
                 }
                 tail.read(&mut figures);
-                publish(&live, &figures);
+                publish(&live, &mut figures);
                 ctx.request_repaint();
             }
         }
@@ -177,7 +195,7 @@ pub async fn run(
         let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
     }
     tail.read(&mut figures);
-    publish(&live, &figures);
+    publish(&live, &mut figures);
     let finished = now_ms();
     let summary: Option<serde_json::Value> = std::fs::read(&summary)
         .ok()
@@ -207,8 +225,17 @@ pub async fn run(
         }
     }
 
+    // The report id names the saved file; it is picked again if one exists, so a run can never
+    // quietly replace an earlier report of this cluster.
+    let mut id = report::new_id();
+    if let Some(folder) = &plan.save_to {
+        while folder.join(format!("{id}.json")).exists() {
+            id = report::new_id();
+        }
+    }
+
     let mut result = Report {
-        id: report::new_id(),
+        id,
         cluster_id: plan.cluster_id,
         context: plan.context,
         script: plan
@@ -220,7 +247,8 @@ pub async fn run(
         duration_secs: (finished - started) as f64 / 1000.0,
         k6_version: plan.k6_version,
         script_version: plan.script_version,
-        namespaces: plan.namespaces,
+        namespaces,
+        selected_workloads: Some(plan.workloads),
         tester: plan.tester,
         ..Default::default()
     };
@@ -258,13 +286,26 @@ fn interrupt(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
 }
 
-fn publish(live: &Mutex<Live>, figures: &Aggregator) {
+fn publish(live: &Mutex<Live>, figures: &mut Aggregator) {
     let points = figures.points();
     let mut live = live.lock().unwrap();
     live.points = points;
     live.requests = figures.requests;
+    live.iterations = figures.iterations;
     live.errors = figures.error_percent();
     live.dropped = figures.dropped as u64;
+    let activity = figures.take_http_activity();
+    let at = Instant::now();
+    while live
+        .traffic
+        .front()
+        .is_some_and(|batch| at.duration_since(batch.at) > TRAFFIC_WINDOW || live.traffic.len() >= MAX_TRAFFIC_BATCHES)
+    {
+        live.traffic.pop_front();
+    }
+    if !activity.is_empty() {
+        live.traffic.push_back(Arc::new(TrafficSample { at, activity }));
+    }
 }
 
 /// Follows a file k6 is still writing.

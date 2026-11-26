@@ -1,5 +1,5 @@
-//! One open script: what it needs, the values typed for it, the trial and fix session, the run,
-//! and the frame around the three steps.
+//! One open script: static analysis of what it needs and which cluster workloads to focus on,
+//! plus running the load test and recording the cluster.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -9,33 +9,33 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Layout, RichText};
 use tokio::sync::watch;
 
-use super::{Ask, Env, LoadTestState, code_frame, run, setup, titled, toast_error, verify};
+use super::{Env, LoadTestState, code_frame, run, setup, titled, toast_error};
 use crate::app::Action;
 use crate::k8s::conn::Connection;
 use crate::k8s::store::StoreState;
-use crate::loadtest::analyze::{self, Requirements};
-use crate::loadtest::k6::{self, Vars};
-use crate::loadtest::library::{Author, Library, Script};
-use crate::loadtest::preflight::{self, Finding};
+use crate::loadtest::analyze::{self, Requirements, TargetAnalysis};
+use crate::loadtest::envoy;
+use crate::loadtest::k6::{self, Inspect, Smoke, Vars};
+use crate::loadtest::library::{Library, Script};
+use crate::loadtest::preflight::{self, Finding, FocusWorkload, Route, TrafficChain};
+use crate::loadtest::record::{WorkloadRef, workload_of};
 use crate::loadtest::report::Report;
-use crate::loadtest::session::{Outcome, Progress, Session};
-use crate::loadtest::verify::Verification;
 use crate::task::{Task, poll};
 use crate::theme::Weight as _;
 use crate::ui::{self as kit, Button, Icon, flow, size, space, text};
 
 /// How often the cluster is read again for the checks.
 const RECHECK: Duration = Duration::from_secs(2);
+const GATEWAY_REFRESH: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) enum Step {
     #[default]
-    Setup,
-    Verify,
+    Analyze,
     Run,
 }
 
-/// What this computer offers, learned when a session starts.
+/// What this computer offers, learned when inspecting k6.
 #[derive(Clone)]
 pub(super) struct Machine {
     pub k6: PathBuf,
@@ -44,22 +44,12 @@ pub(super) struct Machine {
     pub free_memory: u64,
 }
 
-struct Done {
-    machine: Machine,
-    outcome: Outcome,
-}
-
-pub(super) struct Trying {
-    task: Task<Done>,
-    cancel: watch::Sender<()>,
-}
-
-/// A script that passed, and what it passed with.
-pub(super) struct Verified {
+/// Read-only `k6 inspect` result for the current script and variables.
+pub(super) struct Inspected {
     pub version: u32,
     pub vars: Vars,
     pub machine: Machine,
-    pub verification: Verification,
+    pub inspect: Inspect,
 }
 
 pub(super) struct Running {
@@ -70,16 +60,32 @@ pub(super) struct Running {
     pub quiet: f64,
 }
 
-/// The script file being looked at, and its text while it is edited.
+/// The script file being looked at (read-only).
 pub(super) struct CodeView {
     pub file: String,
-    pub editing: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct ClusterChecks {
     at: Option<Instant>,
+    pub loading: bool,
+    pub unreadable: Vec<String>,
     pub findings: Vec<Finding>,
+    pub focus: Vec<FocusWorkload>,
+    pub suggested: Vec<FocusWorkload>,
+    pub chains: Vec<TrafficChain>,
+    pub routes: Vec<Route>,
+    pub targets: TargetAnalysis,
+    target_env: Option<BTreeMap<String, String>>,
+    pub missing_routes: Vec<String>,
+    pub available_workloads: BTreeSet<WorkloadRef>,
+    gateway_sources: envoy::Sources,
+}
+
+#[derive(Default)]
+struct GatewayLookup {
+    pending: Option<(envoy::Sources, Task<envoy::Routes>)>,
+    cached: Option<(envoy::Sources, Instant, envoy::Routes)>,
 }
 
 pub(super) struct Workspace {
@@ -93,19 +99,17 @@ pub(super) struct Workspace {
     /// Values for `k6/secrets`.
     pub secrets: BTreeMap<String, String>,
     pub step: Step,
-    pub trying: Option<Trying>,
-    pub progress: Arc<Mutex<Progress>>,
-    pub outcome: Option<Outcome>,
-    pub error: Option<String>,
-    /// The AI was agreed to for this script, so a continued session may use it again.
-    pub with_ai: bool,
     pub machine: Option<Machine>,
-    /// The values of the last session.
-    tried: Option<Vars>,
-    passed: Option<Verified>,
+    pub inspect_task: Option<Task<(Machine, Inspect)>>,
+    pub inspect_error: Option<String>,
+    pub inspected_data: Option<Inspected>,
+    pub watched: BTreeSet<WorkloadRef>,
+    pub selection_initialized: bool,
+    pub workload_filter: String,
     /// Details opened on the page, by key.
     pub open: BTreeSet<String>,
     pub cluster: ClusterChecks,
+    gateway_lookup: GatewayLookup,
     pub running: Option<Running>,
     pub run_error: Option<String>,
     pub code: Option<CodeView>,
@@ -132,17 +136,17 @@ impl Workspace {
             values,
             extra,
             secrets: BTreeMap::new(),
-            step: Step::Setup,
-            trying: None,
-            progress: Default::default(),
-            outcome: None,
-            error: None,
-            with_ai: false,
+            step: Step::Analyze,
             machine: None,
-            tried: None,
-            passed: None,
+            inspect_task: None,
+            inspect_error: None,
+            inspected_data: None,
+            watched: BTreeSet::new(),
+            selection_initialized: false,
+            workload_filter: String::new(),
             open: BTreeSet::new(),
             cluster: Default::default(),
+            gateway_lookup: GatewayLookup::default(),
             running: None,
             run_error: None,
             code: None,
@@ -151,7 +155,7 @@ impl Workspace {
     }
 
     pub fn busy(&self) -> bool {
-        self.trying.is_some() || self.running.is_some()
+        self.inspect_task.is_some() || self.running.is_some()
     }
 
     pub fn set_value(&mut self, name: &str, value: &str) {
@@ -163,6 +167,8 @@ impl Workspace {
             self.extra.retain(|(n, _)| n != name);
             self.extra.push((name.to_string(), value.to_string()));
         }
+        // Re-check cluster routes when env values change.
+        self.cluster.at = None;
     }
 
     /// The values typed, as k6 takes them.
@@ -180,7 +186,7 @@ impl Workspace {
         }
     }
 
-    /// What stands between this script and a trial run, in words.
+    /// What stands between this script and running k6, in words.
     pub fn blocker(&self) -> Option<String> {
         if let Some(extension) = self.needs.extensions.first() {
             return Some(format!(
@@ -195,50 +201,23 @@ impl Workspace {
         (!missing.is_empty()).then(|| format!("Give a value for {}", missing.join(", ")))
     }
 
-    /// The pass that still holds: the same version, with the same values.
-    pub fn verified(&self) -> Option<&Verified> {
-        self.passed
+    /// The `k6 inspect` result that still matches the current script version and values.
+    pub fn inspected(&self) -> Option<&Inspected> {
+        self.inspected_data
             .as_ref()
-            .filter(|v| v.version == self.script.current && v.vars == self.vars())
+            .filter(|i| i.version == self.script.current && i.vars == self.vars())
     }
 
-    /// Reads the script again after its files changed.
-    pub fn reload(&mut self, library: &Library) -> anyhow::Result<()> {
-        self.script = library.load(&self.script.id)?;
-        self.sources = library.sources(&self.script)?;
-        self.needs = analyze::analyze(&self.sources);
-        self.cluster = Default::default();
-        Ok(())
-    }
-
-    /// Remembers the values worth keeping; the library leaves secret ones out.
-    fn keep_values(&mut self, library: &Library) -> anyhow::Result<()> {
-        self.script.env = self.vars().env;
-        library.save(&self.script)
-    }
-
-    /// Runs the trial, and with `asker` fixes and runs again until it passes.
-    pub fn start_session(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        asker: Option<crate::loadtest::session::Asker>,
-        ask_every: bool,
-    ) -> anyhow::Result<()> {
-        self.keep_values(library)?;
+    /// Runs read-only `k6 inspect` in the background if not yet run for the current values.
+    pub fn ensure_inspect(&mut self, ctx: &egui::Context, library: &Library) {
+        if self.inspected().is_some() || self.inspect_task.is_some() || self.inspect_error.is_some() {
+            return;
+        }
+        let Ok(entry) = library.entry(&self.script) else {
+            return;
+        };
         let vars = self.vars();
-        self.outcome = None;
-        self.error = None;
-        self.passed = None;
-        self.step = Step::Verify;
-        self.tried = Some(vars.clone());
-        let (cancel, mut cancelled) = watch::channel(());
-        let library = library.clone();
-        let id = self.script.id.clone();
-        let progress = self.progress.clone();
-        let session_vars = vars.clone();
-        let repaint = ctx.clone();
-        let task = Task::spawn(ctx, async move {
+        self.inspect_task = Some(Task::spawn(ctx, async move {
             let (k6, k6_version) = k6::locate().await?;
             let mut system = sysinfo::System::new().ok();
             let machine = Machine {
@@ -250,93 +229,45 @@ impl Workspace {
                     s.available_memory()
                 }),
             };
-            let session = Session {
-                library,
-                script: id,
-                k6,
-                vars: session_vars,
-                asker,
-                ask_every,
-                progress,
-                ctx: repaint,
-            };
-            // Stopping drops the session, which kills k6.
-            let outcome = tokio::select! {
-                outcome = session.run() => outcome?,
-                _ = cancelled.changed() => Outcome::Stuck("Stopped.".into()),
-            };
-            Ok(Done { machine, outcome })
-        });
-        self.trying = Some(Trying { task, cancel });
+            let inspect = k6::inspect(&k6, &entry, &vars).await?;
+            Ok((machine, inspect))
+        }));
+    }
+
+    /// Reads the script again after its files changed.
+    pub fn reload(&mut self, library: &Library) -> anyhow::Result<()> {
+        self.script = library.load(&self.script.id)?;
+        self.sources = library.sources(&self.script)?;
+        self.needs = analyze::analyze(&self.sources);
+        self.cluster = Default::default();
+        self.inspected_data = None;
+        self.inspect_error = None;
         Ok(())
     }
 
-    pub fn stop_session(&self) {
-        if let Some(trying) = &self.trying {
-            let _ = trying.cancel.send(());
-        }
-    }
-
-    /// The last trial run of this session.
-    pub fn last_verification(&self) -> Option<Verification> {
-        self.progress
-            .lock()
-            .unwrap()
-            .attempts
-            .last()
-            .map(|a| a.verification.clone())
-    }
-
-    /// Records the present version as passing with the values of the last session.
-    fn mark_passed(&mut self, library: &Library) -> anyhow::Result<()> {
-        let (Some(machine), Some(vars), Some(verification)) =
-            (self.machine.clone(), self.tried.clone(), self.last_verification())
-        else {
-            return Ok(());
-        };
-        if verification.version != self.script.current {
-            return Ok(());
-        }
-        self.script.verified = Some(self.script.current);
-        library.save(&self.script)?;
-        self.passed = Some(Verified {
-            version: self.script.current,
-            vars,
-            machine,
-            verification,
-        });
-        Ok(())
-    }
-
-    /// The person says the failing answers and checks are what the script expects.
-    pub fn accept_answers(&mut self, library: &Library) -> anyhow::Result<()> {
-        if self.last_verification().is_some_and(|v| v.acceptable()) {
-            self.mark_passed(library)?;
-            self.outcome = Some(Outcome::Passed);
-        }
-        Ok(())
+    /// Remembers the values worth keeping; the library leaves secret ones out.
+    pub fn keep_values(&mut self, library: &Library) -> anyhow::Result<()> {
+        self.script.env = self.vars().env;
+        library.save(&self.script)
     }
 
     /// Takes in finished work; returns the report of a run that just ended.
     pub fn receive(&mut self, ctx: &egui::Context, env: &Env, actions: &mut Vec<Action>) -> Option<Report> {
-        let done = self.trying.as_ref().and_then(|t| t.task.take());
-        if let Some(result) = done {
-            self.trying = None;
-            self.progress.lock().unwrap().doing.clear();
-            if let Err(err) = self.reload(&env.library) {
-                toast_error(actions, &err);
-            }
+        if let Some(result) = poll(&mut self.inspect_task) {
             match result {
-                Ok(done) => {
-                    self.machine = Some(done.machine);
-                    if matches!(done.outcome, Outcome::Passed)
-                        && let Err(err) = self.mark_passed(&env.library)
-                    {
-                        toast_error(actions, &err);
-                    }
-                    self.outcome = Some(done.outcome);
+                Ok((machine, inspect)) => {
+                    self.machine = Some(machine.clone());
+                    self.inspect_error = None;
+                    self.inspected_data = Some(Inspected {
+                        version: self.script.current,
+                        vars: self.vars(),
+                        machine,
+                        inspect,
+                    });
                 }
-                Err(err) => self.error = Some(format!("{err:#}")),
+                Err(err) => {
+                    self.inspect_error = Some(format!("{err:#}"));
+                }
             }
             ctx.request_repaint();
         }
@@ -369,31 +300,103 @@ impl Workspace {
         }
     }
 
-    /// Reads the cluster again from time to time, and checks it against the last trial.
+    /// Reads the cluster again from time to time, and matches static script targets to workloads.
     pub fn check_cluster(&mut self, ctx: &egui::Context, conn: &Connection, context: &str) {
-        if self.cluster.at.is_some_and(|at| at.elapsed() < RECHECK) {
+        let env: BTreeMap<_, _> = self.vars().env.into_iter().collect();
+        let targets_changed = self.cluster.target_env.as_ref() != Some(&env);
+        if !targets_changed && self.cluster.at.is_some_and(|at| at.elapsed() < RECHECK) {
             return;
         }
+        let targets = if targets_changed {
+            analyze::targets_for(&self.sources, Some(&self.script.entry), &env)
+        } else {
+            std::mem::take(&mut self.cluster.targets)
+        };
         conn.ensure_metrics();
         let objects = cluster_objects(conn, context);
-        let verification = self.last_verification();
-        let (findings, _) = match &verification {
-            Some(v) => preflight::cluster(&objects, v.inspect.as_ref(), v.smoke.as_ref()),
-            None => preflight::cluster(&objects, None, None),
+        let available_workloads = objects
+            .workload_specs
+            .iter()
+            .map(|w| WorkloadRef::new(crate::k8s::util::namespace(w), crate::k8s::util::name(w)))
+            .chain(
+                objects
+                    .pods
+                    .iter()
+                    .map(|pod| WorkloadRef::new(crate::k8s::util::namespace(pod), &workload_of(pod))),
+            )
+            .collect();
+        let loading = objects.loading;
+        let unreadable = objects.unreadable.clone();
+        let (focus, chains, routes, missing_routes) = preflight::focus_workloads(&objects, &targets.requests);
+        let gateway_sources = envoy::sources(&objects, &chains);
+        let suggested = if chains.is_empty() && !loading {
+            preflight::suggest_workloads(&objects, &self.script.name, &targets.requests)
+        } else {
+            Vec::new()
         };
+        let smoke = (!targets.requests.is_empty()).then(|| Smoke {
+            requests: targets.requests.clone(),
+            ..Default::default()
+        });
+        let inspect = self.inspected().map(|i| &i.inspect);
+        let (findings, _) = preflight::cluster(&objects, inspect, smoke.as_ref());
         self.cluster = ClusterChecks {
             at: Some(Instant::now()),
+            loading,
+            unreadable,
             findings,
+            focus,
+            suggested,
+            chains,
+            routes,
+            missing_routes,
+            available_workloads,
+            gateway_sources,
+            targets,
+            target_env: Some(env),
         };
         ctx.request_repaint_after(RECHECK);
     }
 
-    /// Every check besides the trial itself: advice on the script, the cluster, this computer and
-    /// the data the report will have.
-    pub fn findings(&self, conn: &Connection, namespaces: &BTreeSet<String>) -> Vec<Finding> {
+    pub fn check_gateways(&mut self, ctx: &egui::Context, conn: &Connection) {
+        let lookup = &mut self.gateway_lookup;
+        if let Some((sources, task)) = &lookup.pending
+            && let Some(result) = task.take()
+        {
+            lookup.cached = result.ok().map(|routes| (sources.clone(), Instant::now(), routes));
+            lookup.pending = None;
+        }
+        let sources = &self.cluster.gateway_sources;
+        if conn.is_offline()
+            || sources.is_empty()
+            || lookup.pending.is_some()
+            || lookup
+                .cached
+                .as_ref()
+                .is_some_and(|(old, at, _)| old == sources && at.elapsed() < GATEWAY_REFRESH)
+        {
+            return;
+        }
+        let client = conn.client.clone();
+        let requested = sources.clone();
+        lookup.pending = Some((
+            sources.clone(),
+            Task::spawn(ctx, async move { Ok(envoy::read(client, requested).await) }),
+        ));
+    }
+
+    pub fn gateway_routes(&self) -> Option<&envoy::Routes> {
+        self.gateway_lookup
+            .cached
+            .as_ref()
+            .filter(|(sources, at, _)| *sources == self.cluster.gateway_sources && at.elapsed() < GATEWAY_REFRESH * 2)
+            .map(|(_, _, routes)| routes)
+    }
+
+    /// Advice on the script, the cluster, this computer and the data the report will have.
+    pub fn findings(&self, conn: &Connection) -> Vec<Finding> {
         let mut all = Vec::new();
-        let verification = self.last_verification();
-        let inspect = verification.as_ref().and_then(|v| v.inspect.as_ref());
+        let inspect = self.inspected().map(|i| &i.inspect);
         if let (Some(inspect), Some(source)) = (inspect, self.sources.get(&self.script.entry)) {
             all.extend(preflight::script(source, inspect, None));
             all.extend(self.cluster.findings.iter().cloned());
@@ -411,7 +414,7 @@ impl Workspace {
         } else {
             conn.metrics.read().unwrap().available
         };
-        all.extend(preflight::data(namespaces, metrics));
+        all.extend(preflight::data(&self.watched, metrics));
         all
     }
 }
@@ -439,6 +442,10 @@ fn cluster_objects(conn: &Connection, context: &str) -> preflight::Cluster {
     };
     let ingresses = read("Ingress.networking.k8s.io", "Ingresses");
     let virtual_services = read("VirtualService.networking.istio.io", "Virtual Services");
+    let istio_gateways = read("Gateway.networking.istio.io", "Istio Gateways");
+    let mut workload_specs = read("Deployment.apps", "Deployments");
+    workload_specs.extend(read("StatefulSet.apps", "StatefulSets"));
+    workload_specs.extend(read("DaemonSet.apps", "DaemonSets"));
     let http_routes = read("HTTPRoute.gateway.networking.k8s.io", "HTTP Routes");
     let services = read("Service", "Services");
     let pods = read("Pod", "Pods");
@@ -447,6 +454,8 @@ fn cluster_objects(conn: &Connection, context: &str) -> preflight::Cluster {
     preflight::Cluster {
         ingresses,
         virtual_services,
+        istio_gateways,
+        workload_specs,
         http_routes,
         services,
         pods,
@@ -456,7 +465,7 @@ fn cluster_objects(conn: &Connection, context: &str) -> preflight::Cluster {
     }
 }
 
-/// The page while a script is open: its name, the step it is at, that step, and the way on.
+/// The page while a script is open: its name, the step it is at, and the way on.
 pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions: &mut Vec<Action>) {
     let p = env.p;
     let Some(workspace) = &mut state.workspace else {
@@ -464,11 +473,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
     };
     let busy = workspace.busy();
     let mut leave = false;
-    let mut restore = None;
     kit::toolbar(ui, |ui| {
         leave = ui
             .add_enabled(!busy, Button::new("Scripts", p).icon(Icon::ChevronLeft))
-            .on_disabled_hover_text("Stop the trial or the run first. Other pages stay available.")
+            .on_disabled_hover_text("Stop the run first. Other pages stay available.")
             .clicked();
         ui.add_space(space::S);
         ui.label(
@@ -477,28 +485,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
                 .semibold()
                 .color(p.text),
         );
-        if workspace.verified().is_some() {
-            kit::pill(ui, "Verified", p.ok, p);
-        } else {
-            kit::pill(ui, "Not verified", p.muted, p);
-        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let shown = format!("Version {}", workspace.script.current);
-            // Newest first.
-            let versions: Vec<_> = workspace.script.versions.iter().rev().collect();
-            let items: Vec<(String, String)> = versions
-                .iter()
-                .map(|v| (format!("v{} · {}", v.number, v.author.label()), String::new()))
-                .collect();
-            let current = versions.iter().position(|v| v.number == workspace.script.current);
-            ui.add_enabled_ui(!busy, |ui| {
-                if let Some(index) = kit::select_menu(ui, &shown, 220.0, &items, current, p) {
-                    let number = versions[index].number;
-                    if number != workspace.script.current {
-                        restore = Some(number);
-                    }
-                }
-            });
             let label = if workspace.code.is_some() {
                 "Hide script"
             } else {
@@ -509,21 +496,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
                     Some(_) => None,
                     None => Some(CodeView {
                         file: workspace.script.entry.clone(),
-                        editing: None,
                     }),
                 };
             }
         });
     });
-    if let Some(number) = restore {
-        let restored = env
-            .library
-            .restore(&mut workspace.script, number)
-            .and_then(|()| workspace.reload(&env.library));
-        if let Err(err) = restored {
-            toast_error(actions, &err);
-        }
-    }
     if leave {
         state.workspace = None;
         state.scripts = None;
@@ -531,110 +508,44 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
     }
     if workspace.code.is_some() {
         flow::body(ui, "loadtest-code", -flow::FOOTER_HEIGHT, |ui| {
-            code_view(ui, workspace, env, actions)
+            code_view(ui, workspace, env)
         });
         return;
     }
-    flow::stepper(ui, &["Setup", "Verify", "Run"], workspace.step as usize, p);
+    flow::stepper(ui, &["Analyze", "Run"], workspace.step as usize, p);
     ui.add_space(space::M);
     match workspace.step {
-        Step::Setup => setup::show(ui, state, env, actions),
-        Step::Verify => verify::show(ui, state, env, actions),
+        Step::Analyze => setup::show(ui, state, env, actions),
         Step::Run => run::show(ui, state, env, actions),
-    }
-    if matches!(state.ask, Some(Ask::Run)) && state.workspace.as_ref().is_none_or(|w| w.verified().is_none()) {
-        state.ask = None;
     }
 }
 
-/// The script's text, to read or edit.
-fn code_view(ui: &mut egui::Ui, workspace: &mut Workspace, env: &Env, actions: &mut Vec<Action>) {
+/// The script's text, read-only.
+fn code_view(ui: &mut egui::Ui, workspace: &mut Workspace, env: &Env) {
     let p = env.p;
-    let busy = workspace.busy();
     let Some(view) = &mut workspace.code else { return };
     let files: Vec<(String, String)> = workspace
         .sources
         .keys()
         .map(|name| (name.clone(), String::new()))
         .collect();
-    let mut save = None;
-    titled(
-        ui,
-        "Script",
-        &format!("version {}", workspace.script.current),
-        p,
-        |ui| {
-            ui.horizontal(|ui| {
-                let chosen = files.iter().position(|(name, _)| *name == view.file);
-                ui.add_enabled_ui(view.editing.is_none(), |ui| {
-                    if let Some(index) = kit::select_menu(ui, &view.file, 320.0, &files, chosen, p) {
-                        view.file = files[index].0.clone();
-                    }
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &view.editing {
-                    Some(text) => {
-                        if ui.add(Button::new("Save as new version", p).primary()).clicked() {
-                            save = Some(text.clone());
-                        }
-                        if ui.add(Button::new("Discard", p)).clicked() {
-                            view.editing = None;
-                        }
-                    }
-                    None => {
-                        if ui.add_enabled(!busy, Button::new("Edit", p).icon(Icon::Edit)).clicked() {
-                            view.editing = workspace.sources.get(&view.file).cloned();
-                        }
-                    }
-                });
-            });
+    titled(ui, "Script", "", p, |ui| {
+        if files.len() > 1 {
+            let chosen = files.iter().position(|(name, _)| *name == view.file);
+            if let Some(index) = kit::select_menu(ui, &view.file, 320.0, &files, chosen, p) {
+                view.file = files[index].0.clone();
+            }
             ui.add_space(space::S);
-            let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
-            let language = if view.file.ends_with(".ts") { "ts" } else { "js" };
-            code_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(size::CONTROL * 4.0);
-                match &mut view.editing {
-                    Some(text) => {
-                        let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
-                            let mut job = egui_extras::syntax_highlighting::highlight(
-                                ui.ctx(),
-                                ui.style(),
-                                &theme,
-                                buffer.as_str(),
-                                language,
-                            );
-                            job.wrap.max_width = wrap;
-                            ui.fonts_mut(|fonts| fonts.layout_job(job))
-                        };
-                        ui.add(
-                            egui::TextEdit::multiline(text)
-                                .code_editor()
-                                .frame(egui::Frame::NONE)
-                                .desired_width(f32::INFINITY)
-                                .layouter(&mut layouter),
-                        );
-                    }
-                    None => {
-                        let source = workspace.sources.get(&view.file).map_or("", String::as_str);
-                        let mut job =
-                            egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, source, language);
-                        job.wrap.max_width = ui.available_width();
-                        ui.add(egui::Label::new(job).selectable(true));
-                    }
-                }
-            });
-        },
-    );
-    if let Some(text) = save {
-        let file = view.file.clone();
-        view.editing = None;
-        let changed = BTreeMap::from([(file.clone(), text)]);
-        let saved = env
-            .library
-            .change(&mut workspace.script, &changed, Author::You, format!("Edited {file}"))
-            .and_then(|()| workspace.reload(&env.library));
-        if let Err(err) = saved {
-            toast_error(actions, &err);
         }
-    }
+        let theme = egui_extras::syntax_highlighting::CodeTheme::from_style(ui.style());
+        let language = if view.file.ends_with(".ts") { "ts" } else { "js" };
+        code_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(size::CONTROL * 4.0);
+            let source = workspace.sources.get(&view.file).map_or("", String::as_str);
+            let mut job = egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, source, language);
+            job.wrap.max_width = ui.available_width();
+            ui.add(egui::Label::new(job).selectable(true));
+        });
+    });
 }

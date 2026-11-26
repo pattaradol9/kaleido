@@ -82,6 +82,7 @@ pub struct Point {
     pub t: f64,
     pub vus: f64,
     pub rps: f64,
+    pub iterations_per_second: Option<f64>,
     pub p50: Option<f64>,
     pub p95: Option<f64>,
     pub p99: Option<f64>,
@@ -101,6 +102,100 @@ pub struct Endpoint {
     /// Share of requests that failed, in percent.
     pub errors: f64,
 }
+
+/// The HTTP target reported by k6, independently of the script's grouping tag.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HttpTarget {
+    pub origin: String,
+    pub path: String,
+    pub method: String,
+}
+
+impl HttpTarget {
+    pub fn display(&self) -> String {
+        let host = self
+            .origin
+            .split_once("://")
+            .map_or(self.origin.as_str(), |(_, host)| host);
+        format!("{host}{}", self.path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Failure {
+    Dns,
+    Tcp,
+    Tls,
+    Timeout,
+    Http(u16),
+    Other,
+}
+
+impl Failure {
+    fn from_tags(status: Option<u16>, code: Option<u16>, expected: &str) -> Option<Self> {
+        match code {
+            Some(1100..=1199) => return Some(Self::Dns),
+            Some(1200..=1299) => return Some(Self::Tcp),
+            Some(1300..=1399) => return Some(Self::Tls),
+            Some(1050) => return Some(Self::Timeout),
+            _ => {}
+        }
+        match (status, expected) {
+            (Some(100..=599), "true") => None,
+            (Some(code @ 100..=599), "false") | (Some(code @ 400..=599), _) => Some(Self::Http(code)),
+            (_, "false") | (Some(0), _) => Some(Self::Other),
+            (_, _) if code.is_some_and(|n| n > 0) => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Dns => "DNS error".into(),
+            Self::Tcp => "TCP error".into(),
+            Self::Tls => "TLS error".into(),
+            Self::Timeout => "Request timed out".into(),
+            Self::Http(status) => format!("HTTP {status}"),
+            Self::Other => "Request failed".into(),
+        }
+    }
+}
+
+/// Observations since the previous read of the k6 output. The optional target also covers omitted
+/// URL tags and excess URL cardinality.
+#[derive(Debug, Clone, Default)]
+pub struct HttpActivity {
+    pub requests: u64,
+    pub responses: u64,
+    pub failures: BTreeMap<Failure, u64>,
+    pub protocol: Option<&'static str>,
+}
+
+impl HttpActivity {
+    fn record(&mut self, n: u64, status: Option<u16>, code: Option<u16>, expected: &str, proto: &str) {
+        self.requests += n;
+        if let Some(failure) = Failure::from_tags(status, code, expected) {
+            *self.failures.entry(failure).or_default() += n;
+        } else if status.is_some_and(|n| (100..=599).contains(&n)) {
+            self.responses += n;
+        }
+        let protocol = match proto {
+            "HTTP/1.0" => Some("HTTP/1.0"),
+            "HTTP/1.1" => Some("HTTP/1.1"),
+            "HTTP/2" | "HTTP/2.0" => Some("HTTP/2"),
+            "HTTP/3" | "HTTP/3.0" => Some("HTTP/3"),
+            _ => None,
+        };
+        if let Some(protocol) = protocol {
+            self.protocol = Some(match self.protocol {
+                Some(previous) if previous != protocol => "Mixed HTTP",
+                _ => protocol,
+            });
+        }
+    }
+}
+
+pub type HttpBatch = BTreeMap<Option<HttpTarget>, HttpActivity>;
 
 /// Where the average request spent its time, in milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -124,6 +219,7 @@ const PHASES: [(&str, &str); 6] = [
 struct Bucket {
     durations: Histogram,
     requests: u64,
+    iterations: u64,
     outcomes: u64,
     failed: u64,
     vus: Option<f64>,
@@ -162,11 +258,16 @@ pub struct Aggregator {
     last: i64,
     /// When the latest request finished; samples such as VUs go on a little after it.
     last_sent: i64,
+    last_iteration: i64,
     buckets: BTreeMap<i64, Bucket>,
-    endpoints: BTreeMap<(String, String), EndpointSum>,
+    /// Keyed by `(method, origin, path)`. The origin stays in the key even while the report
+    /// shows paths without one, so an endpoint's figures do not split in two when a request
+    /// for a second target arrives part-way through the run.
+    endpoints: BTreeMap<(String, String, String), EndpointSum>,
     pub durations: Histogram,
     phases: [(f64, u64); 6],
     pub requests: u64,
+    pub iterations: u64,
     outcomes: u64,
     failed: u64,
     pub dropped: f64,
@@ -175,6 +276,7 @@ pub struct Aggregator {
     pub checks_failed: u64,
     /// `scheme://host[:port]` of every request.
     pub targets: BTreeSet<String>,
+    http_activity: HttpBatch,
 }
 
 impl Aggregator {
@@ -211,6 +313,23 @@ impl Aggregator {
                 self.requests += value as u64;
                 self.buckets.entry(step).or_default().requests += value as u64;
                 self.endpoint(tag("method"), tag("name"), tag("url")).requests += value as u64;
+                if value >= 1.0 {
+                    let target = super::targets::url_parts(tag("url")).map(|(origin, path)| HttpTarget {
+                        origin,
+                        path,
+                        method: tag("method").to_string(),
+                    });
+                    let key = target.filter(|key| {
+                        self.http_activity.len() < MAX_ENDPOINTS || self.http_activity.contains_key(&Some(key.clone()))
+                    });
+                    self.http_activity.entry(key).or_default().record(
+                        value as u64,
+                        tag("status").parse().ok(),
+                        tag("error_code").parse().ok(),
+                        tag("expected_response"),
+                        tag("proto"),
+                    );
+                }
                 if let Some(target) = origin_of(tag("url")) {
                     self.targets.insert(target);
                 }
@@ -237,6 +356,11 @@ impl Aggregator {
                 self.max_vus = self.max_vus.max(value);
                 self.buckets.entry(step).or_default().vus = Some(value);
             }
+            "iterations" => {
+                self.last_iteration = self.last_iteration.max(at);
+                self.iterations += value as u64;
+                self.buckets.entry(step).or_default().iterations += value as u64;
+            }
             "dropped_iterations" => self.dropped += value,
             "checks" => {
                 if value > 0.0 {
@@ -255,11 +379,17 @@ impl Aggregator {
     }
 
     fn endpoint(&mut self, method: &str, name: &str, url: &str) -> &mut EndpointSum {
-        let mut key = (method.to_string(), endpoint_path(name, url, self.targets.len() > 1));
+        let text = if name.is_empty() || name == url { url } else { name };
+        let origin = split_url(text).map_or_else(String::new, |(origin, _)| origin);
+        let mut key = (method.to_string(), origin, endpoint_path(name, url, false));
         if !self.endpoints.contains_key(&key) && self.endpoints.len() >= MAX_ENDPOINTS {
-            key = (String::new(), OTHER.to_string());
+            key = (String::new(), String::new(), OTHER.to_string());
         }
         self.endpoints.entry(key).or_default()
+    }
+
+    pub fn take_http_activity(&mut self) -> HttpBatch {
+        std::mem::take(&mut self.http_activity)
     }
 
     /// Seconds from the first sample to the last.
@@ -279,7 +409,7 @@ impl Aggregator {
             .buckets
             .iter()
             .rev()
-            .find(|(_, b)| b.requests > 0)
+            .find(|(_, b)| b.requests > 0 || b.iterations > 0)
             .map(|(&step, _)| step);
         let last = sent.or_else(|| self.buckets.keys().next_back().copied());
         let (Some(&from), Some(to)) = (self.buckets.keys().next(), last) else {
@@ -294,13 +424,18 @@ impl Aggregator {
                 vus = bucket.and_then(|b| b.vus).unwrap_or(vus);
                 // The first and last steps are only partly covered by the run.
                 let start = self.origin + step * width;
-                let end = if self.last_sent > 0 { self.last_sent } else { self.last };
+                let end = if self.last_sent > 0 {
+                    self.last_sent.max(self.last_iteration)
+                } else {
+                    self.last
+                };
                 let covered = ((start + width).min(end) - start.max(first)).max(1000);
                 let quantile = |q| bucket.and_then(|b| b.durations.quantile(q));
                 Point {
                     t: (step * BUCKET_SECS) as f64,
                     vus,
                     rps: bucket.map_or(0.0, |b| b.requests as f64 * 1000.0 / covered as f64),
+                    iterations_per_second: Some(bucket.map_or(0.0, |b| b.iterations as f64 * 1000.0 / covered as f64)),
                     p50: quantile(0.50),
                     p95: quantile(0.95),
                     p99: quantile(0.99),
@@ -310,14 +445,20 @@ impl Aggregator {
             .collect()
     }
 
-    /// Every endpoint, the busiest first.
+    /// Every endpoint, the busiest first. Requests past the first target are listed with their
+    /// host, so two systems serving the same path stay apart; one target keeps paths bare.
     pub fn endpoints(&self) -> Vec<Endpoint> {
+        let with_host = self.targets.len() > 1;
         let mut list: Vec<Endpoint> = self
             .endpoints
             .iter()
-            .map(|((method, path), sum)| Endpoint {
+            .map(|((method, origin, path), sum)| Endpoint {
                 method: method.clone(),
-                path: path.clone(),
+                path: if with_host && !origin.is_empty() {
+                    format!("{origin}{path}")
+                } else {
+                    path.clone()
+                },
                 requests: sum.requests,
                 p50: sum.durations.quantile(0.50).unwrap_or_default(),
                 p95: sum.durations.quantile(0.95).unwrap_or_default(),
@@ -419,6 +560,23 @@ mod tests {
         let tags: BTreeMap<_, _> = tags.iter().copied().collect();
         serde_json::json!({"metric": metric, "type": "Point", "data": {"time": time, "value": value, "tags": tags}})
             .to_string()
+    }
+
+    #[test]
+    fn an_endpoint_keeps_its_figures_when_a_second_target_appears() {
+        let mut agg = Aggregator::new(0);
+        let sample = |url: &str| {
+            format!(
+                r#"{{"metric":"http_reqs","type":"Point","data":{{"time":"1970-01-01T00:00:00Z","value":1,"tags":{{"method":"GET","name":"{url}","url":"{url}"}}}}}}"#
+            )
+        };
+        agg.line(&sample("https://a.test/x"));
+        agg.line(&sample("https://b.test/y"));
+        agg.line(&sample("https://a.test/x"));
+        let endpoints = agg.endpoints();
+        assert_eq!(endpoints.len(), 2, "{endpoints:?}");
+        let a = endpoints.iter().find(|e| e.requests == 2).unwrap();
+        assert_eq!(a.path, "https://a.test/x");
     }
 
     #[test]

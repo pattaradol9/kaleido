@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::preflight::{secrets, strip_comments, writes_data};
+pub use super::targets::{TargetAnalysis, targets, targets_for};
 
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("valid pattern")
@@ -336,5 +337,50 @@ export default async function () {
         assert_eq!(computed.len(), 1);
         // A method called `open` is not the file function.
         assert_eq!(references("ws.open('wss://a'); socket.open( x )"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn static_targets_resolve_env_and_templates() {
+        let sources = BTreeMap::from([(
+            "main.js".to_string(),
+            r#"
+import http from 'k6/http';
+import { uuid } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
+
+const BASE = __ENV.BASE_URL || 'https://shop.example.com';
+const API = `${BASE}/v1`;
+export default function () {
+  http.get(`${API}/orders/${id}?page=1`);
+  http.post('https://auth.example.com/token');
+  http.get(BASE + '/health');
+}
+"#
+            .to_string(),
+        )]);
+        let analysis = targets(&sources, &BTreeMap::new());
+        let urls: Vec<_> = analysis
+            .requests
+            .iter()
+            .map(|r| format!("{}{}", r.origin, r.path))
+            .collect();
+        assert!(
+            urls.contains(&"https://shop.example.com/v1/orders/:param".to_string()),
+            "{urls:?}"
+        );
+        assert!(urls.contains(&"https://auth.example.com/token".to_string()), "{urls:?}");
+        assert!(
+            urls.contains(&"https://shop.example.com/health".to_string()),
+            "{urls:?}"
+        );
+        assert!(!urls.iter().any(|u| u.contains("jslib.k6.io")), "{urls:?}");
+
+        let override_env = BTreeMap::from([("BASE_URL".to_string(), "https://staging.example.com".to_string())]);
+        let overridden = targets(&sources, &override_env);
+        assert!(
+            overridden
+                .requests
+                .iter()
+                .any(|r| r.origin == "https://staging.example.com" && r.path == "/v1/orders/:param")
+        );
     }
 }

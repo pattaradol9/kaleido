@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::record::{Event, GeneratorSample, Node, Recording, Workload};
+use super::record::{Event, GeneratorSample, Node, Recording, Workload, WorkloadRef};
 use super::stats::{Aggregator, Endpoint, Phase, Point};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,8 @@ impl Verdict {
 pub struct Totals {
     pub requests: u64,
     pub rps: f64,
+    pub iterations: Option<u64>,
+    pub iterations_per_second: Option<f64>,
     pub p50: Option<f64>,
     pub p95: Option<f64>,
     pub p99: Option<f64>,
@@ -94,6 +96,8 @@ pub struct Report {
     pub k6_version: String,
     pub targets: Vec<String>,
     pub namespaces: Vec<String>,
+    /// None identifies reports saved before individual workload selection.
+    pub selected_workloads: Option<Vec<WorkloadRef>>,
     pub verdict: Verdict,
     /// Why, when k6 ended with an error.
     pub message: String,
@@ -130,15 +134,19 @@ pub fn from_k6(report: &mut Report, figures: &Aggregator, summary: Option<&Value
     let h = &figures.durations;
     report.duration_secs = report.duration_secs.max(figures.span_secs());
     let requests = metric("http_reqs", "count").map_or(figures.requests, |n| n as u64);
+    let iterations = metric("iterations", "count").map_or(figures.iterations, |n| n as u64);
     report.totals = Totals {
         requests,
+        iterations: Some(iterations),
+        iterations_per_second: metric("iterations", "rate")
+            .or_else(|| (report.duration_secs > 0.0).then(|| iterations as f64 / report.duration_secs)),
         rps: metric("http_reqs", "rate").unwrap_or_else(|| requests as f64 / figures.span_secs().max(1.0)),
         p50: metric("http_req_duration", "med").or_else(|| h.quantile(0.50)),
         p95: metric("http_req_duration", "p(95)").or_else(|| h.quantile(0.95)),
         p99: metric("http_req_duration", "p(99)").or_else(|| h.quantile(0.99)),
         errors: metric("http_req_failed", "value").map_or_else(|| figures.error_percent(), |v| v * 100.0),
         max_vus: figures.max_vus as u64,
-        dropped: figures.dropped as u64,
+        dropped: metric("dropped_iterations", "count").unwrap_or(figures.dropped) as u64,
         checks_passed: figures.checks_passed,
         checks_failed: figures.checks_failed,
     };
@@ -162,6 +170,10 @@ pub fn from_k6(report: &mut Report, figures: &Aggregator, summary: Option<&Value
 
 pub fn from_recording(report: &mut Report, recording: &Recording) {
     report.workloads = recording.workloads();
+    let missed_p95 = report.thresholds.iter().any(|threshold| {
+        threshold.metric == "http_req_duration" && threshold.expression.starts_with("p(95)") && !threshold.passed
+    });
+    super::scaling::analyze_workloads(&mut report.workloads, report.duration_secs, missed_p95);
     report.nodes = recording.nodes();
     report.generator = recording.generator.clone();
     report.events = recording.events.clone();

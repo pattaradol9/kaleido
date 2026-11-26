@@ -1,15 +1,15 @@
-//! The Load Test page. Scripts are uploaded into Kaleido, then taken through three steps: what
-//! the script needs, trial runs (with AI fixes) until it passes, and the load test itself. Reports
-//! are read here; exporting one as HTML is optional.
+//! The Load Test page. Scripts are analyzed statically to find what they need and which cluster
+//! workloads to focus on, then run with cluster resource recording. Reports are read here;
+//! exporting one as HTML is optional.
 
 mod home;
+mod pipeline;
 mod report;
 mod run;
 mod setup;
-mod verify;
 mod workspace;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,10 +18,9 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 use super::{Button, margin_xy, radius, size, space, text, width};
 use crate::app::{Action, ClusterView};
 use crate::k8s::conn::Connection;
-use crate::loadtest::fixer::{self, Line as DiffLine};
 use crate::loadtest::library::{Library, Script};
+use crate::loadtest::record::WorkloadRef;
 use crate::loadtest::report::{self as reports, Report, Verdict};
-use crate::loadtest::session::Asker;
 use crate::settings::{LoadTestPrefs, Settings};
 use crate::task::{Task, poll};
 use crate::theme::{Palette, Weight as _};
@@ -41,24 +40,16 @@ enum HomeTab {
 /// A question waiting for an answer in a dialog.
 #[derive(Clone, PartialEq)]
 enum Ask {
-    /// Start sending trial requests.
-    Verify,
     Run,
     DeleteReport,
     DeleteScript(String),
 }
 
-/// The AI that fixes scripts, and what to call it where the person agrees to use it.
-#[derive(Clone)]
-struct Ai {
-    label: String,
-    asker: Asker,
-}
-
 #[derive(Default)]
 pub struct LoadTestState {
     prefs_loaded: bool,
-    namespaces: BTreeSet<String>,
+    legacy_namespaces: BTreeSet<String>,
+    workloads_by_script: BTreeMap<String, Vec<WorkloadRef>>,
     quiet_secs: u64,
     tester: String,
     home_tab: HomeTab,
@@ -72,10 +63,6 @@ pub struct LoadTestState {
     report: Option<Box<Report>>,
     export: Option<Task<Option<PathBuf>>>,
     ask: Option<Ask>,
-    /// Show every AI change before applying it.
-    ask_every: bool,
-    /// Stands in for the configured AI connection, in tests.
-    ai_override: Option<Ai>,
 }
 
 impl LoadTestState {
@@ -83,14 +70,6 @@ impl LoadTestState {
     pub fn use_library(&mut self, folder: PathBuf) {
         self.library = Some(Library::new(folder));
         self.scripts = None;
-    }
-
-    /// Answers requests for fixes with `asker`, in place of the configured AI.
-    pub fn use_asker(&mut self, label: &str, asker: Asker) {
-        self.ai_override = Some(Ai {
-            label: label.to_string(),
-            asker,
-        });
     }
 
     /// Uploads the script at `path`, as choosing it in the file dialog does.
@@ -110,37 +89,37 @@ impl LoadTestState {
         self.report = Some(Box::new(report));
     }
 
-    /// Whether an upload, a trial, a fix or a run is under way.
+    /// Whether an upload or a run is under way.
     pub fn busy(&self) -> bool {
         self.upload.is_some() || self.workspace.as_ref().is_some_and(Workspace::busy)
     }
 
-    /// Whether the open script passed a trial run with its present values.
-    pub fn is_verified(&self) -> bool {
-        self.workspace.as_ref().is_some_and(|w| w.verified().is_some())
-    }
-
-    fn load_prefs(&mut self, prefs: Option<&LoadTestPrefs>, selected: &BTreeSet<String>) {
+    fn load_prefs(&mut self, prefs: Option<&LoadTestPrefs>) {
         if self.prefs_loaded {
             return;
         }
         self.prefs_loaded = true;
         match prefs {
             Some(prefs) => {
-                self.namespaces = prefs.namespaces.iter().cloned().collect();
+                self.legacy_namespaces = prefs.namespaces.iter().cloned().collect();
+                self.workloads_by_script.clone_from(&prefs.workloads_by_script);
                 self.quiet_secs = prefs.quiet_secs;
                 self.tester = prefs.tester.clone();
             }
             None => {
-                self.namespaces = selected.clone();
                 self.quiet_secs = 30;
             }
         }
     }
 
     fn prefs(&self) -> LoadTestPrefs {
+        let mut workloads_by_script = self.workloads_by_script.clone();
+        if let Some(workspace) = &self.workspace {
+            workloads_by_script.insert(workspace.script.id.clone(), workspace.watched.iter().cloned().collect());
+        }
         LoadTestPrefs {
-            namespaces: self.namespaces.iter().cloned().collect(),
+            namespaces: self.legacy_namespaces.iter().cloned().collect(),
+            workloads_by_script,
             quiet_secs: self.quiet_secs,
             tester: self.tester.clone(),
         }
@@ -159,37 +138,6 @@ struct Env<'a> {
     p: &'a Palette,
 }
 
-impl Env<'_> {
-    /// The AI to ask: the default connection, falling back to the others.
-    fn ai(&self, state: &LoadTestState) -> Option<Ai> {
-        if let Some(ai) = &state.ai_override {
-            return Some(ai.clone());
-        }
-        let connections = self.settings.ai_attempts();
-        let first = connections.first()?;
-        let label = format!("{} · {}", first.name, first.chat_model());
-        let asker: Asker = Arc::new(move |system, question| {
-            let connections = connections.clone();
-            Box::pin(async move {
-                crate::ai::with_failover(connections, |connection, key| {
-                    let model = connection.chat_model().to_owned();
-                    crate::ai::complete(
-                        connection.provider,
-                        connection.endpoint,
-                        model,
-                        key,
-                        system.clone(),
-                        question.clone(),
-                        crate::ai::AGENT_MAX_TOKENS,
-                    )
-                })
-                .await
-            })
-        });
-        Some(Ai { label, asker })
-    }
-}
-
 pub fn show(
     ui: &mut egui::Ui,
     view: &mut ClusterView,
@@ -201,7 +149,7 @@ pub fn show(
     let cluster_id = view.entry.id.clone();
     let context = view.entry.context.clone();
     let state = &mut view.load_test;
-    state.load_prefs(settings.load_tests.get(&cluster_id), &view.namespaces);
+    state.load_prefs(settings.load_tests.get(&cluster_id));
     let save = !settings.read_only;
     // The demo and tests keep their copies out of the person's settings.
     let library = state.library.get_or_insert_with(|| {
@@ -243,10 +191,6 @@ fn receive(state: &mut LoadTestState, ctx: &egui::Context, env: &Env, actions: &
                 state.scripts = None;
                 match Workspace::open(&env.library, script) {
                     Ok(workspace) => {
-                        // With nothing left to fill in, the trial run is the next thing to do.
-                        if workspace.blocker().is_none() {
-                            state.ask = Some(Ask::Verify);
-                        }
                         state.workspace = Some(workspace);
                     }
                     Err(err) => toast_error(actions, &err),
@@ -310,7 +254,6 @@ fn confirmations(ctx: &egui::Context, state: &mut LoadTestState, env: &Env, acti
     let p = env.p;
     let (mut close, mut yes) = (false, false);
     match &ask {
-        Ask::Verify => verify::consent(ctx, state, env, actions),
         Ask::Run => run::confirm(ctx, state, env, actions),
         Ask::DeleteReport | Ask::DeleteScript(_) => {
             let (title, subtitle) = match ask {
@@ -320,7 +263,7 @@ fn confirmations(ctx: &egui::Context, state: &mut LoadTestState, env: &Env, acti
                 ),
                 _ => (
                     "Delete this script?",
-                    "Kaleido's copy and its versions are removed. The original file and saved reports are kept.",
+                    "Kaleido's copy is removed. The original file and saved reports are kept.",
                 ),
             };
             close |= dialog(
@@ -357,7 +300,7 @@ fn confirmations(ctx: &egui::Context, state: &mut LoadTestState, env: &Env, acti
                     state.workspace = None;
                 }
             }
-            Ask::Verify | Ask::Run => {}
+            Ask::Run => {}
         }
     } else if close {
         state.ask = None;
@@ -435,112 +378,6 @@ fn code_frame(p: &Palette) -> egui::Frame {
         .inner_margin(margin_xy(space::M, space::S))
 }
 
-/// The changed lines of one file, removed ones tinted red and added ones green.
-fn diff(ui: &mut egui::Ui, file: &str, lines: &[DiffLine], p: &Palette) {
-    ui.label(RichText::new(file).monospace().size(text::S).color(p.muted));
-    code_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        // A gap keeps the tint of one line off the underscores of the line above.
-        ui.spacing_mut().item_spacing.y = space::XXS;
-        for line in lines {
-            let (mark, content, fill) = match line {
-                DiffLine::Same(l) => (" ", l.clone(), None),
-                DiffLine::Removed(l) => ("-", l.clone(), Some(p.tint(p.error, p.terminal_bg, 0.22))),
-                DiffLine::Added(l) => ("+", l.clone(), Some(p.tint(p.ok, p.terminal_bg, 0.18))),
-                DiffLine::Skipped(n) => {
-                    ui.label(
-                        RichText::new(format!("  … {n} unchanged line(s)"))
-                            .size(text::S)
-                            .color(p.muted),
-                    );
-                    continue;
-                }
-            };
-            let mut text = RichText::new(format!("{mark} {content}"))
-                .monospace()
-                .size(text::S)
-                .color(p.terminal_fg);
-            if let Some(fill) = fill {
-                text = text.background_color(fill);
-            }
-            ui.add(egui::Label::new(text).wrap().selectable(true));
-        }
-    });
-}
-
-/// The difference between two sets of script files, file by file.
-fn changes(
-    before: &std::collections::BTreeMap<String, String>,
-    after: &std::collections::BTreeMap<String, String>,
-) -> Vec<(String, Vec<DiffLine>)> {
-    after
-        .iter()
-        .filter(|(name, text)| before.get(*name) != Some(text))
-        .map(|(name, text)| {
-            let was = before.get(name).map_or("", String::as_str);
-            (name.clone(), fixer::diff(was, text))
-        })
-        .collect()
-}
-
-/// The round mark beside a banner's title.
-#[derive(Clone, Copy, PartialEq)]
-enum Mark {
-    Good,
-    Bad,
-    Attention,
-    Idle,
-    Working,
-}
-
-/// A card that says where things stand: a mark, a title, a line under it, and whatever `body`
-/// adds below.
-fn banner(ui: &mut egui::Ui, mark: Mark, title: &str, detail: &str, p: &Palette, body: impl FnOnce(&mut egui::Ui)) {
-    super::card(ui, p, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = space::M;
-            let side = 36.0;
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-            let color = match mark {
-                Mark::Good => p.ok,
-                Mark::Bad => p.error,
-                Mark::Attention => p.warning,
-                Mark::Idle => p.muted,
-                Mark::Working => p.accent,
-            };
-            let painter = ui.painter();
-            painter.circle_filled(rect.center(), side / 2.0, p.tint(color, p.card, 0.16));
-            match mark {
-                Mark::Good => super::Icon::Check.paint(painter, rect.center(), 18.0, color),
-                Mark::Working => {
-                    ui.put(rect.shrink(8.0), egui::Spinner::new().color(color));
-                }
-                Mark::Idle => super::Icon::Play.paint(painter, rect.center(), 14.0, color),
-                Mark::Bad | Mark::Attention => {
-                    painter.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "!",
-                        egui::FontId::new(text::XL, crate::theme::semibold()),
-                        color,
-                    );
-                }
-            }
-            ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = space::XXS;
-                ui.label(RichText::new(title).size(text::L).semibold().color(p.text));
-                if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());
-                }
-            });
-        });
-        body(ui);
-    });
-    super::card_gap(ui);
-}
-
 fn verdict_color(verdict: Verdict, p: &Palette) -> Color32 {
     match verdict {
         Verdict::Passed => p.ok,
@@ -559,19 +396,4 @@ fn when(ms: i64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_changed_files_are_compared() {
-        let files = |a: &str, b: &str| {
-            std::collections::BTreeMap::from([("a.js".to_string(), a.to_string()), ("b.js".to_string(), b.to_string())])
-        };
-        let found = changes(&files("1", "2"), &files("1", "3"));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, "b.js");
-    }
 }
