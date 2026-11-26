@@ -84,6 +84,7 @@ pub fn show(
             Page::IstioDashboard => super::istio_dashboard::show(ui, view, &conn, settings, p, actions),
             Page::IstioUpgrade => super::istio::show(ui, view, &conn, settings, p, actions),
             Page::Chat => super::chat::page(ui, view, &conn, settings, p, actions),
+            Page::LoadTest => super::loadtest::show(ui, view, &conn, settings, p, actions),
         });
     if view.details.is_some() {
         super::details::drawer(root.ctx(), content, view, &conn, settings, p, forwards, actions);
@@ -967,6 +968,7 @@ fn page_location(page: &Page, istio_setup: bool) -> (String, String) {
         Page::IstioDashboard => fixed("Istio", "Dashboard"),
         Page::IstioUpgrade => fixed("Istio", page_title(page, "Upgrade", istio_setup)),
         Page::Chat => fixed("AI Assistant", "AI Assistant"),
+        Page::LoadTest => fixed("Load Test", "Load Test"),
         Page::Kind(key) => (kinds::section_of(page).to_string(), kinds::title_for(key)),
     }
 }

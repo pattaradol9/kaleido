@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="th" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load Test Pre-flight (ตัวอย่าง)</title>
+<style>
+:root{
+  --page:#f4f4f7; --card:#fff; --ink:#191919; --muted:#62656f; --grid:#e7e7ec; --axis:#c2c2c8; --border:#e1e2e8;
+  --accent:#5b5ff0; --onaccent:#fff; --s1:#257de0; --good:#0aac23; --warn:#fbb315; --crit:#dc3c3d;
+  --goodink:#006c10; --critink:#b42324; --soft:#f6f6f9; --add:#e3f6e5; --del:#fdeaea;
+}
+:root[data-theme="dark"]{
+  --page:#0b0b0d; --card:#191919; --ink:#efefef; --muted:#9c9ea8; --grid:#2c2d33; --axis:#474850; --border:#2c2d34;
+  --accent:#7178f8; --s1:#338ced; --goodink:#53c556; --critink:#ff8586; --soft:#202127; --add:#12301a; --del:#3a1a1c;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1120px;margin:0 auto;padding:20px 16px 48px}
+.toolbar{display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-bottom:10px;flex-wrap:wrap}
+.sample{margin-right:auto;border:1px solid var(--warn);border-radius:6px;padding:3px 10px;font-size:13px}
+button{font:inherit;font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--border);border-radius:6px;padding:5px 12px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--onaccent);font-weight:600}
+button:disabled{opacity:.45;cursor:default;border-color:var(--border)}
+section,.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin-bottom:14px}
+h1{font-size:20px;margin:0}
+h2{font-size:14px;margin:0 0 8px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.sub{color:var(--muted);font-size:13px;font-weight:400}
+.head{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.head .grow{margin-right:auto}
+.steps{display:flex;gap:8px;margin:14px 0 0;flex-wrap:wrap}
+.step{flex:1 1 200px;border-top:3px solid var(--grid);padding-top:7px;font-size:13px;color:var(--muted)}
+.step b{display:block;color:var(--ink)}
+.step.done{border-color:var(--good)} .step.now{border-color:var(--accent)}
+.fields{display:flex;gap:10px 22px;flex-wrap:wrap;margin-top:14px;font-size:13px}
+.fields label{display:flex;gap:8px;align-items:center;color:var(--muted)}
+.fields input{font:inherit;color:var(--ink);background:var(--soft);border:1px solid var(--border);border-radius:6px;padding:4px 8px;min-width:240px}
+.chip{background:var(--soft);border:1px solid var(--border);border-radius:20px;padding:1px 10px;color:var(--ink)}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
+.counts{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.count{display:flex;gap:8px;align-items:center;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:6px 14px;font-size:13px}
+.count b{font-size:18px}
+.mark{width:20px;height:20px;border-radius:50%;display:inline-grid;place-items:center;font-size:12px;font-weight:700;flex:none}
+.mark.block{background:var(--crit);color:#fff} .mark.warn{background:var(--warn);color:#0b0b0b}
+.mark.info{border:2px solid var(--s1);color:var(--s1)} .mark.ok{background:var(--good);color:#fff}
+.mark.wait{border:2px dashed var(--axis);color:var(--muted)}
+.item{border-top:1px solid var(--grid);padding:10px 0}
+.row{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:10px;align-items:start}
+.row .title{font-weight:600;font-size:13.5px}
+.row.quiet .title{font-weight:400}
+.row .why{color:var(--muted);font-size:13px}
+.actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.detail{margin:9px 0 0 30px;background:var(--soft);border-radius:8px;padding:10px 12px;font-size:13px}
+pre{margin:0;font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto}
+pre span{display:block;padding:0 6px;white-space:pre;min-width:max-content}
+pre .add{background:var(--add)} pre .del{background:var(--del)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;color:var(--muted);font-weight:500;border-bottom:1px solid var(--axis);padding:4px 6px}
+td{border-bottom:1px solid var(--grid);padding:5px 6px;vertical-align:top}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.big{font-size:24px;font-weight:650;line-height:1.3}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.pair div{background:var(--soft);border-radius:8px;padding:8px 10px}
+.pair span{display:block;color:var(--muted);font-size:12px}
+svg{display:block;width:100%}
+svg text{font:11px system-ui,sans-serif;fill:var(--muted)}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;padding:16px;z-index:5}
+#modal.open{display:grid}
+#dialog{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;width:min(660px,100%);max-height:86vh;overflow:auto}
+#dialog h2{font-size:16px}
+#dialog .box{background:var(--soft);border-radius:8px;padding:10px 12px;margin:10px 0}
+#dialog .foot{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
+#dialog label{display:flex;gap:9px;align-items:flex-start;margin:7px 0}
+@media (max-width:900px){.layout{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:20px minmax(0,1fr)}.actions{grid-column:2;justify-content:flex-start}}
+</style>
+</head>
+<body>
+<main>
+  <div class="toolbar">
+    <span class="sample">⚠ ข้อมูลสมมติทั้งหมด ปุ่มเป็นการจำลอง ไม่มีการยิง request หรือแก้อะไรจริง</span>
+    <button id="reset">เริ่มใหม่</button>
+    <button id="theme">สลับธีม</button>
+  </div>
+
+  <section>
+    <div class="head">
+      <div class="grow"><h1>Load Test › checkout.js</h1><div class="sub">ตรวจก่อนรัน · cluster <b>demo-uat</b></div></div>
+      <button id="again">ตรวจอีกครั้ง</button>
+      <button id="smoke">ลองยิง 1 รอบ</button>
+      <button id="ai">✦ ให้ AI ช่วยปรับสคริปต์</button>
+      <button id="run" class="primary">Run</button>
+    </div>
+    <div class="fields">
+      <label>BASE_URL <input value="https://shop.example.com" aria-label="BASE_URL"></label>
+      <label>API_TOKEN <input type="password" value="demo-token" aria-label="API_TOKEN"></label>
+      <label>Namespace ที่เฝ้า <span class="chip">shop</span><span class="chip">ingress-nginx</span></label>
+    </div>
+    <div class="steps" id="steps"></div>
+  </section>
+
+  <div class="counts" id="counts"></div>
+  <div class="layout">
+    <div id="groups"></div>
+    <div id="side"></div>
+  </div>
+</main>
+<div id="modal"><div id="dialog" role="dialog" aria-modal="true"></div></div>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+const fresh = () => ({ smoke: 'no', applied: new Set(), open: new Set(), rate: false, ulimit: false, agent: false, ran: false });
+let S = fresh();
+
+/* The made-up script. Each fix replaces the lines it owns, so a diff is the old and new lines. */
+const FIX = {
+  token: { at: 'token', old: ["const TOKEN = 'sk-demo-••••••••';"], new: ["const TOKEN = __ENV.API_TOKEN;"] },
+  stats: { at: 'stats', old: [], new: ["  summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],"] },
+  errors: { at: 'errors', old: [], new: ["    http_req_failed: ['rate<0.01'],"] },
+  name: { at: 'cart', old: ["  http.get(`${BASE}/api/cart/${cartId}`, params);"], new: ["  http.get(`${BASE}/api/cart/${cartId}`,", "    { ...params, tags: { name: '/api/cart/:id' } });"] },
+  check: { at: 'checkout', old: ["  http.post(`${BASE}/api/checkout`, JSON.stringify({ cartId }), params);"], new: ["  const res = http.post(`${BASE}/api/checkout`,", "    JSON.stringify({ cartId }), params);", "  check(res, { 'checkout 201': (r) => r.status === 201 });"] }
+};
+const SCRIPT = [
+  "import http from 'k6/http';",
+  { id: 'import' },
+  "",
+  "const BASE = __ENV.BASE_URL;",
+  { id: 'token' },
+  "",
+  "export const options = {",
+  { id: 'stats' },
+  "  stages: [",
+  "    { duration: '6m', target: 200 },",
+  "    { duration: '7m', target: 200 },",
+  "    { duration: '2m', target: 0 },",
+  "  ],",
+  "  thresholds: {",
+  "    http_req_duration: ['p(95)<300'],",
+  { id: 'errors' },
+  "  },",
+  "};",
+  "",
+  "export default function () {",
+  "  const params = { headers: { Authorization: `Bearer ${TOKEN}` } };",
+  "  const cartId = `c-${__VU}-${__ITER}`;",
+  "  http.get(`${BASE}/api/products`, params);",
+  { id: 'cart' },
+  { id: 'checkout' },
+  "  sleep(1);",
+  "}"
+];
+function scriptLines() {
+  const done = S.applied;
+  return SCRIPT.flatMap(line => {
+    if (typeof line === 'string') return [[line, false]];
+    if (line.id === 'import') return [[done.has('check') ? "import { check, sleep } from 'k6';" : "import { sleep } from 'k6';", done.has('check')]];
+    const [key, f] = Object.entries(FIX).find(([, f]) => f.at === line.id);
+    return (done.has(key) ? f.new : f.old).map(t => [t, done.has(key)]);
+  });
+}
+const diff = key => '<pre>' + FIX[key].old.map(l => `<span class="del">- ${esc(l)}</span>`).join('') + FIX[key].new.map(l => `<span class="add">+ ${esc(l)}</span>`).join('') + '</pre>';
+
+function scriptItem(key, title, why, fixedTitle) {
+  return S.applied.has(key)
+    ? { level: 'ok', title: fixedTitle }
+    : { id: key, level: 'warn', title, why, label: 'ดู diff', detail: diff(key), buttons: [['apply:' + key, 'ใช้การแก้นี้']] };
+}
+
+function groups() {
+  const smoked = S.smoke === 'done';
+  const rate = !smoked
+    ? { level: 'wait', title: 'จับคู่ URL กับ Ingress, rate limit และ timeout', why: 'ต้องรู้ก่อนว่าสคริปต์ยิง URL ไหน กด “ลองยิง 1 รอบ”' }
+    : S.rate
+      ? { level: 'ok', title: 'Rate limit ไม่ขวางโหลดจากเครื่องนี้' }
+      : { id: 'rate', level: 'block', title: 'Ingress จำกัด 100 req/s ต่อ IP แต่สคริปต์น่าจะยิงราว 490 req/s', why: 'โหลดทั้งหมดมาจากเครื่องเดียว request ส่วนใหญ่น่าจะถูกปฏิเสธ (503) ผลทดสอบจะใช้ไม่ได้', label: 'ดูหลักฐาน',
+          detail: "<div>Ingress <code>shop/shop-web</code></div><pre><span>metadata:</span><span>  annotations:</span><span class=\"del\">    nginx.ingress.kubernetes.io/limit-rps: \"100\"</span></pre><p>ทางเลือก: เพิ่ม IP ของเครื่องยิงใน <code>limit-whitelist</code> ชั่วคราว หรือถ้าต้องการทดสอบ rate limit ด้วย ให้ลดโหลดในสคริปต์ Kaleido จะไม่แก้ cluster ให้เอง</p>",
+          buttons: [['yaml', 'เปิด YAML ของ Ingress'], ['rate', 'จำลองว่าแก้แล้ว']] };
+  return [
+    { name: 'สคริปต์', items: [
+      scriptItem('token', 'มี token ฝังอยู่ในไฟล์', 'เสี่ยงหลุดเมื่อแชร์ไฟล์หรือ commit', 'อ่าน token จาก environment'),
+      scriptItem('name', 'URL ของ cart ต่างกันทุก request และไม่ได้ตั้ง name', 'รายงานจะแยกตาม endpoint ไม่ได้ และ k6 ใช้ memory เพิ่มมาก', 'URL ของ cart จัดกลุ่มแล้ว'),
+      scriptItem('errors', 'ไม่มี threshold ของ error rate', 'ถ้า request ล้มเหลวจำนวนมาก ผลอาจยังขึ้นว่าผ่าน', 'มี threshold ของ error rate'),
+      scriptItem('check', 'ไม่มี check() ของ checkout', smoked ? 'ลองยิงแล้ว checkout ตอบ 201 ควรตรวจให้ตรง' : 'ไม่รู้ว่าคำสั่งซื้อสำเร็จจริงไหม', 'มี check() ของ checkout'),
+      scriptItem('stats', 'ไม่ได้เก็บ p99', 'รายงานจะไม่มีค่า p99 ในผลสรุป', 'เก็บ p99 แล้ว'),
+      { level: 'ok', title: 'อ่านด้วย k6 inspect ผ่าน: ramping-vus สูงสุด 200 VUs, 15 นาที' }
+    ] },
+    { name: 'Cluster demo-uat', items: [
+      rate,
+      smoked ? { id: 'map', level: 'ok', title: 'ทั้ง 3 path จับคู่กับ Ingress และมี pod พร้อมรับ', label: 'ดูเส้นทาง', detail: '<table><tr><th>Path</th><th>Ingress</th><th>Service</th><th class="num">Pod พร้อม</th></tr><tr><td><code>/api/products</code></td><td>shop-web</td><td>cart-api</td><td class="num">3/3</td></tr><tr><td><code>/api/cart/*</code></td><td>shop-web</td><td>cart-api</td><td class="num">3/3</td></tr><tr><td><code>/api/checkout</code></td><td>shop-web</td><td>checkout-api → payment-api</td><td class="num">3/3 · 2/2</td></tr></table><p>ปลายทางที่ checkout-api เรียกต่อ เป็นข้อมูลจาก Traffic agent ถ้าไม่ได้ติดตั้งจะเห็นแค่ service แรก</p>' } : null,
+      { id: 'hpa', level: 'info', title: 'payment-api ไม่มี HPA (2 replicas, CPU limit 500m)', why: 'ถ้าเป็นคอขวด จะไม่ scale เอง ทดสอบต่อได้', label: 'ดูหลักฐาน', detail: '<table><tr><th>Workload</th><th>Replicas</th><th>HPA</th><th>CPU request / limit</th></tr><tr><td>checkout-api</td><td>3</td><td>3–8</td><td>300m / 1000m</td></tr><tr><td>cart-api</td><td>3</td><td>ไม่มี</td><td>200m / 800m</td></tr><tr><td>payment-api</td><td>2</td><td>ไม่มี</td><td>250m / 500m</td></tr></table>' },
+      { level: 'ok', title: 'ResourceQuota ของ namespace shop พอให้ HPA scale ถึงสูงสุด' }
+    ] },
+    { name: 'เครื่องยิง', items: [
+      S.ulimit ? { level: 'ok', title: 'จะรัน k6 ด้วย ulimit -n 10240' }
+        : { id: 'ulimit', level: 'warn', title: 'เปิดไฟล์ได้สูงสุด 256 อาจไม่พอสำหรับ 200 VUs', why: 'อาจเจอ “too many open files” ซึ่งเป็นปัญหาของเครื่องยิง ไม่ใช่ของระบบ', buttons: [['ulimit', 'ให้ Kaleido ตั้งตอนรัน']] },
+      { level: 'ok', title: 'CPU ว่าง 8 cores, memory ว่าง 11 GB' }
+    ] },
+    { name: 'การเก็บข้อมูลสำหรับรายงาน', items: [
+      { level: 'ok', title: 'metrics-server พร้อม' },
+      { level: 'ok', title: 'มีสิทธิ์ nodes/proxy อ่าน CPU throttling ได้' },
+      S.agent ? { level: 'ok', title: 'Traffic agent พร้อมครบทุก node' }
+        : { id: 'agent', level: 'info', title: 'ยังไม่ได้ติดตั้ง Traffic agent', why: 'รายงานจะไม่มีส่วน “ช้าที่ช่วงไหน” · agent ต้องใช้สิทธิ์เพิ่มและกิน resource บน node', buttons: [['agent', 'ติดตั้ง (จำลอง)']] }
+    ] }
+  ].map(g => ({ ...g, items: g.items.filter(Boolean) }));
+}
+
+const GLYPH = { block: '✕', warn: '!', info: 'i', ok: '✓', wait: '…' };
+const WORD = { block: 'ต้องแก้', warn: 'ควรแก้', info: 'แนะนำ', ok: 'ผ่าน', wait: 'รอตรวจ' };
+const mark = l => `<span class="mark ${l}" title="${WORD[l]}">${GLYPH[l]}</span>`;
+const count = (all, l) => all.filter(i => i.level === l).length;
+
+function item(i) {
+  const buttons = i.detail ? `<button data-do="open:${i.id}">${S.open.has(i.id) ? 'ซ่อน' : i.label}</button>` : (i.buttons || []).map(([a, t]) => `<button data-do="${a}">${t}</button>`).join('');
+  const extra = i.detail && S.open.has(i.id) ? `<div class="detail">${i.detail}${i.buttons ? `<div class="actions" style="margin-top:9px">${i.buttons.map(([a, t]) => `<button data-do="${a}">${t}</button>`).join('')}</div>` : ''}</div>` : '';
+  return `<div class="item"><div class="row ${i.level === 'ok' ? 'quiet' : ''}">${mark(i.level)}<div><div class="title">${i.title}</div>${i.why ? `<div class="why">${i.why}</div>` : ''}</div><div class="actions">${buttons}</div></div>${extra}</div>`;
+}
+
+function plan() {
+  const pts = [[0, 0], [6, 200], [13, 200], [15, 0]], X = t => 30 + t / 15 * 262, Y = v => 8 + (1 - v / 250) * 86;
+  let g = [0, 125, 250].map(v => `<line x1="30" x2="292" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="24" y="${Y(v) + 4}" text-anchor="end">${v}</text>`).join('');
+  g += [0, 6, 13].map(t => `<text x="${X(t)}" y="110" text-anchor="middle">${t}:00</text>`).join('') + `<text x="${X(15)}" y="110" text-anchor="end" dx="8">15</text>`;
+  const line = pts.map(([t, v]) => `${X(t)},${Y(v)}`).join(' ');
+  g += `<polygon points="${line}" fill="var(--s1)" opacity=".12"/><polyline points="${line}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round"/>`;
+  return `<svg viewBox="0 0 304 116" role="img" aria-label="จำนวน VUs ตามเวลา: ขึ้นถึง 200 ใน 6 นาที คงไว้ 7 นาที แล้วลงใน 2 นาที">${g}</svg>`;
+}
+
+function side() {
+  const smoked = S.smoke === 'done';
+  const smoke = smoked
+    ? `<table><tr><th>Request</th><th class="num">Status</th><th class="num">เวลา</th></tr><tr><td><code>GET /api/products</code></td><td class="num">✓ 200</td><td class="num">41 ms</td></tr><tr><td><code>GET /api/cart/c-1-0</code></td><td class="num">✓ 200</td><td class="num">63 ms</td></tr><tr><td><code>POST /api/checkout</code></td><td class="num">✓ 201</td><td class="num">118 ms</td></tr></table><p class="sub">ครอบคลุมเฉพาะเส้นทางที่รอบนี้วิ่งผ่าน ถ้าสคริปต์แตกกิ่งแบบสุ่ม บาง URL อาจไม่ถูกตรวจ</p>`
+    : `<p class="sub">${S.smoke === 'running' ? 'กำลังยิง 1 รอบ…' : 'ยังไม่ได้ลอง'}</p>`;
+  return `<div class="card"><h2>โหลดที่จะยิง <span class="sub">VUs</span></h2><div class="pair"><div><span>VUs สูงสุด</span><span class="big" style="color:var(--ink);font-size:24px">200</span></div><div><span>req/s โดยประมาณ</span><span style="color:var(--ink);font-size:24px;font-weight:650">${smoked ? '≈ 490' : '–'}</span></div></div>${plan()}<p class="sub">${smoked ? 'ประมาณจากเวลาต่อรอบ 1.22 วินาทีตอนไม่มีโหลด ถ้าระบบช้าลง ค่าจริงจะต่ำกว่านี้' : 'ประมาณ req/s ได้หลังลองยิง'}</p></div>
+  <div class="card"><h2>ผลลองยิง 1 รอบ</h2>${smoke}</div>
+  <div class="card"><h2>สคริปต์ <span class="sub">${S.applied.size ? 'checkout.preflight.js · แก้ ' + S.applied.size + ' จุด' : 'checkout.js'}</span></h2><pre style="max-height:300px;overflow:auto">${scriptLines().map(([t, changed]) => `<span class="${changed ? 'add' : ''}">${esc(t) || ' '}</span>`).join('')}</pre>${S.applied.size ? '<p class="sub">ไฟล์เดิมไม่ถูกแก้</p>' : ''}</div>`;
+}
+
+function render() {
+  const g = groups(), all = g.flatMap(x => x.items);
+  $('#counts').innerHTML = ['block', 'warn', 'info', 'ok', 'wait'].filter(l => l !== 'wait' || count(all, l)).map(l => `<div class="count">${mark(l)}<b>${count(all, l)}</b> ${WORD[l]}</div>`).join('');
+  $('#groups').innerHTML = g.map(x => `<section><h2>${x.name}</h2>${[...x.items].sort((a, b) => order(a) - order(b)).map(item).join('')}</section>`).join('');
+  $('#side').innerHTML = side();
+  const smoked = S.smoke === 'done', blocked = count(all, 'block');
+  $('#steps').innerHTML = [
+    ['done', '1. อ่านสคริปต์', 'k6 inspect ผ่าน ยังไม่ส่ง request'],
+    [smoked ? 'done' : 'now', '2. ลองยิง 1 รอบ', smoked ? '3 requests สำเร็จ' : 'เพื่อตรวจ URL กับ cluster'],
+    [smoked ? 'now' : '', '3. รัน', S.ran ? 'กำลังรัน (จำลอง)' : !smoked ? 'ควรลองยิงก่อน' : blocked ? 'ยังมีข้อที่ต้องแก้' : 'พร้อมรัน']
+  ].map(([c, t, d]) => `<div class="step ${c}"><b>${t}</b>${d}</div>`).join('');
+  $('#smoke').disabled = S.smoke === 'running';
+  $('#smoke').className = smoked ? '' : 'primary';
+  $('#run').className = smoked && !blocked ? 'primary' : '';
+  $('#ai').disabled = Object.keys(FIX).every(k => S.applied.has(k));
+}
+const order = i => ['block', 'warn', 'wait', 'info', 'ok'].indexOf(i.level);
+
+/* Dialogs are drawn in the page; the browser's own would block it. */
+function dialog(title, body, buttons) {
+  $('#dialog').innerHTML = `<h2>${title}</h2>${body}<div class="foot">${buttons.map(([a, t, primary]) => `<button data-do="${a}" class="${primary ? 'primary' : ''}">${t}</button>`).join('')}</div>`;
+  $('#modal').classList.add('open');
+}
+const close = () => $('#modal').classList.remove('open');
+
+const SUGGEST = {
+  token: 'ย้าย token ไปอ่านจาก environment',
+  name: 'ตั้ง name ให้ URL ของ cart',
+  errors: 'เพิ่ม threshold ของ error rate',
+  check: 'เพิ่ม check() ให้ checkout',
+  stats: 'เก็บ p99'
+};
+
+function act(what) {
+  const [verb, arg] = what.split(':');
+  if (verb === 'open') S.open.has(arg) ? S.open.delete(arg) : S.open.add(arg);
+  else if (verb === 'apply') S.applied.add(arg);
+  else if (verb === 'rate') S.rate = true;
+  else if (verb === 'ulimit') S.ulimit = true;
+  else if (verb === 'agent') S.agent = true;
+  else if (verb === 'close') close();
+  else if (verb === 'yaml') return dialog('เปิด YAML', '<p>ในแอปจริง ปุ่มนี้จะพาไปที่ตัวแก้ YAML ของ Ingress <code>shop/shop-web</code></p>', [['close', 'ปิด', true]]);
+  else if (verb === 'smoke') return dialog('ลองยิง 1 รอบ?', '<p>จะส่ง request <b>จริง</b> ไปที่ <code>https://shop.example.com</code> ด้วย 1 VU</p><div class="box">⚠ สคริปต์มี <code>http.post</code> ไปที่ <code>/api/checkout</code> อาจสร้างคำสั่งซื้อจริง ใช้ข้อมูลทดสอบเท่านั้น</div>', [['close', 'ยกเลิก'], ['smokeGo', 'ยืนยันและยิง', true]]);
+  else if (verb === 'smokeGo') { close(); S.smoke = 'running'; const mine = S; setTimeout(() => { if (mine === S) { S.smoke = 'done'; S.open.add('rate'); render(); } }, 900); }
+  else if (verb === 'ai') return dialog('✦ ตรวจสิ่งที่จะส่งให้ AI', '<p>จะส่งไปยังผู้ให้บริการ AI ที่ตั้งไว้ใน Preferences</p><div class="box"><b>สคริปต์</b> (ซ่อนค่าลับแล้ว)<br><b>สรุป cluster:</b> path กับ service, replicas, HPA, request/limit, rate limit<br>' + (S.smoke === 'done' ? '<b>ผลลองยิง:</b> method, path, status, เวลา' : '<b>ผลลองยิง:</b> ยังไม่มี คำแนะนำจะหยาบกว่า') + '</div><p class="sub">ไม่ส่ง: token, Secret, header, body และ kubeconfig</p>', [['close', 'ยกเลิก'], ['aiGo', 'ส่ง', true]]);
+  else if (verb === 'aiGo') {
+    const left = Object.keys(FIX).filter(k => !S.applied.has(k));
+    return dialog('✦ คำแนะนำ (ตัวอย่าง)', '<p class="sub">เลือกข้อที่ต้องการ ระบบจะบันทึกเป็นไฟล์ใหม่แล้วตรวจซ้ำด้วย k6 inspect</p>' + left.map(k => `<label><input type="checkbox" data-fix="${k}" checked><span>${SUGGEST[k]}</span></label><div class="box">${diff(k)}</div>`).join('') + '<div class="box"><b>ข้อควรพิจารณา (ไม่แก้ให้อัตโนมัติ)</b><br>ถ้าเกณฑ์ NFT กำหนดเป็น req/s ควรใช้ <code>ramping-arrival-rate</code> เพราะแบบ VUs จะยิงน้อยลงเองเมื่อระบบช้า</div>', [['close', 'ยกเลิก'], ['aiApply', 'ใช้ข้อที่เลือก', true]]);
+  }
+  else if (verb === 'aiApply') { document.querySelectorAll('[data-fix]:checked').forEach(c => S.applied.add(c.dataset.fix)); close(); }
+  else if (verb === 'run') {
+    const all = groups().flatMap(x => x.items), blocked = all.filter(i => i.level === 'block');
+    const warn = blocked.length ? `<div class="box">✕ ยังมีข้อที่ต้องแก้: ${blocked.map(i => i.title).join(', ')}</div>` : S.smoke !== 'done' ? '<div class="box">⚠ ยังไม่ได้ลองยิง จึงยังไม่ได้ตรวจ URL, rate limit และ timeout</div>' : '';
+    return dialog('เริ่มรัน load test?', `<p>ยิงสูงสุด 200 VUs นาน 15 นาที ไปที่ <b>demo-uat</b> และบันทึกข้อมูลเพิ่มก่อนและหลังรันช่วงละ 2 นาที</p>${warn}`, [['close', 'ยกเลิก'], ['runGo', blocked.length ? 'รันต่อทั้งที่ยังไม่แก้' : 'เริ่มรัน', !blocked.length]]);
+  }
+  else if (verb === 'runGo') { S.ran = true; render(); return dialog('จบตัวอย่าง', '<p>ในแอปจริง หน้านี้จะแสดงกราฟสดระหว่างรัน แล้วได้รายงานแบบตัวอย่างนี้</p>', [['close', 'ปิด'], ['report', 'ดูรายงานตัวอย่าง', true]]); }
+  else if (verb === 'report') { location.href = 'load-test-report.html'; return; }
+  render();
+}
+
+document.addEventListener('click', e => { const b = e.target.closest('[data-do]'); if (b) act(b.dataset.do); });
+addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+$('#smoke').onclick = () => act('smoke');
+$('#ai').onclick = () => act('ai');
+$('#run').onclick = () => act('run');
+$('#again').onclick = () => { S.open.clear(); render(); };
+$('#reset').onclick = () => { S = fresh(); close(); render(); };
+$('#theme').onclick = () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark'; };
+render();
+</script>
+</body>
+</html>

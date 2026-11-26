@@ -84,9 +84,22 @@ pub struct Settings {
     pub ai_allow_always: Vec<String>,
     pub ai_models: Vec<String>,
     pub ai_models_for: Option<(crate::ai::Provider, String)>,
+    /// What the Load Test page was last set to, per cluster id.
+    #[serde(default)]
+    pub load_tests: BTreeMap<String, LoadTestPrefs>,
     /// Never written to disk, as in demo mode and tests, so they can't touch the user's settings.
     #[serde(skip)]
     pub read_only: bool,
+}
+
+/// The inputs of the Load Test page that are worth keeping between visits.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoadTestPrefs {
+    pub namespaces: Vec<String>,
+    /// Seconds recorded before and after the load.
+    pub quiet_secs: u64,
+    pub tester: String,
 }
 
 fn enabled_by_default() -> bool {
@@ -231,6 +244,7 @@ impl Default for Settings {
             ai_allow_always: Vec::new(),
             ai_models: Vec::new(),
             ai_models_for: None,
+            load_tests: BTreeMap::new(),
             read_only: false,
         }
     }

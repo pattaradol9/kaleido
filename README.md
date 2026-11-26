@@ -12,6 +12,7 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Resource lists | Every sidebar kind Lens has (Workloads, Config, Network, Storage, Namespaces, Events, Access Control) plus CRDs and custom resources, using each CRD's printer columns. Live updates over the watch API, namespace multi-select, search, sortable resizable columns, and multi-select bulk delete, restart and scale where supported. In narrow windows the least useful columns step aside (the Columns button shows how many) so Status and Age stay on screen. |
 | Status parity | Pod status, READY and RESTARTS follow kubectl's printer, native sidecars included. Checked against `kubectl get pods -A` on two clusters (59 and 14 pods, identical). |
 | Details drawer | Metadata, labels and annotations (click a chip to copy it), owner links, conditions and events. Plus per-kind sections: pod containers, ports, env, mounts, probes and volumes; workload pods; service endpoints; node capacity and usage; secret reveal; ingress rules; PV and PVC. ConfigMap text values have a one-click copy control. **Ask AI** opens the assistant on that object, with its status, pods, images, warnings and metrics already in the prompt. |
+| Load testing | Upload a k6 script; Kaleido copies it with its files, finds the variables and secrets it needs, runs a trial and has AI fix what fails (risky changes wait for you) until it passes. Then run it from this computer with the cluster recorded beside it, and read the report in the app: thresholds, latency, endpoints, workload CPU and memory, restarts and events. Export to one HTML file if you want to keep it. See [docs/load-test.md](docs/load-test.md). |
 | Actions | Edit YAML (replace guarded by resourceVersion), create from templates or multi-document YAML, delete, scale, rollout restart, cordon, uncordon and drain, CronJob trigger and suspend. Destructive actions ask for confirmation. |
 | Dock | Pod shell (bash, falling back to sh), local terminal with `KUBECONFIG` set to the cluster's context, pod logs (follow, timestamps, previous container, search, wrap, save; 500-line tail as in Lens) and YAML editors as tabs. |
 | Port forwarding | Pod and service ports (services resolve `targetPort` to a ready pod), with a list page, open in browser and stop. |
@@ -59,7 +60,7 @@ every common state. Nothing reaches the network, time stands still so ages never
 settings are never saved.
 
 `--page` takes a kind key (`Pod`, `Deployment.apps`, `Application.argoproj.io`, …) or one of
-`overview`, `workloads`, `port-forwards`, `helm-charts`, `helm-releases`, `istio-upgrade`.
+`overview`, `workloads`, `port-forwards`, `helm-charts`, `helm-releases`, `istio-upgrade`, `load-test`.
 
 Requirements: `helm` on `PATH` (or set its path in Preferences) for the Helm pages. The Istio upgrade wizard also needs `istioctl` (Preferences > Helm) for its pre-check and for meshes installed with it; an install or upgrade must use the `istioctl` of the version you are moving to. `kubectl` is only
 needed inside the terminal. The window reopens where and how large it was left, or maximized, and is moved back onto a visible monitor if the one it was on is gone (kept in `app.ron` next to `settings.json`; `--demo` remembers nothing). Settings, including the theme, live in `~/.config/kaleido/settings.json`
@@ -213,6 +214,7 @@ Windows executables.
   Traffic page, and the service map (graph building, layout and drawing).
 - `src/k8s/traffic_query.rs`: the Traffic page's query language (parser, matching, suggestions).
   `crates/agent` is the agent itself and `crates/proto` the wire format it shares with the app.
+- `src/loadtest/` and `src/ui/loadtest.rs`: the Load Test page (checks, running k6, recording, reports).
 - `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
 - `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
   command palette and preferences. `src/ui/mod.rs` holds the shared widgets and the spacing,

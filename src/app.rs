@@ -200,6 +200,8 @@ pub enum Action {
     DeleteForward(String, u16),
     /// Opens the Traffic page limited to a pod or workload and starts capturing.
     CaptureTraffic(crate::k8s::observe::Scope),
+    /// Remembers the Load Test page's inputs for a cluster.
+    SaveLoadTest(String, crate::settings::LoadTestPrefs),
     OpenUrl(String),
     Connect(String),
     Disconnect(String),
@@ -303,6 +305,8 @@ pub struct ClusterView {
     pub wizard: Option<ui::wizard::AppWizard>,
     /// The AI assistant conversation, which belongs to this cluster.
     pub chat: ui::chat::ChatState,
+    /// The Load Test page's inputs, checks and any run in progress.
+    pub load_test: ui::loadtest::LoadTestState,
 }
 
 impl ClusterView {
@@ -334,6 +338,7 @@ impl ClusterView {
             smart_form: None,
             wizard: None,
             chat,
+            load_test: Default::default(),
         }
     }
 
@@ -1534,6 +1539,12 @@ impl App {
                     self.settings.save();
                 }
             }
+            Action::SaveLoadTest(cluster_id, prefs) => {
+                if self.settings.load_tests.get(&cluster_id) != Some(&prefs) {
+                    self.settings.load_tests.insert(cluster_id, prefs);
+                    self.settings.save();
+                }
+            }
             Action::SetChatMode(mode) => {
                 if self.settings.chat_mode != mode {
                     self.settings.chat_mode = mode;
@@ -2684,7 +2695,7 @@ struct Startup {
 
 /// `kaleido [CONTEXT] [--page PAGE] [--select [NAMESPACE/]NAME]`, where PAGE is a kind key such as
 /// `Pod` or `Deployment.apps`, or one of `overview`, `workloads`, `port-forwards`, `traffic`, `helm-charts`,
-/// `helm-releases`, `istio-dashboard`, `istio-upgrade`. `--select` opens that object's details on the page's kind.
+/// `helm-releases`, `istio-dashboard`, `istio-upgrade`, `load-test`. `--select` opens that object's details on the page's kind.
 fn startup_args() -> Option<Startup> {
     let mut args = std::env::args().skip(1);
     let (mut context, mut page, mut select) = (None, None, None);
@@ -2703,6 +2714,7 @@ fn startup_args() -> Option<Startup> {
                 "helm-releases" => Page::HelmReleases,
                 "istio-dashboard" => Page::IstioDashboard,
                 "istio-upgrade" => Page::IstioUpgrade,
+                "load-test" => Page::LoadTest,
                 _ => Page::Kind(p),
             });
         } else if !arg.starts_with('-') {

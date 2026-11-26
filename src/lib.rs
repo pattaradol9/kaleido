@@ -9,6 +9,7 @@ pub mod dev_instance;
 pub mod display;
 pub mod icons;
 pub mod k8s;
+pub mod loadtest;
 pub mod mcp;
 #[cfg(target_os = "macos")]
 pub mod reopen;

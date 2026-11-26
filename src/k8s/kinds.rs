@@ -19,6 +19,8 @@ pub enum Page {
     IstioUpgrade,
     /// The AI assistant's conversation about this cluster.
     Chat,
+    /// k6 load tests run from this computer, with the cluster recorded beside them.
+    LoadTest,
 }
 
 pub enum Entry {
@@ -119,6 +121,11 @@ pub fn sidebar() -> Vec<Section> {
             title: "Events",
             icon: Icon::Pulse,
             entries: vec![Kind("Events", "Event")],
+        },
+        Section {
+            title: "Load Test",
+            icon: Icon::Gauge,
+            entries: vec![P("Load Test", Page::LoadTest)],
         },
         Section {
             title: "Helm",

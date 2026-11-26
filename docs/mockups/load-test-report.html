@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="th" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NFT Report: checkout-api (ตัวอย่าง)</title>
+<style>
+:root{
+  --page:#f4f4f7; --card:#fff; --ink:#191919; --muted:#62656f; --grid:#e7e7ec; --axis:#c2c2c8; --border:#e1e2e8;
+  --accent:#5b5ff0; --s1:#257de0; --s2:#f47230; --s3:#00b894; --good:#0aac23; --warn:#fbb315; --crit:#dc3c3d;
+  --goodink:#006c10; --critink:#b42324; --band:rgba(91,95,240,.055); --soft:#f6f6f9;
+}
+:root[data-theme="dark"]{
+  --page:#0b0b0d; --card:#191919; --ink:#efefef; --muted:#9c9ea8; --grid:#2c2d33; --axis:#474850; --border:#2c2d34;
+  --accent:#7178f8; --s1:#338ced; --s2:#e76624; --s3:#00a888; --good:#0aac23; --warn:#fbb315; --crit:#dc3c3d;
+  --goodink:#53c556; --critink:#ff8586; --band:rgba(113,120,248,.09); --soft:#202127;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1120px;margin:0 auto;padding:20px 16px 48px}
+.toolbar{display:flex;gap:12px;align-items:center;justify-content:flex-end;margin-bottom:10px;color:var(--muted);font-size:13px;flex-wrap:wrap}
+.toolbar .sample{margin-right:auto;border:1px solid var(--warn);color:var(--ink);border-radius:6px;padding:3px 10px}
+button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--border);border-radius:6px;padding:4px 12px;cursor:pointer}
+section{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px 20px;margin-bottom:14px}
+h1{font-size:22px;margin:0}
+h2{font-size:15px;margin:0 0 12px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+h3{font-size:13px;margin:0;font-weight:600}
+.sub{color:var(--muted);font-size:13px;font-weight:400}
+.phase{margin-left:auto;font-size:11px;font-weight:400;color:var(--muted);border:1px dashed var(--axis);border-radius:20px;padding:0 8px}
+body.nophase .phase{display:none}
+.head{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap}
+.badge{display:inline-flex;gap:8px;align-items:center;font-weight:700;font-size:15px;border:2px solid var(--crit);color:var(--critink);border-radius:8px;padding:5px 14px}
+.meta{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 16px;margin:14px 0}
+.meta div span{display:block;color:var(--muted);font-size:12px}
+.tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:4px 0 16px}
+.tile{background:var(--soft);border-radius:8px;padding:10px 12px}
+.tile span{display:block;color:var(--muted);font-size:12px}
+.tile b{font-size:26px;font-weight:650;line-height:1.25}
+.tile small{display:block;font-size:12px;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--muted);font-weight:500;font-size:12px;border-bottom:1px solid var(--axis);padding:5px 8px}
+td{border-bottom:1px solid var(--grid);padding:6px 8px;vertical-align:top}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.scroll{overflow-x:auto}
+.state{display:inline-flex;gap:6px;align-items:center;white-space:nowrap;font-weight:600}
+.state.ok{color:var(--goodink)} .state.bad{color:var(--critink)}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}
+.finding{display:grid;grid-template-columns:104px minmax(0,1fr);gap:12px;border-top:1px solid var(--grid);padding:11px 0}
+.finding p{margin:3px 0 0}
+.level{display:flex;gap:7px;align-items:center;font-weight:600;font-size:13px;align-self:start}
+.ev{color:var(--muted);font-size:13px}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 22px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 18px}
+.chart{min-width:0;position:relative}
+.chart svg{display:block;width:100%;overflow:visible}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--muted);margin:2px 0}
+.legend i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+svg text{font:11px system-ui,-apple-system,sans-serif;fill:var(--muted);font-variant-numeric:tabular-nums}
+svg text.strong{fill:var(--ink);font-weight:600}
+#tip{position:fixed;pointer-events:none;background:var(--card);border:1px solid var(--axis);border-radius:7px;padding:6px 10px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.18);display:none;z-index:9;white-space:nowrap}
+#tip b{font-variant-numeric:tabular-nums}
+.bar{height:10px;border-radius:0 4px 4px 0;background:var(--s1);min-width:2px}
+details{margin-top:12px;font-size:13px}
+summary{cursor:pointer;color:var(--muted)}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+.note{border:1px dashed var(--axis);border-radius:8px;padding:10px 12px;min-height:76px;outline:none;white-space:pre-wrap}
+.note:focus{border-color:var(--accent)}
+.note:empty::before{content:attr(data-hint);color:var(--muted)}
+.foot{color:var(--muted);font-size:12px}
+@media (max-width:820px){.meta{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.grid2,.grid3{grid-template-columns:minmax(0,1fr)}.finding{grid-template-columns:minmax(0,1fr);gap:3px}}
+@media print{body{background:#fff}.toolbar{display:none}section{break-inside:avoid}.phase{display:none}}
+</style>
+</head>
+<body class="">
+<main>
+  <div class="toolbar">
+    <span class="sample">⚠ ข้อมูลสมมติทั้งหมด ใช้ดูหน้าตารายงานเท่านั้น</span>
+    <label><input type="checkbox" id="phases" checked> แสดงป้ายเฟส</label>
+    <button id="theme">สลับธีม</button>
+  </div>
+
+  <section id="summary">
+    <div class="head">
+      <div><h1>NFT Report: checkout-api load test</h1><div class="sub">สรุปผลการทดสอบ</div></div>
+      <div class="badge">✕ ไม่ผ่านเกณฑ์</div>
+    </div>
+    <div class="meta">
+      <div><span>วันที่ทดสอบ</span>26 พ.ย. 2026 14:00–14:15</div>
+      <div><span>เป้าหมาย</span>https://shop.example.com</div>
+      <div><span>Cluster / namespace</span>demo-uat / shop, ingress-nginx</div>
+      <div><span>สคริปต์</span>checkout.js · k6 v2.4.0</div>
+      <div><span>รูปแบบโหลด</span>ramp ถึง 200 VUs ใน 6 นาที, คง 7 นาที</div>
+      <div><span>เครื่องยิง</span>เครื่องผู้ทดสอบ (8 cores)</div>
+      <div><span>Image ที่ทดสอบ</span>checkout-api:1.8.2 · payment-api:2.3.0</div>
+      <div><span>ผู้ทดสอบ</span><span contenteditable style="display:inline;color:var(--ink);font-size:14px">(กรอกชื่อ)</span></div>
+    </div>
+    <div class="tiles" id="tiles"></div>
+    <div class="scroll"><table id="thresholds"></table></div>
+  </section>
+
+  <section id="findings">
+    <h2>จุดที่น่าสงสัย <span class="sub">จัดจากหลักฐานที่เกิดช่วงเวลาเดียวกัน ยังต้องยืนยันด้วยการแก้แล้วรันซ้ำ</span><span class="phase">เฟส 2</span></h2>
+    <div id="findingList"></div>
+  </section>
+
+  <section>
+    <h2>ผล k6 ตามเวลา <span class="sub">แถบพื้นหลัง = ช่วงยิงโหลด · เส้นตั้ง = จุดที่ p95 เริ่มเกินเกณฑ์</span><span class="phase">เฟส 1</span></h2>
+    <div class="grid2">
+      <div class="chart" style="grid-column:1/-1" id="cLatency"></div>
+      <div class="chart" id="cRps"></div>
+      <div class="chart" id="cVus"></div>
+      <div class="chart" id="cErr"></div>
+      <div class="chart" id="phaseBox"></div>
+    </div>
+    <details><summary>ดูตัวเลขทุก 1 นาที</summary><div class="scroll"><table id="k6Table"></table></div></details>
+  </section>
+
+  <section>
+    <h2>ผลแยกตาม endpoint<span class="phase">เฟส 1</span></h2>
+    <div class="scroll"><table id="endpoints"></table></div>
+  </section>
+
+  <section>
+    <h2>ช้าที่ช่วงไหน <span class="sub">p95 ของแต่ละช่วงตลอดการรัน</span><span class="phase">เฟส 3</span></h2>
+    <div class="scroll"><div id="map" style="min-width:760px"></div></div>
+    <div class="grid2" style="margin-top:14px">
+      <div class="chart" id="cHop"></div>
+      <div><h3>Database query ที่ใช้เวลาสูงสุด</h3><div class="scroll"><table id="queries"></table></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Resource ของแต่ละ workload <span class="sub">CPU เป็น % ของ limit เฉลี่ยทุก pod</span><span class="phase">เฟส 1</span></h2>
+    <div class="grid3" id="cpuCharts"></div>
+    <div class="grid3" style="margin-top:18px">
+      <div class="chart" id="cThr"></div>
+      <div class="chart" id="cMem"></div>
+      <div><h3>เหตุการณ์ระหว่างรัน</h3><div class="scroll"><table id="events"></table></div></div>
+    </div>
+    <div class="scroll" style="margin-top:16px"><table id="workloads"></table></div>
+    <details><summary>ดูตัวเลข CPU ทุก 1 นาที</summary><div class="scroll"><table id="cpuTable"></table></div></details>
+  </section>
+
+  <section>
+    <h2>Node และเครื่องยิง <span class="sub">ใช้ตรวจว่าผลเชื่อถือได้</span><span class="phase">เฟส 1</span></h2>
+    <div class="grid3">
+      <div class="chart" id="cGen"></div>
+      <div class="chart" id="cGenMem"></div>
+      <div><h3>เครื่องยิง</h3><div class="scroll"><table>
+        <tr><td>dropped_iterations</td><td class="num">0</td></tr>
+        <tr><td>CPU สูงสุด</td><td class="num" id="genPeak"></td></tr>
+        <tr><td>สรุป</td><td class="num"><span class="state ok">✓ รับโหลดไหว</span></td></tr>
+      </table></div></div>
+    </div>
+    <div class="scroll" style="margin-top:14px"><table>
+      <tr><th>Node</th><th class="num">CPU สูงสุด</th><th class="num">Memory สูงสุด</th><th>สถานะ</th></tr>
+      <tr><td>demo-node-1</td><td class="num">58%</td><td class="num">61%</td><td><span class="state ok">✓ Ready ตลอดการรัน</span></td></tr>
+      <tr><td>demo-node-2</td><td class="num">62%</td><td class="num">57%</td><td><span class="state ok">✓ Ready ตลอดการรัน</span></td></tr>
+      <tr><td>demo-node-3</td><td class="num">44%</td><td class="num">49%</td><td><span class="state ok">✓ Ready ตลอดการรัน</span></td></tr>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>ความเห็นผู้ทดสอบ <span class="sub">พิมพ์ก่อน capture (ตัวอย่างนี้ยังไม่บันทึกลงไฟล์)</span></h2>
+    <div class="note" contenteditable data-hint="สรุปผล, สิ่งที่จะแก้, กำหนดรันซ้ำ"></div>
+  </section>
+  <p class="foot">รายงานตัวอย่างจาก Kaleido · เปิด offline ได้ · ไม่เก็บ query string, header หรือ body · ค่าใน SQL ถูกแทนด้วย ?</p>
+</main>
+<div id="tip"></div>
+<script>
+const D = {"t0":-120,"t1":1020,"step":15,"run":900,"sloP95":300,"sloErr":1.0,"times":[-120,-105,-90,-75,-60,-45,-30,-15,0,15,30,45,60,75,90,105,120,135,150,165,180,195,210,225,240,255,270,285,300,315,330,345,360,375,390,405,420,435,450,465,480,495,510,525,540,555,570,585,600,615,630,645,660,675,690,705,720,735,750,765,780,795,810,825,840,855,870,885,900,915,930,945,960,975,990,1005,1020],"k6":[{"t":0,"vus":8,"rps":22.8,"p50":42,"p95":78,"p99":89,"err":0.0,"pay":53},{"t":15,"vus":16,"rps":46.7,"p50":41,"p95":82,"p99":94,"err":0.0,"pay":56},{"t":30,"vus":24,"rps":67.1,"p50":45,"p95":84,"p99":100,"err":0.0,"pay":60},{"t":45,"vus":31,"rps":90.7,"p50":44,"p95":83,"p99":99,"err":0.147,"pay":60},{"t":60,"vus":39,"rps":112.3,"p50":45,"p95":84,"p99":105,"err":0.059,"pay":57},{"t":75,"vus":47,"rps":137.0,"p50":47,"p95":86,"p99":104,"err":0.0,"pay":60},{"t":90,"vus":55,"rps":158.3,"p50":47,"p95":87,"p99":105,"err":0.084,"pay":59},{"t":105,"vus":62,"rps":180.3,"p50":49,"p95":87,"p99":107,"err":0.037,"pay":59},{"t":120,"vus":70,"rps":205.1,"p50":50,"p95":91,"p99":109,"err":0.065,"pay":59},{"t":135,"vus":78,"rps":226.2,"p50":51,"p95":90,"p99":110,"err":0.059,"pay":58},{"t":150,"vus":86,"rps":250.7,"p50":52,"p95":92,"p99":113,"err":0.053,"pay":61},{"t":165,"vus":94,"rps":278.2,"p50":52,"p95":92,"p99":113,"err":0.048,"pay":61},{"t":180,"vus":102,"rps":298.9,"p50":53,"p95":93,"p99":115,"err":0.045,"pay":59},{"t":195,"vus":109,"rps":322.9,"p50":55,"p95":95,"p99":120,"err":0.0,"pay":60},{"t":210,"vus":117,"rps":340.1,"p50":57,"p95":99,"p99":120,"err":0.0,"pay":68},{"t":225,"vus":125,"rps":362.5,"p50":58,"p95":111,"p99":139,"err":0.037,"pay":90},{"t":240,"vus":133,"rps":389.6,"p50":60,"p95":125,"p99":156,"err":0.068,"pay":113},{"t":255,"vus":140,"rps":411.5,"p50":62,"p95":144,"p99":189,"err":0.049,"pay":147},{"t":270,"vus":148,"rps":430.1,"p50":64,"p95":168,"p99":235,"err":0.093,"pay":185},{"t":285,"vus":156,"rps":463.1,"p50":64,"p95":200,"p99":280,"err":0.072,"pay":237},{"t":300,"vus":165,"rps":460.3,"p50":65,"p95":237,"p99":334,"err":0.116,"pay":279},{"t":315,"vus":175,"rps":462.7,"p50":69,"p95":280,"p99":398,"err":0.13,"pay":340},{"t":330,"vus":185,"rps":456.7,"p50":69,"p95":339,"p99":496,"err":0.248,"pay":434},{"t":345,"vus":195,"rps":459.1,"p50":69,"p95":392,"p99":560,"err":0.232,"pay":501},{"t":360,"vus":200,"rps":445.3,"p50":70,"p95":413,"p99":601,"err":0.284,"pay":538},{"t":375,"vus":200,"rps":457.1,"p50":70,"p95":415,"p99":603,"err":0.277,"pay":540},{"t":390,"vus":200,"rps":442.5,"p50":70,"p95":417,"p99":597,"err":0.301,"pay":532},{"t":405,"vus":200,"rps":443.1,"p50":68,"p95":429,"p99":634,"err":0.346,"pay":564},{"t":420,"vus":200,"rps":460.9,"p50":70,"p95":416,"p99":615,"err":0.217,"pay":545},{"t":435,"vus":200,"rps":458.3,"p50":69,"p95":421,"p99":614,"err":0.335,"pay":551},{"t":450,"vus":200,"rps":462.7,"p50":69,"p95":426,"p99":656,"err":0.403,"pay":588},{"t":465,"vus":200,"rps":444.9,"p50":69,"p95":422,"p99":643,"err":0.165,"pay":555},{"t":480,"vus":200,"rps":443.8,"p50":70,"p95":430,"p99":631,"err":0.255,"pay":566},{"t":495,"vus":200,"rps":451.3,"p50":70,"p95":428,"p99":643,"err":0.266,"pay":582},{"t":510,"vus":200,"rps":443.5,"p50":69,"p95":418,"p99":636,"err":0.286,"pay":568},{"t":525,"vus":200,"rps":460.0,"p50":69,"p95":421,"p99":608,"err":0.304,"pay":535},{"t":540,"vus":200,"rps":461.1,"p50":69,"p95":436,"p99":647,"err":0.217,"pay":574},{"t":555,"vus":200,"rps":443.5,"p50":69,"p95":416,"p99":601,"err":0.346,"pay":540},{"t":570,"vus":200,"rps":449.5,"p50":70,"p95":420,"p99":607,"err":0.237,"pay":536},{"t":585,"vus":200,"rps":454.9,"p50":70,"p95":410,"p99":627,"err":0.132,"pay":554},{"t":600,"vus":200,"rps":456.3,"p50":70,"p95":419,"p99":613,"err":0.365,"pay":545},{"t":615,"vus":200,"rps":462.9,"p50":69,"p95":436,"p99":648,"err":0.274,"pay":576},{"t":630,"vus":200,"rps":452.0,"p50":69,"p95":417,"p99":628,"err":0.295,"pay":560},{"t":645,"vus":200,"rps":461.1,"p50":69,"p95":433,"p99":622,"err":0.333,"pay":563},{"t":660,"vus":200,"rps":448.4,"p50":70,"p95":417,"p99":638,"err":0.178,"pay":566},{"t":675,"vus":200,"rps":447.5,"p50":70,"p95":419,"p99":621,"err":0.313,"pay":555},{"t":690,"vus":200,"rps":456.3,"p50":69,"p95":429,"p99":618,"err":0.278,"pay":562},{"t":705,"vus":200,"rps":449.5,"p50":70,"p95":410,"p99":603,"err":0.237,"pay":549},{"t":720,"vus":200,"rps":451.3,"p50":69,"p95":423,"p99":613,"err":0.266,"pay":544},{"t":735,"vus":200,"rps":460.7,"p50":70,"p95":425,"p99":628,"err":0.347,"pay":556},{"t":750,"vus":200,"rps":444.5,"p50":69,"p95":422,"p99":602,"err":0.225,"pay":536},{"t":765,"vus":200,"rps":460.0,"p50":70,"p95":419,"p99":634,"err":0.406,"pay":569},{"t":780,"vus":188,"rps":457.7,"p50":69,"p95":353,"p99":514,"err":0.16,"pay":455},{"t":795,"vus":162,"rps":461.1,"p50":65,"p95":220,"p99":304,"err":0.087,"pay":258},{"t":810,"vus":138,"rps":405.9,"p50":62,"p95":136,"p99":178,"err":0.049,"pay":134},{"t":825,"vus":112,"rps":327.7,"p50":55,"p95":96,"p99":120,"err":0.041,"pay":60},{"t":840,"vus":88,"rps":256.1,"p50":51,"p95":90,"p99":111,"err":0.0,"pay":59},{"t":855,"vus":62,"rps":186.7,"p50":49,"p95":88,"p99":106,"err":0.036,"pay":61},{"t":870,"vus":38,"rps":112.4,"p50":45,"p95":83,"p99":102,"err":0.0,"pay":59},{"t":885,"vus":12,"rps":36.1,"p50":41,"p95":83,"p99":103,"err":0.0,"pay":65}],"endpoints":[{"method":"GET","path":"/api/products","count":145468,"p50":44,"p95":83,"p99":107,"err":0.014},{"method":"GET","path":"/api/cart","count":96970,"p50":72,"p95":124,"p99":156,"err":0.04},{"method":"POST","path":"/api/checkout","count":80798,"p50":226,"p95":534,"p99":736,"err":0.725}],"workloads":[{"name":"payment-api","ns":"shop","replicas":"2","req":"250m / 256Mi","lim":"500m / 512Mi","cpu":[6.1,5.9,6.0,6.0,6.1,5.9,6.1,6.0,8.7,12.2,15.5,20.1,25.2,30.0,34.9,39.2,45.3,51.9,56.4,63.0,71.4,74.8,80.2,87.0,97.1,99.6,99.6,97.3,99.6,98.4,99.6,99.6,98.6,99.6,99.6,98.3,97.4,98.6,98.0,99.0,99.6,99.6,99.6,98.4,99.6,96.8,99.2,99.6,99.6,99.2,97.1,99.6,99.6,99.4,97.4,99.6,99.6,97.7,99.1,97.7,99.6,97.3,97.6,77.8,57.6,41.8,24.5,10.3,6.0,6.1,6.1,6.1,6.1,6.0,6.1,6.0,6.0],"mem":[38.1,37.0,38.8,37.2,38.7,38.0,37.4,37.7,38.3,39.5,40.8,40.9,41.1,42.5,44.1,44.7,45.8,46.1,46.2,47.8,49.1,50.3,49.4,53.0,51.8,54.2,55.4,54.9,56.2,55.8,56.2,55.8,53.5,54.1,54.7,54.1,54.8,54.3,53.7,54.4,53.5,55.7,54.9,55.9,53.7,55.4,56.3,54.6,54.0,55.2,54.9,55.5,55.0,56.1,54.9,54.7,56.3,54.5,55.5,53.6,55.2,55.8,52.3,50.2,47.2,45.8,42.1,40.1,38.8,38.9,38.9,37.1,37.0,38.8,37.3,38.4,38.2],"thr":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.1,5.7,11.6,16.4,20.9,27.9,32.1,39.2,48.3,52.0,62.4,65.5,63.3,68.9,67.0,65.3,67.2,64.3,63.3,69.7,66.2,69.1,62.8,68.2,68.4,66.8,66.5,68.6,68.3,68.2,63.3,69.8,69.2,66.5,64.7,61.7,67.8,64.3,66.9,69.8,45.5,32.0,13.1,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"restarts":0,"suspect":true},{"name":"checkout-api","ns":"shop","replicas":"3 \u2192 5","req":"300m / 256Mi","lim":"1000m / 512Mi","cpu":[5.1,5.1,5.0,4.9,5.0,4.9,5.1,4.9,8.0,11.3,14.1,17.4,20.2,24.4,26.6,29.6,32.9,36.6,38.8,42.6,47.3,50.9,50.7,53.7,57.2,61.8,56.9,62.9,61.4,59.9,61.5,59.1,58.2,62.0,47.7,46.4,47.6,48.2,50.1,47.4,46.0,47.4,47.5,48.2,47.7,47.0,48.2,49.0,49.2,49.5,49.1,50.1,48.8,47.5,47.1,46.9,49.0,49.6,46.2,47.9,47.6,49.9,44.3,35.2,28.0,22.1,14.5,6.9,3.6,3.5,3.5,3.4,3.5,3.5,3.6,3.6,3.6],"mem":[41.3,41.3,42.2,41.5,40.6,40.8,40.4,41.4,41.7,42.4,43.3,42.3,44.0,45.1,45.5,45.5,45.7,47.7,46.7,48.6,49.6,48.9,51.1,51.2,50.4,51.1,53.3,54.4,54.6,54.5,52.6,52.6,52.4,53.5,51.2,51.9,54.5,54.7,52.7,51.5,53.3,52.4,51.3,53.1,53.8,51.4,52.7,51.7,52.3,53.2,51.8,54.1,53.2,51.7,51.8,53.5,53.1,52.6,52.8,52.7,52.0,54.3,53.2,49.6,47.5,44.7,43.6,42.6,41.5,40.3,41.4,41.9,41.0,39.9,41.1,41.9,42.1],"thr":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.1,0.1,0.2,0.3,0.4,0.5,0.5,0.4,0.6,0.8,0.6,1.0,0.8,1.1,1.1,1.3,1.5,1.5,1.0,1.8,1.8,1.5,1.2,1.7,1.1,1.3,1.2,1.2,1.7,1.2,1.5,1.5,1.3,1.3,1.2,1.2,1.1,1.1,1.4,1.7,1.3,1.4,1.1,1.8,1.4,1.3,1.5,1.6,1.6,1.1,1.1,1.5,1.2,1.1,1.3,1.2,0.7,0.7,0.3,0.1,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"restarts":0},{"name":"cart-api","ns":"shop","replicas":"3","req":"200m / 256Mi","lim":"800m / 512Mi","cpu":[3.9,3.9,4.0,3.9,3.9,3.9,4.0,3.9,6.3,8.4,10.4,12.7,14.8,17.2,19.4,21.7,24.5,26.0,28.2,31.1,32.2,35.5,37.0,39.4,42.1,42.7,46.7,48.0,49.7,48.6,49.4,49.1,47.4,47.9,47.1,46.3,47.4,49.0,48.1,47.4,45.5,47.1,45.7,49.3,49.7,45.7,48.8,47.3,46.7,48.6,47.5,47.8,46.2,47.5,46.7,47.9,48.4,49.3,45.6,48.4,48.5,47.5,42.9,35.9,29.2,21.6,15.2,7.6,3.9,4.1,4.1,4.0,3.9,4.1,3.9,4.0,3.9],"mem":[33.7,32.5,33.3,32.5,32.2,33.2,33.8,32.1,33.9,34.3,34.4,35.0,35.9,34.9,35.4,37.2,37.4,36.7,38.8,38.0,38.2,39.2,38.9,40.8,39.7,39.9,42.3,42.0,42.5,41.9,41.5,41.1,41.9,43.2,40.8,41.8,42.9,42.3,42.2,41.2,41.8,41.3,41.5,41.8,43.1,41.6,42.0,42.1,42.6,41.9,41.4,42.2,41.9,42.2,42.1,41.8,43.2,41.2,42.0,41.3,42.0,43.3,40.1,40.6,37.7,37.5,35.1,32.8,32.1,32.4,32.4,32.0,32.3,32.2,32.4,33.4,33.3],"thr":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.1,0.1,0.1,0.2,0.3,0.3,0.3,0.3,0.3,0.3,0.5,0.5,0.6,0.5,0.8,0.6,0.8,0.9,0.9,0.7,1.0,0.8,0.7,1.0,0.8,0.6,0.6,0.8,0.9,0.6,0.9,0.6,0.8,0.5,0.7,0.6,0.8,0.7,0.7,0.7,0.6,0.9,0.9,1.0,0.8,1.0,1.0,0.9,0.7,0.9,0.7,1.0,0.7,0.7,0.7,0.4,0.3,0.2,0.1,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"restarts":0},{"name":"postgres","ns":"shop","replicas":"1","req":"500m / 1Gi","lim":"2000m / 4Gi","cpu":[5.0,5.1,4.9,5.1,5.0,4.9,5.0,5.1,7.5,10.2,12.9,15.3,17.1,20.0,22.8,25.5,28.6,29.8,32.3,36.5,38.3,40.4,42.5,45.1,47.6,50.2,51.9,57.7,57.9,57.3,56.4,57.6,53.4,57.2,55.0,54.3,58.1,55.9,57.7,55.3,55.0,56.0,53.7,57.4,56.3,55.1,56.9,56.8,57.8,55.4,54.1,57.7,54.5,53.9,56.4,56.4,57.0,57.9,55.3,57.0,57.1,56.1,49.1,40.5,34.0,26.5,17.2,9.2,5.1,5.1,4.9,4.9,5.1,5.0,5.1,5.0,5.0],"mem":[45.6,45.3,44.9,45.2,44.8,45.2,47.1,45.1,46.5,45.5,46.4,47.3,46.7,47.1,46.1,47.6,47.3,47.9,46.4,46.0,46.3,48.4,47.8,47.6,47.8,48.2,48.5,48.8,46.8,48.2,48.8,49.5,48.8,47.9,49.9,49.9,48.7,48.6,48.5,50.6,50.1,49.4,50.7,50.7,48.9,48.8,50.0,51.3,50.2,50.7,49.8,50.4,49.0,51.4,51.7,51.4,49.4,49.5,50.8,51.4,51.6,52.5,51.1,52.5,51.4,50.2,52.7,51.1,53.5,52.9,50.6,51.7,52.7,52.4,52.6,51.9,51.1],"thr":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.1,0.1,0.1,0.1,0.2,0.2,0.2,0.2,0.3,0.3,0.4,0.4,0.4,0.4,0.4,0.5,0.5,0.3,0.5,0.5,0.4,0.6,0.6,0.4,0.4,0.4,0.4,0.6,0.6,0.6,0.4,0.4,0.6,0.5,0.6,0.5,0.5,0.5,0.5,0.5,0.6,0.5,0.5,0.5,0.4,0.6,0.4,0.4,0.6,0.3,0.6,0.6,0.6,0.4,0.3,0.3,0.2,0.1,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"restarts":0},{"name":"ingress-nginx-controller","ns":"ingress-nginx","replicas":"2","req":"200m / 256Mi","lim":"1000m / 512Mi","cpu":[2.0,2.0,2.0,2.0,2.0,2.0,2.0,2.0,3.8,5.8,7.7,9.3,11.2,13.0,14.9,16.7,18.7,19.9,22.8,24.6,27.0,28.3,30.1,31.3,33.7,34.6,38.0,40.7,39.1,38.9,39.7,38.2,37.7,38.2,38.9,38.3,38.9,38.5,40.6,37.4,37.7,37.7,37.6,40.0,38.4,37.8,37.4,38.8,40.2,39.9,37.8,40.3,39.3,37.4,39.1,39.4,37.9,38.4,39.2,39.1,38.5,39.3,35.3,28.7,23.3,17.2,10.9,4.8,2.0,2.0,2.0,2.0,2.0,2.0,1.9,2.0,2.0],"mem":[28.2,28.9,28.8,28.6,29.7,28.3,28.4,29.0,29.5,29.5,29.7,29.3,30.2,31.0,30.4,30.3,30.6,31.7,32.2,31.9,33.1,32.0,32.7,32.5,33.1,33.0,33.4,33.2,34.8,34.4,33.1,33.5,33.9,33.4,33.1,33.7,35.1,35.0,34.5,33.1,33.8,33.9,33.8,35.0,33.7,34.4,34.5,33.6,34.1,33.5,33.0,33.1,34.1,34.1,34.2,33.2,34.2,34.6,33.6,34.1,33.0,34.5,34.2,32.3,31.4,30.3,30.1,28.5,28.3,28.2,29.5,28.4,28.9,29.1,29.0,28.7,29.2],"thr":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.3,0.2,0.2,0.3,0.2,0.2,0.3,0.2,0.3,0.3,0.3,0.3,0.4,0.2,0.3,0.3,0.4,0.3,0.3,0.2,0.4,0.2,0.3,0.3,0.2,0.3,0.4,0.3,0.2,0.2,0.3,0.3,0.3,0.4,0.3,0.2,0.2,0.3,0.4,0.3,0.2,0.3,0.3,0.2,0.2,0.1,0.1,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0],"restarts":0}],"generator":{"cpu":[6.6,6.8,7.1,6.4,7.6,6.8,7.0,7.2,8.3,10.8,11.2,12.0,14.0,17.2,17.3,18.8,20.7,21.9,25.1,28.2,27.7,28.0,30.8,29.8,34.2,36.6,33.0,39.0,37.4,38.3,35.0,38.3,38.1,39.3,34.2,37.1,37.7,39.8,38.9,38.8,40.5,39.6,39.6,38.9,35.4,38.9,35.5,36.1,35.9,37.8,37.1,38.3,38.6,39.4,37.9,37.6,41.0,36.6,36.4,40.8,37.9,37.5,36.0,31.8,25.3,19.9,13.4,9.1,7.4,7.4,6.4,7.4,7.4,6.7,7.6,7.4,6.7],"mem":[51.6,52.2,51.5,52.5,52.4,52.1,52.0,52.3,52.1,52.5,52.6,53.2,53.7,53.1,53.5,53.9,53.8,55.1,54.3,55.6,55.7,55.6,56.2,55.6,55.6,56.1,57.2,57.4,56.9,57.5,56.9,57.3,56.4,56.9,56.3,56.5,56.6,56.8,57.1,56.4,56.8,56.4,56.9,57.7,56.9,57.2,56.6,57.7,56.6,57.6,57.4,57.6,56.9,57.5,56.9,57.3,57.3,57.5,57.3,57.4,56.8,57.3,55.8,56.1,54.7,53.6,52.9,51.9,52.4,52.2,52.0,51.5,52.3,52.6,52.1,52.4,52.5]},"knee":{"t":330,"vus":185,"rps":456.7,"sustain":463.1},"total":{"count":323236,"rps":359.2,"p50":64,"p95":362,"p99":560,"err":0.2,"maxVus":200,"avg":105.8},"hops":{"payBase":59,"pay":497,"db":26,"cart":35,"checkoutCount":80798,"cartCount":96970},"peak":{"pay":588}};
+const $ = s => document.querySelector(s);
+const fmt = n => Math.round(n).toLocaleString('en-US');
+const clock = t => (t < 0 ? '−' : '') + Math.floor(Math.abs(t) / 60) + ':' + String(Math.abs(t) % 60).padStart(2, '0');
+const row = (cells, tag = 'td') => '<tr>' + cells.map(c => Array.isArray(c) ? `<${tag} class="num">${c[0]}</${tag}>` : `<${tag}>${c}</${tag}>`).join('') + '</tr>';
+const state = (ok, text) => `<span class="state ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✕'} ${text}</span>`;
+const T = D.total, K = D.knee, H = D.hops;
+const peak = a => Math.max(...a);
+const pay = D.workloads[0];
+
+$('#tiles').innerHTML = [
+  ['p95 response time', fmt(T.p95) + ' ms', 'เกณฑ์ < ' + D.sloP95 + ' ms'],
+  ['p99 response time', fmt(T.p99) + ' ms', 'p50 ' + fmt(T.p50) + ' ms'],
+  ['Error rate', T.err.toFixed(2) + '%', 'เกณฑ์ < ' + D.sloErr + '%'],
+  ['Throughput เฉลี่ย', fmt(T.rps) + '/s', fmt(T.count) + ' requests'],
+  ['รับได้ก่อนเกินเกณฑ์', '≈ ' + fmt(K.sustain) + '/s', 'เกินที่ ~' + K.vus + ' VUs (นาที ' + clock(K.t) + ')']
+].map(([a, b, c]) => `<div class="tile"><span>${a}</span><b>${b}</b><small>${c}</small></div>`).join('');
+
+const checkout = D.endpoints[2];
+$('#thresholds').innerHTML = row(['Threshold', 'ตัวชี้วัด', ['เกณฑ์'], ['ผลจริง'], 'ผล'], 'th') + [
+  ['http_req_duration p(95)', 'ทุก endpoint', '< 300 ms', fmt(T.p95) + ' ms', T.p95 < 300],
+  ['http_req_duration{checkout} p(99)', 'POST /api/checkout', '< 1,000 ms', fmt(checkout.p99) + ' ms', checkout.p99 < 1000],
+  ['http_req_failed', 'ทุก endpoint', '< 1%', T.err.toFixed(2) + '%', T.err < 1]
+].map(([a, b, c, d, ok]) => row([`<code>${a}</code>`, b, [c], [d], state(ok, ok ? 'ผ่าน' : 'ไม่ผ่าน')])).join('');
+
+$('#findingList').innerHTML = [
+  ['var(--crit)', 'น่าสงสัยมาก', 'payment-api ถูกจำกัด CPU (CPU throttling)',
+   `CPU แตะ ${fmt(peak(pay.cpu))}% ของ limit 500m และถูก throttle สูงสุด ${fmt(peak(pay.thr))}% ของรอบเวลา · p95 ช่วง checkout → payment เพิ่มจาก ${H.payBase} ms เป็นสูงสุด ${fmt(D.peak.pay)} ms ในช่วงเดียวกัน · ไม่มี HPA`,
+   'ลองเพิ่ม CPU limit หรือจำนวน replica ของ payment-api แล้วรันสคริปต์เดิมซ้ำ'],
+  ['var(--warn)', 'ควรติดตาม', 'checkout-api scale จาก 3 เป็น 5 replicas แต่ p95 ยังเกินเกณฑ์',
+   `CPU ของ checkout-api ไม่เกิน ${fmt(peak(D.workloads[1].cpu))}% ของ limit จึงน่าจะรอปลายทางมากกว่าทำงานไม่ทัน`,
+   'การ scale checkout-api เพิ่มอย่างเดียวอาจไม่ช่วย'],
+  ['var(--good)', 'ไม่พบปัญหา', 'เครื่องยิง, network, ingress, database และ node',
+   `เครื่องยิง CPU สูงสุด ${fmt(peak(D.generator.cpu))}% · dropped_iterations = 0 · connect + TLS เฉลี่ยต่ำกว่า 2 ms · database query p95 ไม่เกิน ${Math.max(H.db + 9, H.cart)} ms · ไม่มี pod restart หรือ OOMKilled`, '']
+].map(([color, level, title, ev, next]) => `<div class="finding"><div class="level"><span class="dot" style="background:${color}"></span>${level}</div><div><h3>${title}</h3><p class="ev">${ev}</p>${next ? `<p>→ ${next}</p>` : ''}</div></div>`).join('');
+
+/* One time axis for every chart, so a spike lines up from chart to chart. */
+const k6t = D.k6.map(b => b.t);
+const tip = $('#tip');
+function nice(m) { if (m <= 0) return 1; const p = 10 ** Math.floor(Math.log10(m)); return [1, 2, 2.5, 5, 10].map(f => f * p).find(v => v >= m * 1.05); }
+function chart(el, o) {
+  const W = Math.max(240, el.clientWidth), Hh = o.height || 150, L = 44, R = o.right || 10, Top = 8, B = 20;
+  const xs = o.x || D.times, top = o.top || nice(Math.max(...o.series.flatMap(s => s.data), o.limit || 0));
+  const X = t => L + (t - D.t0) / (D.t1 - D.t0) * (W - L - R), Y = v => Top + (1 - v / top) * (Hh - Top - B);
+  const unit = o.unit || '';
+  let g = `<rect x="${X(0)}" y="${Top}" width="${X(D.run) - X(0)}" height="${Hh - Top - B}" fill="var(--band)"/>`;
+  for (const f of [0, .5, 1]) g += `<line x1="${L}" x2="${W - R}" y1="${Y(top * f)}" y2="${Y(top * f)}" stroke="${f ? 'var(--grid)' : 'var(--axis)'}"/><text x="${L - 6}" y="${Y(top * f) + 4}" text-anchor="end">${+(top * f).toFixed(2)}${unit === '%' ? '%' : ''}</text>`;
+  const every = W < 420 ? 300 : 180;
+  for (let t = 0; t <= D.run; t += every) g += `<text x="${X(t)}" y="${Hh - 5}" text-anchor="middle">${clock(t)}</text>`;
+  g += `<line x1="${X(K.t)}" x2="${X(K.t)}" y1="${Top}" y2="${Hh - B}" stroke="var(--muted)" stroke-width="1"/>`;
+  if (o.limit) g += `<line x1="${L}" x2="${W - R}" y1="${Y(o.limit)}" y2="${Y(o.limit)}" stroke="var(--crit)" stroke-width="1.5" stroke-dasharray="5 4"/><text class="strong" x="${L + 6}" y="${Y(o.limit) - 5}">เกณฑ์ ${o.limit} ${unit}</text>`;
+  for (const s of o.series) {
+    const pts = s.data.map((v, i) => `${X(xs[i] + (o.x ? D.step / 2 : 0))},${Y(Math.min(v, top))}`);
+    if (o.series.length === 1) g += `<path d="M${pts[0].split(',')[0]},${Y(0)} L${pts.join(' L')} L${pts.at(-1).split(',')[0]},${Y(0)} Z" fill="${s.color}" opacity=".1"/>`;
+    g += `<polyline points="${pts.join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    if (s.end) { const i = s.data.indexOf(Math.max(...s.data)); const [px, py] = pts[i].split(',').map(Number); g += `<circle cx="${px}" cy="${py}" r="4" fill="${s.color}" stroke="var(--card)" stroke-width="2"/><text class="strong" x="${Math.min(px, W - R - 24)}" y="${py - 8}" text-anchor="middle">${s.end} ${fmt(s.data[i])}</text>`; }
+  }
+  g += `<line class="cross" y1="${Top}" y2="${Hh - B}" stroke="var(--ink)" stroke-width="1" opacity="0"/>`;
+  el.innerHTML = `<h3>${o.title}</h3>` + (o.series.length > 1 ? '<div class="legend">' + o.series.map(s => `<span><i style="background:${s.color}"></i>${s.name}</span>`).join('') + '</div>' : '') + `<svg viewBox="0 0 ${W} ${Hh}" height="${Hh}" role="img" aria-label="${o.title}">${g}</svg>`;
+  const svg = el.querySelector('svg'), cross = el.querySelector('.cross');
+  svg.addEventListener('pointermove', e => {
+    const box = svg.getBoundingClientRect(), mx = (e.clientX - box.left) * W / box.width;
+    const t = D.t0 + (mx - L) / (W - L - R) * (D.t1 - D.t0);
+    let i = 0; for (let j = 1; j < xs.length; j++) if (Math.abs(xs[j] - t) < Math.abs(xs[i] - t)) i = j;
+    const cx = X(xs[i] + (o.x ? D.step / 2 : 0));
+    cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('opacity', .35);
+    tip.innerHTML = `นาที ${clock(xs[i])}<br>` + o.series.map(s => `<span class="dot" style="background:${s.color}"></span> ${s.name} <b>${+s.data[i].toFixed(2)} ${unit}</b>`).join('<br>');
+    tip.style.display = 'block';
+    tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px'; tip.style.top = (e.clientY + 14) + 'px';
+  });
+  svg.addEventListener('pointerleave', () => { tip.style.display = 'none'; cross.setAttribute('opacity', 0); });
+}
+
+function draw() {
+  const col = k => D.k6.map(b => b[k]);
+  chart($('#cLatency'), { title: 'Response time (ms)', unit: 'ms', x: k6t, height: 220, limit: D.sloP95, series: [
+    { name: 'p50', data: col('p50'), color: 'var(--s1)' }, { name: 'p95', data: col('p95'), color: 'var(--s2)', end: 'p95 สูงสุด' }, { name: 'p99', data: col('p99'), color: 'var(--s3)' }] });
+  chart($('#cRps'), { title: 'Throughput (requests/s)', unit: 'req/s', x: k6t, series: [{ name: 'req/s', data: col('rps'), color: 'var(--s1)', end: 'สูงสุด' }] });
+  chart($('#cVus'), { title: 'Virtual users', unit: 'VUs', x: k6t, series: [{ name: 'VUs', data: col('vus'), color: 'var(--s1)' }] });
+  chart($('#cErr'), { title: 'Error rate (%)', unit: '%', x: k6t, series: [{ name: 'errors', data: col('err'), color: 'var(--s1)' }] });
+  chart($('#cHop'), { title: 'p95 ของ checkout → payment (ms)', unit: 'ms', x: k6t, height: 180, series: [{ name: 'p95', data: col('pay'), color: 'var(--s1)', end: 'สูงสุด' }] });
+  $('#cpuCharts').innerHTML = D.workloads.map((w, i) => `<div class="chart" id="cpu${i}"></div>`).join('');
+  D.workloads.forEach((w, i) => chart($('#cpu' + i), { title: w.name + (w.suspect ? ' ⚠' : '') + ' · CPU', unit: '%', top: 100, height: 130, series: [{ name: 'CPU', data: w.cpu, color: 'var(--s1)' }] }));
+  chart($('#cThr'), { title: 'payment-api · CPU throttled', unit: '%', top: 100, height: 130, series: [{ name: 'throttled', data: pay.thr, color: 'var(--s1)', end: 'สูงสุด' }] });
+  chart($('#cMem'), { title: 'payment-api · Memory (% ของ limit)', unit: '%', top: 100, height: 130, series: [{ name: 'memory', data: pay.mem, color: 'var(--s1)' }] });
+  chart($('#cGen'), { title: 'เครื่องยิง · CPU', unit: '%', top: 100, height: 130, series: [{ name: 'CPU', data: D.generator.cpu, color: 'var(--s1)' }] });
+  chart($('#cGenMem'), { title: 'เครื่องยิง · Memory', unit: '%', top: 100, height: 130, series: [{ name: 'memory', data: D.generator.mem, color: 'var(--s1)' }] });
+  drawMap();
+}
+
+const phases = [['blocked', 0.6], ['connecting', 0.4], ['TLS handshake', 0.9], ['sending', 0.2], ['waiting (server)', Math.round((T.avg - 3.2) * 10) / 10], ['receiving', 3]];
+$('#phaseBox').innerHTML = '<h3>เวลาเฉลี่ยแยกตามขั้นของ request (ms)</h3><table>' + phases.map(([n, v]) => `<tr><td style="width:36%">${n}</td><td><div class="bar" style="width:${Math.max(.5, v / T.avg * 100)}%;margin-top:5px"></div></td><td class="num">${v}</td></tr>`).join('') + '</table>';
+
+function drawMap() {
+  const box = (x, y, w, name, sub, hot) => `<rect x="${x}" y="${y}" width="${w}" height="52" rx="8" fill="var(--soft)" stroke="${hot ? 'var(--crit)' : 'var(--axis)'}" stroke-width="${hot ? 2.5 : 1}"/><text class="strong" x="${x + w / 2}" y="${y + 22}" text-anchor="middle" style="font-size:12.5px">${hot ? '⚠ ' : ''}${name}</text><text x="${x + w / 2}" y="${y + 39}" text-anchor="middle">${sub}</text>`;
+  const line = (x1, y1, x2, y2, label, hot, dash, lx, ly) => `<path d="M${x1},${y1} L${x2},${y2}" stroke="${hot ? 'var(--crit)' : 'var(--axis)'}" stroke-width="${hot ? 3 : 1.5}" ${dash ? 'stroke-dasharray="5 4"' : ''} fill="none" marker-end="url(#${hot ? 'ah' : 'a'})"/><text class="${hot ? 'strong' : ''}" x="${lx}" y="${ly}" text-anchor="middle">${label}</text>`;
+  const head = (id, c) => `<marker id="${id}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8z" fill="${c}"/></marker>`;
+  const ep = D.endpoints;
+  $('#map').innerHTML = `<svg viewBox="0 0 1060 250" style="width:100%;display:block" role="img" aria-label="เส้นทาง request และ p95 ของแต่ละช่วง"><defs>${head('a', 'var(--axis)')}${head('ah', 'var(--crit)')}</defs>
+  ${box(0, 99, 112, 'k6', 'เครื่องผู้ทดสอบ')}${box(184, 99, 150, 'ingress-nginx', '2 pods')}${box(450, 36, 150, 'checkout-api', '3 → 5 pods')}${box(450, 166, 150, 'cart-api', '3 pods')}
+  ${box(730, 8, 140, 'payment-api', '2 pods', true)}${box(730, 96, 140, 'postgres', '1 pod')}${box(940, 8, 118, 'payment gateway', 'ภายนอก')}
+  ${line(112, 125, 182, 125, '', false, false, 0, 0)}<text x="148" y="115" text-anchor="middle">HTTPS</text>
+  ${line(334, 115, 448, 66, 'p95 ' + ep[2].p95 + ' ms', false, false, 374, 72)}${line(334, 135, 448, 188, 'p95 ' + ep[1].p95 + ' ms', false, false, 374, 182)}
+  ${line(600, 52, 728, 34, 'p95 ' + H.pay + ' ms', true, false, 662, 30)}${line(600, 74, 728, 112, 'p95 ' + H.db + ' ms', false, false, 664, 84)}${line(600, 188, 728, 136, 'p95 ' + H.cart + ' ms', false, false, 676, 180)}
+  ${line(870, 34, 938, 34, '', false, true, 0, 0)}<text x="905" y="76" text-anchor="middle">อ่านไม่ได้ (TLS)</text></svg>`;
+}
+
+$('#queries').innerHTML = row(['Query', ['ครั้ง'], ['p95']], 'th') + [
+  ['SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC', H.checkoutCount, H.db + 9],
+  ['INSERT INTO orders (user_id, total) VALUES (?, ?)', H.checkoutCount, H.db - 3],
+  ['SELECT id, qty FROM cart_items WHERE cart_id = ?', H.cartCount, H.cart]
+].map(([q, n, p]) => row([`<code>${q}</code>`, [fmt(n)], [p + ' ms']])).join('');
+
+$('#endpoints').innerHTML = row(['Endpoint', ['Requests'], ['p50'], ['p95'], ['p99'], ['Error'], 'p95 เทียบ 300 ms'], 'th') +
+  D.endpoints.map(e => row([`<code>${e.method} ${e.path}</code>`, [fmt(e.count)], [e.p50 + ' ms'], [fmt(e.p95) + ' ms'], [fmt(e.p99) + ' ms'], [e.err.toFixed(2) + '%'], state(e.p95 < 300, e.p95 < 300 ? 'ต่ำกว่า' : 'เกิน')])).join('');
+
+$('#events').innerHTML = row(['นาที', 'เหตุการณ์'], 'th') + [['4:30', 'HPA checkout-api 3 → 4'], ['6:30', 'HPA checkout-api 4 → 5'], ['9:10', 'payment-api readiness probe timeout 1 ครั้ง']].map(r => row(r)).join('');
+
+$('#workloads').innerHTML = row(['Workload', 'Namespace', 'Replicas', 'Request (CPU / Mem)', 'Limit (CPU / Mem)', ['CPU สูงสุด'], ['Mem สูงสุด'], ['Throttled สูงสุด'], ['Restarts']], 'th') +
+  D.workloads.map(w => row([w.suspect ? '⚠ <b>' + w.name + '</b>' : w.name, w.ns, w.replicas, w.req, w.lim, [fmt(peak(w.cpu)) + '%'], [fmt(peak(w.mem)) + '%'], [fmt(peak(w.thr)) + '%'], [w.restarts]])).join('');
+
+$('#genPeak').textContent = fmt(peak(D.generator.cpu)) + '%';
+$('#k6Table').innerHTML = row(['นาที', ['VUs'], ['req/s'], ['p50'], ['p95'], ['p99'], ['Error'], ['checkout → payment p95']], 'th') +
+  D.k6.filter(b => b.t % 60 === 0).map(b => row([clock(b.t), [b.vus], [b.rps], [b.p50], [b.p95], [b.p99], [b.err + '%'], [b.pay]])).join('');
+$('#cpuTable').innerHTML = row(['นาที', ...D.workloads.map(w => [w.name])], 'th') +
+  D.times.map((t, i) => [t, i]).filter(([t]) => t % 60 === 0).map(([t, i]) => row([clock(t), ...D.workloads.map(w => [w.cpu[i] + '%'])])).join('');
+
+draw();
+let timer; addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(draw, 120); });
+$('#theme').onclick = () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark'; };
+$('#phases').onchange = e => document.body.classList.toggle('nophase', !e.target.checked);
+</script>
+</body>
+</html>

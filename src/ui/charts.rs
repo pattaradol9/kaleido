@@ -340,6 +340,188 @@ fn plot(
     }
 }
 
+/// One line of a [`timeline`]: a name and `(seconds, value)` points, in time order.
+pub struct Line {
+    pub name: &'static str,
+    pub points: Vec<(f64, f64)>,
+    pub color: Color32,
+}
+
+/// A time in seconds as `m:ss`, negative before the start.
+pub fn clock(secs: f64) -> String {
+    let whole = secs.abs().floor() as u64;
+    let sign = if secs < 0.0 && whole > 0 { "-" } else { "" };
+    format!("{sign}{}:{:02}", whole / 60, whole % 60)
+}
+
+/// What a [`timeline`] shows besides its lines. Charts given the same `span` line up, so a spike
+/// can be followed from one to the next.
+pub struct Timeline<'a> {
+    /// The first and last second on the axis.
+    pub span: (f64, f64),
+    /// A stretch to shade, such as the time the load ran.
+    pub shade: Option<(f64, f64)>,
+    /// A level not to be crossed, drawn dashed.
+    pub limit: Option<f64>,
+    pub format: &'a dyn Fn(f64) -> String,
+    pub height: f32,
+}
+
+/// The seconds to label on an axis from `from` to `to` that has room for about `room` labels: the
+/// multiples of the smallest round step that fits, counted from the start of the load.
+fn time_ticks(from: f64, to: f64, room: usize) -> Vec<f64> {
+    const STEPS: [f64; 15] = [
+        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0, 21600.0,
+    ];
+    let span = (to - from).max(1.0);
+    let step = STEPS
+        .into_iter()
+        .find(|step| span / step <= room.max(1) as f64)
+        .unwrap_or(span / room.max(1) as f64);
+    let first = (from / step).ceil() as i64;
+    let last = (to / step).floor() as i64;
+    (first..=last).map(|i| i as f64 * step).collect()
+}
+
+/// Lines over a shared time axis, with a legend when there is more than one and the figures of the
+/// hovered moment in a tooltip.
+pub fn timeline(ui: &mut egui::Ui, lines: &[Line], t: &Timeline, p: &Palette) {
+    if lines.len() > 1 {
+        ui.horizontal(|ui| {
+            for line in lines {
+                let (swatch, _) = ui.allocate_exact_size(vec2(14.0, 12.0), Sense::hover());
+                ui.painter()
+                    .hline(swatch.x_range(), swatch.center().y, Stroke::new(3.0, line.color));
+                ui.label(egui::RichText::new(line.name).size(super::text::XS).color(p.muted));
+                ui.add_space(space::S);
+            }
+        });
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.height), Sense::hover());
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + 52.0, rect.top() + 6.0),
+        pos2(rect.right() - 6.0, rect.bottom() - 18.0),
+    );
+    let (from, to) = (t.span.0, t.span.1.max(t.span.0 + 1.0));
+    let highest = lines
+        .iter()
+        .flat_map(|l| l.points.iter().map(|p| p.1))
+        .chain(t.limit)
+        .fold(0.0, f64::max);
+    let top = f64::from(nice_top(highest as f32));
+    let x = |at: f64| plot.left() + plot.width() * ((at - from) / (to - from)) as f32;
+    let y = |v: f64| plot.bottom() - plot.height() * (v / top).clamp(0.0, 1.0) as f32;
+    let painter = ui.painter();
+    if let Some((a, b)) = t.shade {
+        let shaded = Rect::from_x_y_ranges(x(a.max(from))..=x(b.min(to)), plot.y_range());
+        painter.rect_filled(shaded, 0.0, faded(p.accent, 12));
+    }
+    let font = FontId::proportional(11.0);
+    for g in [0.0, 0.5, 1.0] {
+        let at = y(top * g).round() + 0.5;
+        painter.hline(plot.x_range(), at, Stroke::new(1.0, p.border.gamma_multiply(0.8)));
+        painter.text(
+            pos2(rect.left(), at),
+            Align2::LEFT_CENTER,
+            (t.format)(top * g),
+            font.clone(),
+            p.muted,
+        );
+    }
+    // A label such as "10:00" and the gap beside it take about 56 points.
+    for at in time_ticks(from, to, (plot.width() / 56.0) as usize) {
+        // Kept inside the chart, so the first and last labels are not cut off.
+        let middle = x(at).clamp(plot.left() + 14.0, plot.right() - 14.0);
+        painter.text(
+            pos2(middle, rect.bottom()),
+            Align2::CENTER_BOTTOM,
+            clock(at),
+            font.clone(),
+            p.muted,
+        );
+    }
+    if let Some(limit) = t.limit {
+        painter.extend(Shape::dashed_line(
+            &[pos2(plot.left(), y(limit)), pos2(plot.right(), y(limit))],
+            Stroke::new(1.5, p.error),
+            5.0,
+            4.0,
+        ));
+        painter.text(
+            pos2(plot.left() + space::XS, y(limit) - 2.0),
+            Align2::LEFT_BOTTOM,
+            format!("limit {}", (t.format)(limit)),
+            font.clone(),
+            p.muted,
+        );
+    }
+    for line in lines {
+        let points: Vec<Pos2> = line.points.iter().map(|&(at, v)| pos2(x(at), y(v))).collect();
+        // A chart of one line is filled below it, like the other charts of the app.
+        if lines.len() == 1 && points.len() > 1 {
+            let mut mesh = egui::Mesh::default();
+            for (i, point) in points.iter().enumerate() {
+                mesh.colored_vertex(*point, faded(line.color, 80));
+                mesh.colored_vertex(pos2(point.x, plot.bottom()), faded(line.color, 0));
+                if i > 0 {
+                    let k = (i * 2) as u32;
+                    mesh.add_triangle(k - 2, k - 1, k);
+                    mesh.add_triangle(k - 1, k + 1, k);
+                }
+            }
+            painter.add(Shape::mesh(mesh));
+        }
+        match points.as_slice() {
+            [] => {}
+            [only] => {
+                painter.circle_filled(*only, 3.5, line.color);
+            }
+            _ => {
+                painter.add(Shape::line(points, Stroke::new(2.0, line.color)));
+            }
+        }
+    }
+    if lines.iter().all(|l| l.points.is_empty()) {
+        painter.text(
+            plot.center(),
+            Align2::CENTER_CENTER,
+            "No figures",
+            FontId::proportional(12.5),
+            p.muted,
+        );
+        return;
+    }
+    let Some(pos) = response
+        .hover_pos()
+        .filter(|pos| plot.expand2(vec2(0.0, 6.0)).contains(*pos))
+    else {
+        return;
+    };
+    let at = from + (to - from) * f64::from((pos.x - plot.left()) / plot.width());
+    let nearest = |line: &Line| {
+        line.points
+            .iter()
+            .copied()
+            .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))
+    };
+    let Some((moment, _)) = lines
+        .iter()
+        .filter_map(nearest)
+        .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))
+    else {
+        return;
+    };
+    painter.vline(x(moment), plot.y_range(), Stroke::new(1.0, p.muted.gamma_multiply(0.6)));
+    let mut tip = clock(moment);
+    for line in lines {
+        if let Some((_, value)) = nearest(line) {
+            painter.circle_filled(pos2(x(moment), y(value)), 3.5, line.color);
+            tip.push_str(&format!("\n{}  {}", line.name, (t.format)(value)));
+        }
+    }
+    response.on_hover_text(tip);
+}
+
 /// A row for a ranked list `list`: a name that is a link, a hint after it, a thin bar and an amount.
 /// Returns true when the name was clicked.
 pub fn ranked(ui: &mut egui::Ui, list: &str, name: &str, hint: &str, fraction: f32, amount: &str, p: &Palette) -> bool {
@@ -416,6 +598,16 @@ mod shorten_tests {
         assert_eq!(nice_top(37.0), 50.0);
         assert_eq!(nice_top(480.0), 500.0);
         assert_eq!(nice_top(990.0), 1000.0);
+    }
+
+    #[test]
+    fn time_labels_are_round_and_never_crowd() {
+        use super::time_ticks;
+        assert_eq!(time_ticks(0.0, 20.0, 6), [0.0, 5.0, 10.0, 15.0, 20.0]);
+        assert_eq!(time_ticks(-32.0, 52.0, 3), [-30.0, 0.0, 30.0]);
+        assert_eq!(time_ticks(0.0, 900.0, 4), [0.0, 300.0, 600.0, 900.0]);
+        assert!(time_ticks(-30.0, 100_000.0, 5).len() <= 6);
+        assert!(time_ticks(0.0, 1.0, 0).len() <= 2);
     }
 
     #[test]
