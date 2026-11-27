@@ -6,6 +6,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 use crate::app::{Action, App};
 use crate::catalog;
 use crate::k8s::istioctl;
+use crate::loadtest::k6install;
 use crate::settings::Settings;
 use crate::theme;
 use crate::theme::Palette;
@@ -18,6 +19,7 @@ enum Section {
     Logs,
     Helm,
     Istio,
+    LoadTesting,
     Traffic,
     AI,
     Mcp,
@@ -28,7 +30,7 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 12] = [
+    const ALL: [Section; 13] = [
         Section::Appearance,
         Section::Terminal,
         Section::Logs,
@@ -36,6 +38,7 @@ impl Section {
         Section::Clusters,
         Section::Helm,
         Section::Istio,
+        Section::LoadTesting,
         Section::Traffic,
         Section::AI,
         Section::Mcp,
@@ -51,6 +54,7 @@ impl Section {
             Section::Logs => Icon::Lines,
             Section::Helm => Icon::Helm,
             Section::Istio => Icon::Istio,
+            Section::LoadTesting => Icon::K6,
             Section::Traffic => Icon::Network,
             Section::AI => Icon::Sparkle,
             Section::Mcp => Icon::Shield,
@@ -68,6 +72,7 @@ impl Section {
             Section::Logs => "Logs",
             Section::Helm => "Helm",
             Section::Istio => "Istio",
+            Section::LoadTesting => "Load testing",
             Section::Traffic => "Traffic",
             Section::AI => "AI",
             Section::Mcp => "MCP",
@@ -88,6 +93,9 @@ impl Section {
             Section::Helm => "The Helm program Kaleido runs for chart and release actions.",
             Section::Istio => {
                 "The istioctl program Kaleido uses for Istio actions. Kaleido finds a compatible version automatically and can install it."
+            }
+            Section::LoadTesting => {
+                "The k6 program Kaleido runs load tests with. Kaleido finds one on this computer automatically and can download a release for its own use."
             }
             Section::Traffic => "The agent Kaleido installs in a cluster to capture network traffic.",
             Section::AI => "Manage the provider connections used by AI Chat, Traffic queries, and the probes advisor.",
@@ -174,6 +182,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::Logs => changed |= logs(ui, app, &p),
                     Section::Helm => changed |= helm(ui, app, &p),
                     Section::Istio => changed |= istio(ui, app, &p),
+                    Section::LoadTesting => changed |= load_testing(ui, app, &p),
                     Section::Traffic => changed |= traffic(ui, app, &p),
                     Section::AI => changed |= ai_settings(ui, app, &p),
                     Section::Mcp => mcp(ui, app, &p, actions),
@@ -504,6 +513,20 @@ pub struct IstioctlSetup {
     remove: super::helm::Loadable<String>,
 }
 
+/// What the Preferences page knows about k6 on this machine, and an install in progress.
+#[derive(Default)]
+pub struct K6Setup {
+    /// The version to install; empty for the newest release.
+    version: String,
+    found: super::helm::Loadable<Vec<k6install::Found>>,
+    install: super::helm::Loadable<(String, std::path::PathBuf)>,
+    /// The releases github.com/grafana/k6 lists.
+    releases: super::helm::Loadable<Vec<String>>,
+    /// The program whose removal is waiting for a second click.
+    confirm: Option<std::path::PathBuf>,
+    remove: super::helm::Loadable<String>,
+}
+
 #[derive(Default)]
 pub struct AiSetupState {
     editor: Option<crate::ai::Connection>,
@@ -776,6 +799,249 @@ fn istioctl_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             }
             None => {}
         }
+    }
+    match &setup.remove.value {
+        Some(Ok(done)) => {
+            ui.label(RichText::new(done).color(p.ok).size(12.0));
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
+        }
+        None => {}
+    }
+    changed
+}
+
+/// The k6 Preferences names, and a way to install one when none is on this machine.
+fn load_testing(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let mut changed = false;
+    group(ui, p, "", |ui| {
+        changed |= setting(
+            ui,
+            p,
+            "K6 binary",
+            "Leave empty and Kaleido picks the k6 that load tests run, from its own installs, PATH \
+             and the usual folders. Or give a full path.",
+            |ui| super::text_field(ui, &mut app.settings.k6_path, "found automatically", FIELD_WIDTH).changed(),
+        );
+    });
+    changed |= k6_install(ui, app, p);
+    changed
+}
+
+/// The k6 programs Kaleido can see, and a way to install one when none is there.
+fn k6_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let ctx = ui.ctx().clone();
+    let configured = app.settings.k6_path.clone();
+    let mut changed = false;
+    let setup = &mut app.k6_setup;
+    setup.found.poll();
+    if setup.install.poll()
+        && let Some(Ok((_, path))) = &setup.install.value
+    {
+        // The installed version is what Kaleido runs too.
+        setup.found = super::helm::Loadable::default();
+        app.settings.k6_path = path.to_string_lossy().into_owned();
+        changed = true;
+    }
+    setup.releases.poll();
+    if setup.releases.idle() {
+        setup
+            .releases
+            .start(&ctx, async { tokio::task::spawn_blocking(k6install::releases).await? });
+    }
+    if setup.remove.poll() {
+        setup.found = super::helm::Loadable::default();
+    }
+    if setup.found.idle() {
+        setup.found.start(&ctx, async { Ok(k6install::scan().await) });
+    }
+    let installing = setup.install.loading();
+    let found_versions: Vec<String> = match &setup.found.value {
+        Some(Ok(found)) => found.iter().map(|f| f.version.clone()).collect(),
+        _ => Vec::new(),
+    };
+    let chosen = if configured.trim().is_empty() {
+        None
+    } else {
+        std::fs::canonicalize(configured.trim()).ok()
+    };
+    group(ui, p, "K6 on this computer", |ui| {
+        match &setup.found.value {
+            Some(Ok(found)) if !found.is_empty() => {
+                for f in found {
+                    let active = chosen.is_some() && chosen == std::fs::canonicalize(&f.path).ok();
+                    let ours = k6install::is_managed(&f.path);
+                    let confirming = setup.confirm.as_ref() == Some(&f.path);
+                    let busy = setup.remove.loading();
+                    let mut ask = false;
+                    let mut cancel = false;
+                    let mut choose = false;
+                    let mut delete = false;
+                    row(
+                        ui,
+                        p,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("k6 {}", f.version)).semibold());
+                                if active {
+                                    super::tag(ui, "active", p.accent, p);
+                                }
+                                if ours {
+                                    super::tag(ui, "installed by Kaleido", p.muted, p);
+                                }
+                            });
+                            ui.label(RichText::new(f.path.display().to_string()).size(12.0).color(p.muted));
+                        },
+                        |ui| {
+                            if confirming {
+                                if ui.add(super::Button::new("Cancel", p)).clicked() {
+                                    cancel = true;
+                                }
+                                if ui.add(super::Button::new("Remove", p).danger()).clicked() {
+                                    delete = true;
+                                }
+                            } else {
+                                if ui
+                                    .add_enabled(!busy && !active, super::Button::new("Remove", p))
+                                    .on_hover_text(if ours {
+                                        "Deletes this version from Kaleido's folder"
+                                    } else {
+                                        "Deletes this program from your computer"
+                                    })
+                                    .on_disabled_hover_text(
+                                        "It is the one load tests run. Make another one active first.",
+                                    )
+                                    .clicked()
+                                {
+                                    ask = true;
+                                }
+                                if !active
+                                    && ui
+                                        .add_enabled(!busy, super::Button::new("Use", p).primary())
+                                        .on_hover_text("Makes this the k6 that load tests run")
+                                        .clicked()
+                                {
+                                    choose = true;
+                                }
+                            }
+                            false
+                        },
+                    );
+                    if ask {
+                        setup.confirm = Some(f.path.clone());
+                        setup.remove.value = None;
+                    }
+                    if cancel {
+                        setup.confirm = None;
+                    }
+                    if choose {
+                        app.settings.k6_path = f.path.to_string_lossy().into_owned();
+                        changed = true;
+                    }
+                    if delete {
+                        let (path, configured) = (f.path.clone(), configured.clone());
+                        setup.confirm = None;
+                        setup.remove.start(&ctx, async move {
+                            tokio::task::spawn_blocking(move || k6install::remove(&path, &configured)).await?
+                        });
+                    }
+                }
+            }
+            Some(_) => {
+                setting(
+                    ui,
+                    p,
+                    "None found",
+                    "Neither PATH nor the usual folders have a k6 that runs. Install one below.",
+                    |_| false,
+                );
+            }
+            None => {
+                row(
+                    ui,
+                    p,
+                    |ui| {
+                        lead(ui);
+                        ui.label(RichText::new("Looking for k6…").color(p.muted));
+                    },
+                    |_| false,
+                );
+            }
+        }
+        setting(
+            ui,
+            p,
+            "Install k6",
+            "Pick a release from github.com/grafana/k6. It is downloaded into Kaleido's own folder, \
+             checked against its SHA-256 and becomes the k6 that load tests run.",
+            |ui| {
+                // Right to left: the button comes first, then the version beside it.
+                let go = ui
+                    .add_enabled(!installing, super::Button::new("Install", p).primary())
+                    .clicked();
+                if installing {
+                    ui.add(egui::Spinner::new());
+                }
+                match &setup.releases.value {
+                    Some(Ok(list)) if !list.is_empty() => {
+                        if !list.contains(&setup.version) {
+                            setup.version = list[0].clone();
+                        }
+                        let have: Vec<&str> = found_versions.iter().map(String::as_str).collect();
+                        let items: Vec<(String, String)> = list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let mut notes = Vec::new();
+                                if i == 0 {
+                                    notes.push("latest");
+                                }
+                                if have.contains(&v.as_str()) {
+                                    notes.push("installed");
+                                }
+                                (v.clone(), notes.join(", "))
+                            })
+                            .collect();
+                        let chosen = list.iter().position(|v| *v == setup.version);
+                        let shown = setup.version.clone();
+                        if let Some(i) = super::select_menu(ui, &shown, FIELD_WIDTH, &items, chosen, p) {
+                            setup.version = list[i].clone();
+                        }
+                    }
+                    Some(_) => {
+                        super::text_field(ui, &mut setup.version, "newest (couldn't load the list)", FIELD_WIDTH);
+                    }
+                    None => {
+                        ui.add(egui::Spinner::new());
+                        ui.label(RichText::new("Loading releases…").color(p.muted));
+                    }
+                }
+                if go {
+                    let version = setup.version.clone();
+                    setup.install.start(&ctx, async move {
+                        tokio::task::spawn_blocking(move || k6install::install(&version)).await?
+                    });
+                }
+                false
+            },
+        );
+    });
+    match &setup.install.value {
+        Some(Ok((version, path))) => {
+            ui.label(
+                RichText::new(format!(
+                    "Installed k6 {version}. Load tests run it from {}.",
+                    path.display()
+                ))
+                .color(p.ok)
+                .size(12.0),
+            );
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
+        }
+        None => {}
     }
     match &setup.remove.value {
         Some(Ok(done)) => {
@@ -1135,26 +1401,77 @@ fn ai_connection_editor(ui: &mut egui::Ui, app: &mut App, p: &Palette, editor: &
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.push_id("ai-provider", |ui| {
                                 super::select(ui, provider.name(), FIELD_WIDTH, p, |ui| {
+                                    // Rows drawn by hand like the other select menus (`menu_row`):
+                                    // a full-width hover/selection fill behind a brand mark and the
+                                    // name, with the check alone marking the current choice — egui's
+                                    // `selectable_label` would leave a small pill around the text only.
                                     let mut provider_row = |ui: &mut egui::Ui, option: Provider| {
-                                        ui.horizontal(|ui| {
-                                            super::glyph::provider(ui, option, 16.0, p.text);
-                                            if ui.selectable_label(provider == option, option.name()).clicked() {
-                                                provider = option;
-                                                ui.close();
-                                            }
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), size::MENU_ROW),
+                                            egui::Sense::click(),
+                                        );
+                                        if provider == option {
+                                            ui.painter().rect_filled(rect, radius::M, p.tint(p.text, p.card, 0.09));
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(rect, radius::M, p.tint(p.text, p.card, 0.05));
+                                        }
+                                        let mid = rect.center().y;
+                                        let icon = 16.0;
+                                        let icon_rect = egui::Rect::from_center_size(
+                                            egui::pos2(rect.left() + space::M + icon / 2.0, mid),
+                                            egui::Vec2::splat(icon),
+                                        );
+                                        // The brand mark is a texture, so it needs a Ui of its own at the
+                                        // row's left edge; the rest of the row is laid out from the painter.
+                                        ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
+                                            super::glyph::provider(ui, option, icon, p.text);
                                         });
+                                        // The icon's nested Ui occupies the same row; restore the outer
+                                        // cursor to the end of it so rows stack one after another.
+                                        ui.advance_cursor_after_rect(rect);
+                                        let painter = ui.painter();
+                                        let mut right = rect.right() - space::S;
+                                        if provider == option {
+                                            super::Icon::Check.paint(
+                                                painter,
+                                                egui::pos2(right - 6.5, mid),
+                                                13.0,
+                                                p.muted,
+                                            );
+                                            right -= 13.0 + space::S;
+                                        }
+                                        let left = icon_rect.right() + space::S;
+                                        let mut job = egui::text::LayoutJob::simple_singleline(
+                                            option.name().to_owned(),
+                                            egui::FontId::proportional(13.0),
+                                            p.text,
+                                        );
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
+                                        let galley = painter.layout_job(job);
+                                        painter.galley(egui::pos2(left, mid - galley.size().y / 2.0), galley, p.text);
+                                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if response.clicked() {
+                                            provider = option;
+                                            ui.close();
+                                        }
                                     };
-                                    ui.label(RichText::new("Custom endpoints").small().semibold().color(p.muted));
-                                    for option in Provider::CUSTOM_ENDPOINTS {
-                                        provider_row(ui, option);
-                                    }
-                                    ui.separator();
-                                    ui.label(RichText::new("Hosted providers").small().semibold().color(p.muted));
-                                    for option in Provider::ALL {
-                                        if !Provider::CUSTOM_ENDPOINTS.contains(&option) {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    // The full list is some 20 rows tall; cap the menu and scroll it,
+                                    // like `select_menu`, so it opens beside the field instead of being
+                                    // clamped over the whole dialog when it can't fit on screen.
+                                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                        ui.label(RichText::new("Custom endpoints").small().semibold().color(p.muted));
+                                        for option in Provider::CUSTOM_ENDPOINTS {
                                             provider_row(ui, option);
                                         }
-                                    }
+                                        ui.separator();
+                                        ui.label(RichText::new("Hosted providers").small().semibold().color(p.muted));
+                                        for option in Provider::ALL {
+                                            if !Provider::CUSTOM_ENDPOINTS.contains(&option) {
+                                                provider_row(ui, option);
+                                            }
+                                        }
+                                    });
                                 });
                             });
                             super::glyph::provider(ui, provider, 18.0, p.text);

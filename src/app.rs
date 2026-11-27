@@ -537,6 +537,8 @@ pub struct App {
     pub update: update::State,
     /// The istioctl programs found on this machine and an install under way, for Preferences.
     pub istioctl_setup: ui::prefs::IstioctlSetup,
+    /// The k6 programs found on this machine and an install under way, for Preferences.
+    pub k6_setup: ui::prefs::K6Setup,
     /// The provider connection and model catalog shown in Preferences > AI.
     pub ai_setup: ui::prefs::AiSetupState,
     pub mcp_install: Option<crate::task::Task<String>>,
@@ -621,6 +623,7 @@ impl App {
             // One check at launch, so the top bar can offer an update without About being opened.
             update: update::State::check(&cc.egui_ctx),
             istioctl_setup: Default::default(),
+            k6_setup: Default::default(),
             ai_setup: Default::default(),
             mcp_install: None,
             forwards: Vec::new(),
@@ -694,6 +697,7 @@ impl App {
             toasts: Vec::new(),
             update: Default::default(),
             istioctl_setup: Default::default(),
+            k6_setup: Default::default(),
             ai_setup: Default::default(),
             mcp_install: None,
             forwards: Vec::new(),

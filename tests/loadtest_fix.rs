@@ -54,11 +54,11 @@ struct World {
 }
 
 async fn world(main: &str) -> Option<World> {
-    if k6::find().is_none() {
+    if k6::find("").is_none() {
         eprintln!("k6 is not installed; skipping");
         return None;
     }
-    let (k6, _) = k6::locate().await.unwrap();
+    let (k6, _) = k6::locate("").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("project/lib")).unwrap();
     std::fs::write(

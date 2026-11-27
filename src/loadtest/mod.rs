@@ -6,6 +6,7 @@
 pub mod analyze;
 pub(crate) mod envoy;
 pub mod k6;
+pub mod k6install;
 pub mod library;
 pub mod preflight;
 pub mod record;

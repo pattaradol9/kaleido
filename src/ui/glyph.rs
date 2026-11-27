@@ -69,6 +69,8 @@ pub enum Icon {
     Kubernetes,
     Helm,
     Istio,
+    /// The k6 load tester, for the Load Test page and Preferences' Load testing section.
+    K6,
     // Dashboard Icons logo, turned into a one-colour silhouette like the others.
     CertManager,
     // Symbols a cluster avatar can carry instead of its initials.
@@ -377,7 +379,7 @@ impl Icon {
                 (3.5, 0.0),
                 (7.0, 0.0),
             ]),
-            Icon::Kubernetes | Icon::Helm | Icon::Istio | Icon::CertManager => {
+            Icon::Kubernetes | Icon::Helm | Icon::Istio | Icon::CertManager | Icon::K6 => {
                 brand(painter, self, center, size, color)
             }
             Icon::Shield => closed(&[
@@ -662,6 +664,7 @@ fn brand(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Co
         Icon::Kubernetes => ("kubernetes", include_str!("../../assets/brands/kubernetes.svg")),
         Icon::Helm => ("helm", include_str!("../../assets/brands/helm.svg")),
         Icon::CertManager => ("cert-manager", include_str!("../../assets/brands/cert-manager.svg")),
+        Icon::K6 => ("k6", include_str!("../../assets/brands/k6.svg")),
         _ => ("istio", include_str!("../../assets/brands/istio.svg")),
     };
     let ctx = painter.ctx();

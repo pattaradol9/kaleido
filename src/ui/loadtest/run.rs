@@ -148,7 +148,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
         flow::body(ui, "loadtest-live", -flow::FOOTER_HEIGHT, |ui| live(ui, workspace, p));
         return;
     }
-    workspace.ensure_inspect(ui.ctx(), &env.library);
+    workspace.ensure_inspect(ui.ctx(), &env.library, &env.k6_configured);
     let Some(inspected) = workspace.inspected() else {
         let inspect_error = workspace.inspect_error.clone();
         flow::body(ui, "loadtest-run", 0.0, |ui| {

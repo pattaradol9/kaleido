@@ -7,6 +7,9 @@ the real address (domain, load balancer, ingress), not through a port forward.
 ## Requirements
 
 - `k6` on `PATH` (or in `/opt/homebrew/bin`, `/usr/local/bin`). Tested with k6 2.4.0.
+  When no k6 is on this computer, **Preferences > Load testing** can download a release from
+  github.com/grafana/k6 into Kaleido's own folder and check it against its SHA-256; the section
+  also names any k6 explicitly and can remove the ones Kaleido installed.
 - For workload and node CPU and memory: metrics-server.
 - Read access to pods, events and autoscalers in the namespaces you watch, and to nodes.
   The cluster checks also read Ingresses, Services, pods, autoscalers and resource quotas (and

@@ -50,11 +50,11 @@ struct Setup {
 }
 
 async fn setup(length: &str) -> Option<Setup> {
-    if k6::find().is_none() {
+    if k6::find("").is_none() {
         eprintln!("k6 is not installed; skipping");
         return None;
     }
-    let (path, version) = k6::locate().await.unwrap();
+    let (path, version) = k6::locate("").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("flow with space.js");
     std::fs::write(&script, SCRIPT).unwrap();

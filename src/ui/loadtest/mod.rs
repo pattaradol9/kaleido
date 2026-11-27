@@ -134,6 +134,8 @@ struct Env<'a> {
     library: Library,
     /// Whether anything may be written to the person's settings folder.
     save: bool,
+    /// The k6 binary Preferences names, empty when Kaleido picks one itself.
+    k6_configured: String,
     p: &'a Palette,
 }
 
@@ -164,6 +166,7 @@ pub fn show(
         context,
         library: library.clone(),
         save,
+        k6_configured: settings.k6_path.clone(),
         p,
     };
     receive(state, ui.ctx(), &env, actions);

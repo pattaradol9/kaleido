@@ -75,7 +75,7 @@ fn welcome(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env) {
         ui.add_space((ui.available_height() * 0.22).clamp(space::XXL, 160.0));
         let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 16.0, p.tint(p.accent, p.bg, 0.12));
-        Icon::Gauge.paint(ui.painter(), rect.center(), 25.0, p.accent);
+        Icon::K6.paint(ui.painter(), rect.center(), 25.0, p.accent);
         ui.add_space(space::M);
         ui.label(
             RichText::new("Load test with k6")

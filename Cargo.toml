@@ -60,6 +60,8 @@ url = "2"
 rmcp = { version = "3.9.0", features = ["transport-io", "transport-streamable-http-server"] }
 flate2 = "1.1.10"
 ureq = { version = "3.4.2", features = ["json"] }
+# Unpacking the k6 releases Kaleido installs; their macOS and Windows archives are zip.
+zip = { version = "3", default-features = false, features = ["deflate-flate2"] }
 http = "1.5.0"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

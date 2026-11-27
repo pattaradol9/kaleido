@@ -37,25 +37,25 @@ pub const EXIT_THRESHOLDS: i32 = 99;
 /// k6's exit code when it was interrupted.
 pub const EXIT_INTERRUPTED: i32 = 105;
 
-fn program() -> &'static str {
-    if cfg!(windows) { "k6.exe" } else { "k6" }
-}
-
-/// The first `k6` on `PATH` or in the folders its installers use.
-pub fn find() -> Option<PathBuf> {
-    let mut places: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    places.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
-    if cfg!(windows) {
-        places.push(PathBuf::from(r"C:\Program Files\k6"));
+/// The first `k6` to use: the path Preferences names, then the ones Kaleido installed itself,
+/// then `PATH` and the folders its installers use.
+pub fn find(configured: &str) -> Option<PathBuf> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let path = PathBuf::from(configured);
+        if path.is_file() {
+            return Some(path);
+        }
     }
-    places.into_iter().map(|dir| dir.join(program())).find(|p| p.is_file())
+    super::k6install::candidates().into_iter().next()
 }
 
 /// The k6 to use and its version, such as `2.4.0`.
-pub async fn locate() -> Result<(PathBuf, String)> {
-    let path = find().context("k6 was not found. Install it (for example `brew install k6`) and check again")?;
+pub async fn locate(configured: &str) -> Result<(PathBuf, String)> {
+    let path = find(configured).context(
+        "k6 was not found. Install it from Preferences > Load testing, where Kaleido can download it for you, \
+         or with `brew install k6`, and check again",
+    )?;
     let out = command(&path)
         .arg("version")
         .output()

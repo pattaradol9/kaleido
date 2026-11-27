@@ -767,6 +767,7 @@ fn every_preferences_page_opens() {
         "Cluster names",
         "Resource usage",
         "Appearance",
+        "Load testing",
     ] {
         open_prefs_section(&mut h, title);
         assert!(

@@ -54,6 +54,9 @@ pub struct Settings {
     /// Path to the istioctl binary; empty means `istioctl` from `PATH`. Upgrades need the istioctl
     /// of the version being installed, so this is the one to change before an upgrade.
     pub istioctl_path: String,
+    /// Path to the k6 binary that load tests run; empty means the one Kaleido finds itself, from
+    /// the releases it installed in Preferences and the usual places on this computer.
+    pub k6_path: String,
     /// Image the traffic agent is installed from; empty means the one this version of Kaleido ships with.
     pub observe_image: String,
     /// `None` identifies settings written before connections were introduced.
@@ -230,6 +233,7 @@ impl Default for Settings {
             shell: String::new(),
             helm_path: String::new(),
             istioctl_path: String::new(),
+            k6_path: String::new(),
             observe_image: String::new(),
             ai_connections: None,
             ai_default_connection: None,

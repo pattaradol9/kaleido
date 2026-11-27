@@ -209,7 +209,7 @@ impl Workspace {
     }
 
     /// Runs read-only `k6 inspect` in the background if not yet run for the current values.
-    pub fn ensure_inspect(&mut self, ctx: &egui::Context, library: &Library) {
+    pub fn ensure_inspect(&mut self, ctx: &egui::Context, library: &Library, k6_configured: &str) {
         if self.inspected().is_some() || self.inspect_task.is_some() || self.inspect_error.is_some() {
             return;
         }
@@ -217,8 +217,9 @@ impl Workspace {
             return;
         };
         let vars = self.vars();
+        let configured = k6_configured.to_string();
         self.inspect_task = Some(Task::spawn(ctx, async move {
-            let (k6, k6_version) = k6::locate().await?;
+            let (k6, k6_version) = k6::locate(&configured).await?;
             let mut system = sysinfo::System::new().ok();
             let machine = Machine {
                 k6: k6.clone(),

@@ -124,7 +124,7 @@ pub fn sidebar() -> Vec<Section> {
         },
         Section {
             title: "Load Test",
-            icon: Icon::Gauge,
+            icon: Icon::K6,
             entries: vec![P("Load Test", Page::LoadTest)],
         },
         Section {
