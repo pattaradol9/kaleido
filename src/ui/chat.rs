@@ -135,6 +135,25 @@ pub static SCROLL_PROBE: std::sync::Mutex<Vec<ScrollProbe>> = std::sync::Mutex::
 /// that display's own frame geometry.
 const SCROLL_LOG_PATH: &str = "/tmp/kaleido-scroll-probe.log";
 
+static SCROLL_PROBE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns on [`SCROLL_PROBE`] for the scroll harness tests. Off by default: recording costs a lock
+/// and an allocation every frame the transcript draws.
+pub fn enable_scroll_probe() {
+    SCROLL_PROBE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the transcript spills its probe to [`SCROLL_LOG_PATH`]: only when Kaleido is started
+/// with `KALEIDO_SCROLL_PROBE` set, to diagnose a bounce on a real display.
+fn scroll_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KALEIDO_SCROLL_PROBE").is_some())
+}
+
+fn scroll_probe_enabled() -> bool {
+    SCROLL_PROBE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) || scroll_log_enabled()
+}
+
 /// Width of the history dropdown.
 const HISTORY_WIDTH: f32 = 460.0;
 
@@ -2562,12 +2581,17 @@ pub fn page(
                     clicked: &mut clicked,
                     asked: &mut asked,
                 };
-                let mut message_tops = Vec::with_capacity(messages.len() + 1);
+                let probing = scroll_probe_enabled();
+                let mut message_tops = Vec::with_capacity(if probing { messages.len() + 1 } else { 0 });
                 for (index, message) in messages.iter().enumerate() {
-                    message_tops.push(ui.cursor().top());
+                    if probing {
+                        message_tops.push(ui.cursor().top());
+                    }
                     render_message(ui, index, message, &mut render);
                 }
-                message_tops.push(ui.cursor().top());
+                if probing {
+                    message_tops.push(ui.cursor().top());
+                }
                 // The turn in flight, shown where its answer will land: the streamed text as it
                 // arrives, then the partial tool calls, then the working slot.
                 if let Some(scratch) = streaming.as_mut()
@@ -2641,7 +2665,7 @@ pub fn page(
                 }
                 // The scroll probe the harness tests read, spilled to a log file in batches so
                 // a bounce on a real display can be diagnosed from its own frame geometry.
-                {
+                if probing {
                     let mut probe = SCROLL_PROBE.lock().expect("scroll probe");
                     if probe.len() < 10_000 {
                         probe.push(ScrollProbe {
@@ -2649,10 +2673,10 @@ pub fn page(
                             content_height: ui.min_rect().height(),
                             viewport_height: ui.clip_rect().height(),
                             following: *follow,
-                            message_tops: message_tops.clone(),
+                            message_tops,
                         });
                     }
-                    if probe.len() >= 1_200 {
+                    if scroll_log_enabled() && probe.len() >= 1_200 {
                         if let Ok(meta) = std::fs::metadata(SCROLL_LOG_PATH)
                             && meta.len() > 8 * 1024 * 1024
                         {

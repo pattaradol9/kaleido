@@ -626,63 +626,66 @@ fn resource_usage_lists_what_the_app_holds() {
 }
 
 #[test]
-fn appearance_terminal_and_chat_apply_font_families_independently() {
+fn terminal_and_chat_fonts_are_typed_like_vs_code() {
     use kaleido::theme;
 
     let mut h = harness(1280.0, 800.0);
+    h.state_mut().settings.terminal_font_family.clear();
     h.state_mut().screen = Screen::Preferences;
     settle(&mut h);
-    for terminal in [false, true] {
-        if terminal {
-            open_prefs_section(&mut h, "Terminal");
-        }
-        let choices = theme::font_families(terminal);
-        let default = &choices[0];
-        let family = if terminal {
-            theme::terminal_font(13.0).family
-        } else {
-            egui::FontFamily::Proportional
-        };
-        let choice = &choices[1];
-        h.get_by_label(default).click();
-        settle(&mut h);
-        h.get_by(|node| node.placeholder() == Some("Search fonts…"))
-            .type_text(choice);
-        settle(&mut h);
-        h.get_by_label(choice).click();
-        settle(&mut h);
-        let settings = &h.state().settings;
-        assert_eq!(
-            if terminal {
-                &settings.terminal_font_family
-            } else {
-                &settings.ui_font_family
-            },
-            choice
-        );
-        let selected = if terminal { "Hack" } else { "ui-regular" };
-        h.ctx.fonts(|fonts| {
-            let families = &fonts.definitions().families;
-            assert_eq!(families[&family][0], selected);
-            assert_eq!(families[&egui::FontFamily::Monospace][0], "Hack");
-            if !terminal {
-                assert_eq!(families[&theme::terminal_font(13.0).family][0], "roboto-mono");
-            }
-        });
-    }
+    // The interface font is fixed: Appearance offers no font family.
+    assert!(h.query_by_label("Font family").is_none());
 
+    // A list of names, the first installed one used, applied when the field is left.
+    open_prefs_section(&mut h, "Terminal");
+    let field = h.get_by(|node| node.placeholder() == Some(theme::DEFAULT_TERMINAL_FONT));
+    field.focus();
+    field.type_text("'No Such Font', Hack");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(h.state().settings.terminal_font_family, "'No Such Font', Hack");
+    h.ctx.fonts(|fonts| {
+        let families = &fonts.definitions().families;
+        assert_eq!(families[&theme::terminal_font(13.0).family][0], "Hack");
+        assert_eq!(families[&egui::FontFamily::Proportional][0], "open-sans");
+    });
+    assert!(h.query_by_label_contains("Not installed").is_none());
+
+    // A chat font none of whose names is installed says so, and the chat keeps the interface's.
     open_prefs_section(&mut h, "AI");
-    h.get_by_label("Use Appearance font").click();
+    let field = h.get_by(|node| node.placeholder() == Some(theme::DEFAULT_UI_FONT));
+    field.focus();
+    field.type_text("No Such Font");
     settle(&mut h);
-    h.get_by_label("Open Sans").click();
+    h.key_press(egui::Key::Enter);
     settle(&mut h);
-    assert_eq!(h.state().settings.ai_chat_font_family.as_deref(), Some("Open Sans"));
-    assert_eq!(h.state().settings.ui_font_family, "Inter");
-    assert_eq!(h.state().settings.terminal_font_family, "Hack");
+    assert_eq!(h.state().settings.ai_chat_font_family.as_deref(), Some("No Such Font"));
+    assert!(h.query_by_label("Not installed; Open Sans is used").is_some());
+    h.ctx.fonts(|fonts| {
+        let families = &fonts.definitions().families;
+        assert_eq!(
+            families[&theme::chat_family()],
+            families[&egui::FontFamily::Proportional]
+        );
+    });
+
+    // A field with text shows no placeholder; it is found by its text.
+    let field = h.get_by(|node| node.role() == Role::TextInput && node.value().as_deref() == Some("No Such Font"));
+    field.focus();
+    field.type_text(", Inter");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        h.state().settings.ai_chat_font_family.as_deref(),
+        Some("No Such Font, Inter")
+    );
+    assert!(h.query_by_label_contains("Not installed").is_none());
     h.ctx.fonts(|fonts| {
         let families = &fonts.definitions().families;
         assert_eq!(families[&theme::chat_family()][0], "chat-regular");
-        assert_eq!(families[&egui::FontFamily::Proportional][0], "ui-regular");
+        assert_eq!(families[&egui::FontFamily::Proportional][0], "open-sans");
     });
 
     h.state_mut().screen = Screen::Cluster(kaleido::demo::CLUSTER_ID.into());

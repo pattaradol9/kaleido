@@ -431,7 +431,10 @@ pub fn show(
     let mut clicked = None;
     let mut toggled: Vec<((String, String), bool)> = Vec::new();
     let mut new_sort = None;
+    // Fewer checked than shown means not all are: the common case, answered without building a
+    // key per row every frame.
     let all_checked = !cache.rows.is_empty()
+        && list.checked.len() >= cache.rows.len()
         && cache
             .rows
             .iter()

@@ -319,35 +319,60 @@ fn fact(ui: &mut egui::Ui, p: &Palette, label: &str, hint: &str, value: impl Int
     });
 }
 
-fn font_family(ui: &mut egui::Ui, family: &mut String, choices: &[String], p: &Palette) -> bool {
-    let id = ui.make_persistent_id("font-filter");
-    let mut filter = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<String>(id))
-        .unwrap_or_default();
-    let mut selected = if choices.contains(family) {
-        family.clone()
-    } else {
-        choices[0].clone()
-    };
-    let changed = searchable_select(ui, &mut selected, choices, &mut filter, "Search fonts…", p);
-    ui.ctx().data_mut(|data| data.insert_temp(id, filter));
-    if changed {
-        *family = selected;
-    }
-    changed
+/// A font setting typed like VS Code's `fontFamily`: names separated by commas, the first installed
+/// one used, blank for `fallback`. The fonts are applied once the field is left. When none of the
+/// names is installed, the hint says so.
+fn font_setting(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    hint: &str,
+    value: &mut String,
+    fallback: &str,
+) -> FontEdit {
+    let editing_id = ui.make_persistent_id(("font-setting", label));
+    let editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
+    let names = theme::font_list(value);
+    // Looked up only while the field rests, not on every keystroke.
+    let missing = !editing && !names.is_empty() && !names.iter().any(|name| theme::font_installed(name));
+    let mut committed = false;
+    let changed = row(
+        ui,
+        p,
+        |ui| {
+            ui.label(RichText::new(label).semibold());
+            if missing {
+                ui.label(
+                    RichText::new(format!("Not installed; {fallback} is used"))
+                        .size(12.0)
+                        .color(p.error),
+                );
+            } else {
+                ui.label(RichText::new(hint).size(12.0).color(p.muted));
+            }
+        },
+        |ui| {
+            let response = super::text_field(ui, value, fallback, FIELD_WIDTH);
+            // Read before taking the context's data: has_focus locks the context too.
+            let focused = response.has_focus();
+            ui.data_mut(|d| d.insert_temp(editing_id, focused));
+            committed = response.lost_focus();
+            response.changed()
+        },
+    );
+    FontEdit { changed, committed }
+}
+
+/// What a [`font_setting`] did this frame: the text changed (to save), the field was left (to
+/// apply the fonts).
+struct FontEdit {
+    changed: bool,
+    committed: bool,
 }
 
 fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "Interface", |ui| {
-        changed |= setting(ui, p, "Font family", "Typeface for the interface", |ui| {
-            let changed = font_family(ui, &mut app.settings.ui_font_family, theme::font_families(false), p);
-            if changed {
-                theme::install_selected_fonts(ui.ctx(), &app.settings);
-            }
-            changed
-        });
         changed |= setting(
             ui,
             p,
@@ -411,18 +436,18 @@ fn terminal(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         changed |= setting(ui, p, "Shell", "Program started in new terminals", |ui| {
             super::text_field(ui, &mut app.settings.shell, &shell_hint, FIELD_WIDTH).changed()
         });
-        changed |= setting(ui, p, "Font family", "Monospace typeface for terminal sessions", |ui| {
-            let changed = font_family(
-                ui,
-                &mut app.settings.terminal_font_family,
-                theme::font_families(true),
-                p,
-            );
-            if changed {
-                theme::install_selected_fonts(ui.ctx(), &app.settings);
-            }
-            changed
-        });
+        let edit = font_setting(
+            ui,
+            p,
+            "Font family",
+            "Font names separated by commas, as in VS Code; the first one installed is used",
+            &mut app.settings.terminal_font_family,
+            theme::DEFAULT_TERMINAL_FONT,
+        );
+        if edit.committed {
+            theme::install_selected_fonts(ui.ctx(), &app.settings);
+        }
+        changed |= edit.changed;
         changed |= setting(ui, p, "Font size", "In points", |ui| {
             font_size(
                 ui,
@@ -850,32 +875,22 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         );
     });
     group(ui, p, "AI Chat", |ui| {
-        changed |= setting(
+        let mut family = app.settings.ai_chat_font_family.clone().unwrap_or_default();
+        let edit = font_setting(
             ui,
             p,
             "Font family",
-            "Typeface for chat messages and the composer",
-            |ui| {
-                const INHERIT: &str = "Use Appearance font";
-                static CHOICES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-                let choices = CHOICES.get_or_init(|| {
-                    std::iter::once(INHERIT.to_owned())
-                        .chain(theme::font_families(false).iter().cloned())
-                        .collect()
-                });
-                let mut family = app
-                    .settings
-                    .ai_chat_font_family
-                    .clone()
-                    .unwrap_or_else(|| INHERIT.into());
-                let changed = font_family(ui, &mut family, choices, p);
-                if changed {
-                    app.settings.ai_chat_font_family = (family != INHERIT).then_some(family);
-                    theme::install_selected_fonts(ui.ctx(), &app.settings);
-                }
-                changed
-            },
+            "For chat messages and the composer; blank uses the interface font",
+            &mut family,
+            theme::DEFAULT_UI_FONT,
         );
+        if edit.changed {
+            app.settings.ai_chat_font_family = (!family.trim().is_empty()).then_some(family);
+        }
+        if edit.committed {
+            theme::install_selected_fonts(ui.ctx(), &app.settings);
+        }
+        changed |= edit.changed;
         changed |= setting(
             ui,
             p,

@@ -103,9 +103,17 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [build-dependencies]
 winresource = "0.1.34"
 
+# Debug builds optimise the dependencies (egui, wgpu, skrifa, kube…), which are built once, so the
+# development app draws and parses at near-release speed; Kaleido's own code stays fast to rebuild.
+# Line tables keep backtraces readable while the full debug info is left out of target/.
+[profile.dev.package."*"]
+opt-level = 2
+debug = "line-tables-only"
+
+# Built for speed over size: full optimisation, the whole program optimised together.
 [profile.release]
 lto = "fat"
-opt-level = "s"
+opt-level = 3
 codegen-units = 1
 strip = true
 

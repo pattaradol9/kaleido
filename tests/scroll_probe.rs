@@ -25,6 +25,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 fn harness(width: f32, height: f32) -> Harness<'static, App> {
     let _runtime = runtime().enter();
+    kaleido::ui::chat::enable_scroll_probe();
     let mut harness = Harness::builder()
         .with_size(egui::vec2(width, height))
         .with_pixels_per_point(1.0)
@@ -350,6 +351,7 @@ fn the_transcript_rests_put_at_fractional_scale() {
     let raw = std::fs::read_to_string(SESSION).expect("session file");
     let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
 
+    kaleido::ui::chat::enable_scroll_probe();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1440.0, 900.0))
         .with_pixels_per_point(1.25)
@@ -431,6 +433,7 @@ fn bisect_which_content_oscillates_at_fractional_scale() {
     let markdown_table = "Node CPU usage:\n\n| NODE | CPU | MEMORY |\n| --- | --- | --- |\n| gke-tagthai-uat-stand-standard-pool-1-9739 | 831m | 11.7 GiB |\n| 973986eb-1mw7 | 568m | 10.7 GiB |\n| 9b81a2bb-psb4 | 526m | 10.9 GiB |";
 
     let probe_heights = |label: &str, messages: Vec<kaleido::ui::chat::ChatMessage>| {
+        kaleido::ui::chat::enable_scroll_probe();
         let mut h = Harness::builder()
             .with_size(egui::vec2(1440.0, 900.0))
             .with_pixels_per_point(1.25)
@@ -520,6 +523,7 @@ fn find_which_block_moves_while_scrolling_at_fractional_scale() {
     let raw = std::fs::read_to_string(SESSION).expect("session file");
     let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
 
+    kaleido::ui::chat::enable_scroll_probe();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1440.0, 900.0))
         .with_pixels_per_point(1.25)
@@ -636,6 +640,7 @@ fn find_the_vanishing_block_at(width: f32, height: f32, ppp: f32) {
     let raw = std::fs::read_to_string(SESSION).expect("session file");
     let session: ProbeSession = serde_json::from_str(&raw).expect("session json");
 
+    kaleido::ui::chat::enable_scroll_probe();
     let mut h = Harness::builder()
         .with_size(egui::vec2(width, height))
         .with_pixels_per_point(ppp)

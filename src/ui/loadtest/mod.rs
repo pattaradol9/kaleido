@@ -129,7 +129,6 @@ impl LoadTestState {
 /// What a view needs besides the state.
 struct Env<'a> {
     conn: &'a Arc<Connection>,
-    settings: &'a Settings,
     cluster_id: String,
     context: String,
     library: Library,
@@ -161,7 +160,6 @@ pub fn show(
     });
     let env = Env {
         conn,
-        settings,
         cluster_id,
         context,
         library: library.clone(),

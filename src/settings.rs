@@ -30,10 +30,10 @@ pub struct Settings {
     pub theme: String,
     /// Size in points of the interface's body text. The whole interface scales with it.
     pub font_size: f32,
-    pub ui_font_family: String,
-    /// An absent value inherits the interface typeface.
+    /// Fonts for chat messages, VS Code style (see [`crate::theme::font_list`]); absent, the
+    /// interface's Open Sans.
     pub ai_chat_font_family: Option<String>,
-    /// Distinguishes saved Inter/Hack selections from values written by older builds.
+    /// Distinguishes a saved Hack terminal font from the value older builds wrote by default.
     #[serde(default)]
     pub font_defaults_updated: bool,
     /// Zoom of the whole interface on top of `font_size`; `None` follows the monitor, which makes
@@ -217,7 +217,6 @@ impl Default for Settings {
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
             font_size: DEFAULT_FONT_SIZE,
-            ui_font_family: crate::theme::DEFAULT_UI_FONT.into(),
             ai_chat_font_family: None,
             font_defaults_updated: true,
             display_scale: None,
@@ -310,9 +309,6 @@ impl Settings {
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut settings) => {
                 if !settings.font_defaults_updated {
-                    if settings.ui_font_family == "Inter" {
-                        settings.ui_font_family = crate::theme::DEFAULT_UI_FONT.into();
-                    }
                     if settings.terminal_font_family == "Hack" {
                         settings.terminal_font_family = crate::theme::DEFAULT_TERMINAL_FONT.into();
                     }
@@ -529,15 +525,12 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"ui_font_family":"Inter","terminal_font_family":"Menlo"}"#).unwrap();
         let mut settings = Settings::load_from(&path);
-        assert_eq!(settings.ui_font_family, crate::theme::DEFAULT_UI_FONT);
         assert_eq!(settings.terminal_font_family, "Menlo");
 
-        settings.ui_font_family = "Inter".into();
         settings.terminal_font_family = "Hack".into();
         settings.ai_chat_font_family = Some("Open Sans".into());
         settings.save_to(&path).unwrap();
         let restored = Settings::load_from(&path);
-        assert_eq!(restored.ui_font_family, "Inter");
         assert_eq!(restored.terminal_font_family, "Hack");
         assert_eq!(restored.ai_chat_font_family.as_deref(), Some("Open Sans"));
     }

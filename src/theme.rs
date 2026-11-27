@@ -1008,23 +1008,23 @@ pub fn avatar_label(name: &str) -> String {
 pub const DEFAULT_UI_FONT: &str = "Open Sans";
 pub const DEFAULT_TERMINAL_FONT: &str = "Roboto Mono";
 
-pub fn font_families(terminal: bool) -> &'static [String] {
-    static UI_FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    static TERMINAL_FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let (cache, default) = if terminal {
-        (&TERMINAL_FONTS, DEFAULT_TERMINAL_FONT)
-    } else {
-        (&UI_FONTS, DEFAULT_UI_FONT)
-    };
-    cache.get_or_init(|| {
-        let mut choices = system_fonts::names(terminal);
-        let alternative = if terminal { "Hack" } else { "Inter" };
-        choices.retain(|name| name != default && name != alternative);
-        choices.insert(0, alternative.into());
-        choices.insert(0, default.into());
-        choices
-    })
+/// The fonts in a font setting, VS Code style: names separated by commas, each optionally quoted,
+/// tried in order. Blank means the default.
+pub fn font_list(setting: &str) -> Vec<&str> {
+    setting
+        .split(',')
+        .map(|name| name.trim().trim_matches(|c| c == '\'' || c == '"').trim())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
+
+/// Whether the font `name` can be used: bundled with Kaleido or installed.
+pub fn font_installed(name: &str) -> bool {
+    BUNDLED_FONTS.iter().any(|bundled| bundled.eq_ignore_ascii_case(name)) || system_fonts::installed(name)
+}
+
+/// Fonts Kaleido carries itself; Hack is egui's monospace font.
+const BUNDLED_FONTS: [&str; 4] = [DEFAULT_UI_FONT, DEFAULT_TERMINAL_FONT, "Inter", "Hack"];
 
 fn terminal_family() -> egui::FontFamily {
     egui::FontFamily::Name("terminal".into())
@@ -1163,33 +1163,38 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
 pub fn install_selected_fonts(ctx: &egui::Context, settings: &crate::settings::Settings) {
     static DEFAULTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
     let mut fonts = DEFAULTS.get_or_init(fonts_with_system_fallbacks).clone();
-    if settings.ui_font_family != DEFAULT_UI_FONT {
-        for (id, family, weight) in [
-            ("ui-regular", egui::FontFamily::Proportional, 400.0),
-            ("ui-medium", medium(), 500.0),
-            ("ui-semibold", semibold(), 600.0),
-        ] {
-            if let Some(font) = load_proportional(&settings.ui_font_family, weight) {
-                prepend_font(&mut fonts, id, family, font);
-            }
+    // The first font of the list that is there wins; the bundled default stays behind it.
+    for name in font_list(&settings.terminal_font_family) {
+        if name.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT) {
+            break;
+        }
+        if name.eq_ignore_ascii_case("Hack") {
+            let chain = fonts.families[&egui::FontFamily::Monospace].clone();
+            fonts.families.insert(terminal_family(), chain);
+            break;
+        }
+        if let Some(font) = system_fonts::load(name, 400.0, true) {
+            prepend_font(&mut fonts, "terminal-selected", terminal_family(), font);
+            break;
         }
     }
-    if settings.terminal_font_family == "Hack" {
-        let chain = fonts.families[&egui::FontFamily::Monospace].clone();
-        fonts.families.insert(terminal_family(), chain);
-    } else if settings.terminal_font_family != DEFAULT_TERMINAL_FONT
-        && let Some(font) = system_fonts::load(&settings.terminal_font_family, 400.0, true)
-    {
-        prepend_font(&mut fonts, "terminal-selected", terminal_family(), font);
-    }
-    if let Some(name) = &settings.ai_chat_font_family {
-        for (id, family, fallback, weight) in [
-            ("chat-regular", chat_family(), egui::FontFamily::Proportional, 400.0),
-            ("chat-semibold", chat_semibold_family(), semibold(), 600.0),
+    // The chat families exist whenever a chat font is set, since the chat page switches to them;
+    // without an installed font from the list they are the interface's.
+    if let Some(setting) = &settings.ai_chat_font_family {
+        let chosen = font_list(setting)
+            .into_iter()
+            .find_map(|name| Some((name, load_proportional(name, 400.0)?)));
+        let (regular, semibold_font) = match chosen {
+            Some((name, regular)) => (Some(regular), load_proportional(name, 600.0)),
+            None => (None, None),
+        };
+        for (id, family, fallback, font) in [
+            ("chat-regular", chat_family(), egui::FontFamily::Proportional, regular),
+            ("chat-semibold", chat_semibold_family(), semibold(), semibold_font),
         ] {
             let chain = fonts.families[&fallback].clone();
             fonts.families.insert(family.clone(), chain);
-            if let Some(font) = load_proportional(name, weight) {
+            if let Some(font) = font {
                 prepend_font(&mut fonts, id, family, font);
             }
         }
@@ -1198,10 +1203,12 @@ pub fn install_selected_fonts(ctx: &egui::Context, settings: &crate::settings::S
 }
 
 fn load_proportional(family: &str, weight: f32) -> Option<egui::FontData> {
-    match family {
-        "Inter" => Some(variable_font(INTER, weight)),
-        DEFAULT_UI_FONT => Some(variable_font(OPEN_SANS, weight)),
-        _ => system_fonts::load(family, weight, false),
+    if family.eq_ignore_ascii_case("Inter") {
+        Some(variable_font(INTER, weight))
+    } else if family.eq_ignore_ascii_case(DEFAULT_UI_FONT) {
+        Some(variable_font(OPEN_SANS, weight))
+    } else {
+        system_fonts::load(family, weight, false)
     }
 }
 
@@ -1410,6 +1417,18 @@ mod tests {
             Some("Fonts/DejaVuSansMono.ttf")
         );
         assert_eq!(find_font_file(&files, "firacode"), None);
+    }
+
+    #[test]
+    fn font_settings_list_names_like_vs_code() {
+        assert_eq!(
+            font_list(" 'JetBrains Mono', \"Fira Code\" ,monospace,, "),
+            ["JetBrains Mono", "Fira Code", "monospace"]
+        );
+        assert!(font_list("  ").is_empty());
+        assert!(font_installed("roboto mono"));
+        assert!(font_installed("Hack"));
+        assert!(!font_installed("No Such Font Anywhere"));
     }
 
     #[test]
