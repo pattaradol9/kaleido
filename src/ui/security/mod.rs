@@ -100,6 +100,9 @@ fn show_page(
         Which::Advisor => advisor::report(ui, state, conn, &report, p, actions),
         Which::Cis => cis::report(ui, state, &report, p),
     });
+    if which == Which::Cis {
+        cis::drawer(ui, state, &report, p);
+    }
     export_requested(ui.ctx(), state, &report, &context);
 }
 

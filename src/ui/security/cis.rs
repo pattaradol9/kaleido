@@ -7,7 +7,7 @@ use super::{status_color, titled, SecurityState};
 use crate::security::{Benchmark, CisCheck, CisSection, CisStatus, ScanReport};
 use crate::theme::{Palette, Weight as _};
 use crate::ui as kit;
-use crate::ui::{space, text};
+use crate::ui::{margin, space, text};
 
 /// The page's own view state, kept while the page is closed.
 #[derive(Default)]
@@ -116,7 +116,7 @@ fn score(ui: &mut egui::Ui, report: &ScanReport, benchmark: Benchmark, p: &Palet
     );
 }
 
-/// One section's table of checks, with the selected check's detail card under it.
+/// One section's table of checks.
 fn section_table(
     ui: &mut egui::Ui,
     state: &mut SecurityState,
@@ -162,9 +162,11 @@ fn section_table(
                         kit::tag(ui, &format!("L{}", check.level), p.muted, p);
                     }
                     2 => {
-                        // The row's one click: the control opens its evidence and remediation below.
+                        // The row's one click: opens the check's drawer, or closes it again when
+                        // its drawer is already open.
                         if kit::link(ui, check.title, p) {
-                            state.cis.selected = Some(check.id.to_string());
+                            let open = state.cis.selected.as_deref() != Some(check.id);
+                            state.cis.selected = open.then(|| check.id.to_string());
                         }
                     }
                     _ => {
@@ -174,12 +176,6 @@ fn section_table(
             },
         );
     });
-    if let Some(check) = checks
-        .iter()
-        .find(|check| state.cis.selected.as_deref() == Some(check.id))
-    {
-        detail(ui, check, &mut state.cis.selected, p);
-    }
 }
 
 /// The section's short verdict, shown at the card's right end.
@@ -195,23 +191,55 @@ fn section_verdict(checks: &[&CisCheck]) -> String {
     }
 }
 
-/// The selected check's card: its verdict, the evidence and the remediation.
-fn detail(ui: &mut egui::Ui, check: &CisCheck, selected: &mut Option<String>, p: &Palette) {
-    titled(
-        ui,
-        check.title,
-        &format!("{} · Level {}", check.id, check.level),
-        p,
-        |ui| {
-            ui.horizontal(|ui| {
-                kit::pill(ui, check.status.title(), status_color(check.status, p), p);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::icon_button(ui, kit::Icon::Close, "Close", p).clicked() {
-                        *selected = None;
-                    }
-                });
-            });
-            ui.add_space(space::M);
+/// The selected check's drawer, slid over the page from the right; the same floating frame the
+/// resource details and the traffic drawer use. The check is looked up among every check of the
+/// benchmark, so the drawer stays open even when the table hides it behind the filters.
+pub(super) fn drawer(ui: &mut egui::Ui, state: &mut SecurityState, report: &ScanReport, p: &Palette) {
+    let Some(id) = state.cis.selected.clone() else { return };
+    let Some(check) = report
+        .cis_checks(state.cis.benchmark)
+        .iter()
+        .find(|check| check.id == id)
+    else {
+        state.cis.selected = None;
+        return;
+    };
+    let mut close = false;
+    let area = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Rect>(crate::ui::details::page_area_id()))
+        .unwrap_or(ui.max_rect());
+    crate::ui::details::shell(ui.ctx(), area, egui::Id::new("security-cis-check"), p, |ui| {
+        egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
+            detail(ui, check, &mut close, p);
+        });
+    });
+    if close {
+        state.cis.selected = None;
+    }
+}
+
+/// The drawer's body: the check's verdict, the evidence and the remediation.
+fn detail(ui: &mut egui::Ui, check: &CisCheck, close: &mut bool, p: &Palette) {
+    ui.horizontal(|ui| {
+        kit::pill(ui, check.status.title(), status_color(check.status, p), p);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if kit::icon_button(ui, kit::Icon::Close, "Close", p).clicked() {
+                *close = true;
+            }
+        });
+    });
+    ui.add_space(space::XS);
+    ui.add(egui::Label::new(RichText::new(check.title).size(text::XXL).semibold().color(p.text)).wrap());
+    ui.add_space(space::XS);
+    ui.label(
+        RichText::new(format!("{} · Level {} · {}", check.id, check.level, check.section.title()))
+            .size(text::S)
+            .color(p.muted),
+    );
+    ui.add_space(space::M);
+    kit::scroll_to_edge(ui, space::XL, |ui| {
+        kit::card_rows(ui, p, |ui| {
             kit::kv_row(ui, "Evidence", p, |ui| {
                 ui.add(egui::Label::new(RichText::new(&check.detail).color(p.text)).wrap());
             });
@@ -220,6 +248,6 @@ fn detail(ui: &mut egui::Ui, check: &CisCheck, selected: &mut Option<String>, p:
                     ui.add(egui::Label::new(RichText::new(&check.fix).color(p.text)).wrap());
                 });
             }
-        },
-    );
+        });
+    });
 }
