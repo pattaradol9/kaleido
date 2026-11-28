@@ -17,6 +17,10 @@ pub struct Policy {
     pub namespaces: BTreeMap<String, BTreeSet<String>>,
     pub disabled_tools: BTreeSet<String>,
     pub reveal_secrets: bool,
+    /// Word prefixes that `kaleido_run_shell` may run on the local machine without any
+    /// confirmation, for example "kubectl get" or "helm list". Empty denies every command.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shell_allowlist: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -36,6 +40,7 @@ impl Default for Policy {
             namespaces: BTreeMap::new(),
             disabled_tools: BTreeSet::new(),
             reveal_secrets: false,
+            shell_allowlist: BTreeSet::new(),
         }
     }
 }
@@ -93,6 +98,23 @@ impl Policy {
             None => true,
             Some(allowed) => namespace.is_some_and(|name| allowed.contains(name)),
         }
+    }
+
+    /// Local shell commands bypass the cluster checks, so the allowlist is their only gate:
+    /// every pipe segment of a command must start with one entry's words. A blank entry would
+    /// otherwise match anything, so it counts as nothing.
+    pub fn permits_shell(&self, tool: &str, segments: &[Vec<String>]) -> bool {
+        if self.disabled_tools.contains(tool) || self.shell_allowlist.is_empty() {
+            return false;
+        }
+        segments.iter().all(|words| {
+            self.shell_allowlist.iter().any(|entry| {
+                let entry = crate::ai::tools::shell_split(entry);
+                !entry.is_empty()
+                    && entry.len() <= words.len()
+                    && entry.iter().zip(words).all(|(expected, given)| expected == given)
+            })
+        })
     }
 }
 
@@ -166,5 +188,45 @@ mod tests {
         let mut value = serde_json::to_value(Policy::default()).unwrap();
         value["mode"] = "unsupported".into();
         assert!(serde_json::from_value::<Policy>(value).is_err());
+    }
+
+    #[test]
+    fn shell_allowlist_gates_every_pipe_segment() {
+        let mut policy = Policy::default();
+        let get_pods = vec!["kubectl".into(), "get".into(), "pods".into()];
+        assert!(!policy.permits_shell("kaleido_run_shell", &[get_pods.clone()]));
+        policy.shell_allowlist.insert("kubectl get".into());
+        assert!(policy.permits_shell("kaleido_run_shell", &[get_pods.clone()]));
+        assert!(!policy.permits_shell(
+            "kaleido_run_shell",
+            &[vec!["kubectl".into(), "delete".into(), "pod".into()]]
+        ));
+        policy.shell_allowlist.insert("grep".into());
+        assert!(policy.permits_shell(
+            "kaleido_run_shell",
+            &[get_pods.clone(), vec!["grep".into(), "err".into()]]
+        ));
+        assert!(!policy.permits_shell("kaleido_run_shell", &[get_pods.clone(), vec!["rm".into()]]));
+        policy.disabled_tools.insert("kaleido_run_shell".into());
+        assert!(!policy.permits_shell("kaleido_run_shell", &[get_pods]));
+    }
+
+    #[test]
+    fn shell_allowlist_is_optional_and_blank_entries_never_match() {
+        // An older policy file without the field still loads, and denies local commands.
+        let policy: Policy = serde_json::from_str(
+            r#"{"version":1,"mode":"read_only","allowed_clusters":[],"namespaces":{},"disabled_tools":[],"reveal_secrets":false}"#,
+        )
+        .unwrap();
+        assert!(!policy.permits_shell("kaleido_run_shell", &[vec!["echo".into()]]));
+        let mut blank = policy.clone();
+        blank.shell_allowlist.insert("   ".into());
+        assert!(!blank.permits_shell("kaleido_run_shell", &[vec!["echo".into()]]));
+        // A saved policy with an empty allowlist omits the key again.
+        assert!(!serde_json::to_value(&policy)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("shell_allowlist"));
     }
 }

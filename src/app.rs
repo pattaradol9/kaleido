@@ -117,6 +117,8 @@ pub enum Op {
     TriggerCronJob(ObjRef),
     /// A merge patch, from the details drawer's Configure form.
     Patch(ObjRef, serde_json::Value),
+    /// One merge patch per object, from the Security page's auto fix, applied side by side.
+    PatchMany(Vec<(ObjRef, serde_json::Value)>),
     HelmUninstall {
         namespace: String,
         name: String,
@@ -130,22 +132,35 @@ pub enum Op {
 
 impl Op {
     /// The objects a bulk operation works on, so the confirmation can list them.
-    pub fn bulk_objects(&self) -> Option<&[ObjRef]> {
+    pub fn bulk_objects(&self) -> Option<Vec<ObjRef>> {
         match self {
-            Op::Delete(objs) | Op::RestartMany(objs) | Op::ScaleMany(objs, _) => Some(objs),
+            Op::Delete(objs) | Op::RestartMany(objs) | Op::ScaleMany(objs, _) => Some(objs.clone()),
+            Op::PatchMany(patches) => Some(patches.iter().map(|(o, _)| o.clone()).collect()),
             _ => None,
         }
     }
 
     /// The objects the operation acts on, when the lists' bulk actions can start it. Their rows are
     /// unchecked once it has ended.
-    fn targets(&self) -> &[ObjRef] {
+    fn targets(&self) -> Vec<ObjRef> {
         match self {
-            Op::Delete(objs) | Op::RestartMany(objs) | Op::ScaleMany(objs, _) => objs,
-            Op::Restart(obj) | Op::Scale(obj, _) => std::slice::from_ref(obj),
-            _ => &[],
+            Op::Delete(objs) | Op::RestartMany(objs) | Op::ScaleMany(objs, _) => objs.clone(),
+            Op::Restart(obj) | Op::Scale(obj, _) => vec![obj.clone()],
+            Op::PatchMany(patches) => patches.iter().map(|(o, _)| o.clone()).collect(),
+            _ => Vec::new(),
         }
     }
+}
+
+/// A cluster's namespace list fetched for the MCP Permissions namespace menu.
+#[derive(Clone, Debug)]
+pub enum McpNamespaces {
+    /// The one-shot fetch is running.
+    Loading,
+    /// The namespace names, sorted.
+    Ready(BTreeSet<String>),
+    /// The fetch failed; the Permissions page falls back to typing names.
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +188,8 @@ pub enum Action {
     Create,
     /// Opens the smart form, which builds the manifest from a few fields.
     CreateWithForm,
+    /// Fetches a cluster's namespaces for the MCP Permissions namespace menu.
+    ListNamespaces(String),
     CreateWithWizard,
     Confirm {
         title: String,
@@ -307,6 +324,8 @@ pub struct ClusterView {
     pub chat: ui::chat::ChatState,
     /// The Load Test page's inputs, checks and any run in progress.
     pub load_test: ui::loadtest::LoadTestState,
+    /// The Security pages' shared scan and the last reports.
+    pub security: ui::security::SecurityState,
 }
 
 impl ClusterView {
@@ -339,6 +358,7 @@ impl ClusterView {
             wizard: None,
             chat,
             load_test: Default::default(),
+            security: Default::default(),
         }
     }
 
@@ -526,6 +546,10 @@ pub struct App {
     mcp_pending: Option<crate::mcp::bridge::Pending>,
     mcp_write_tasks: Vec<tokio::task::JoinHandle<()>>,
     mcp_forwards: Vec<(Task<Forward>, crate::mcp::bridge::Pending)>,
+    /// Namespace lists fetched for the MCP Permissions namespace menu, keyed by cluster id.
+    pub mcp_namespaces: HashMap<String, McpNamespaces>,
+    /// The namespace fetches above, in flight.
+    mcp_namespace_tasks: Vec<(String, Task<BTreeSet<String>>)>,
     mcp_active_forwards: Vec<(String, u16, String)>,
     pub catalog: Catalog,
     pub clusters: HashMap<String, ClusterView>,
@@ -606,6 +630,8 @@ impl App {
             mcp_pending: None,
             mcp_write_tasks: Vec::new(),
             mcp_forwards: Vec::new(),
+            mcp_namespaces: HashMap::new(),
+            mcp_namespace_tasks: Vec::new(),
             mcp_active_forwards: Vec::new(),
             mcp_bridge: match crate::mcp::bridge::Bridge::start(cc.egui_ctx.clone()) {
                 Ok(bridge) => Some(bridge),
@@ -685,6 +711,8 @@ impl App {
             mcp_pending: None,
             mcp_write_tasks: Vec::new(),
             mcp_forwards: Vec::new(),
+            mcp_namespaces: HashMap::new(),
+            mcp_namespace_tasks: Vec::new(),
             mcp_active_forwards: Vec::new(),
             settings,
             catalog: catalog::Catalog {
@@ -931,7 +959,7 @@ impl App {
             matches!(op, Op::HelmUninstall { .. } | Op::HelmRollback { .. }).then(|| conn.entry.id.clone());
         let selection = Some(op.targets())
             .filter(|objs| !objs.is_empty())
-            .map(|objs| (conn.entry.id.clone(), objs.to_vec()));
+            .map(|objs| (conn.entry.id.clone(), objs));
         let (label, task): (String, Task<String>) = match op {
             Op::Delete(objs) => {
                 let label = if objs.len() == 1 {
@@ -1037,6 +1065,40 @@ impl App {
                     Ok("Changes applied".into())
                 }),
             ),
+            Op::PatchMany(patches) => {
+                let n = patches.len();
+                (
+                    format!("Auto fix {n} objects"),
+                    Task::spawn(ctx, async move {
+                    use futures::StreamExt as _;
+                    let failed: Vec<String> = futures::stream::iter(patches)
+                        .map(|(o, patch)| {
+                            let label = o.label();
+                            let conn = conn.clone();
+                            async move {
+                                ops::patch(conn, o.key, o.namespace, o.name, patch)
+                                    .await
+                                    .err()
+                                    .map(|err| format!("{label}: {}", operation_error(&err)))
+                            }
+                        })
+                        .buffer_unordered(BULK_PARALLEL)
+                        .filter_map(futures::future::ready)
+                        .collect()
+                        .await;
+                        if failed.is_empty() {
+                            Ok(format!("Auto-fixed {n} objects"))
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "{} of {} not fixed. {}",
+                                failed.len(),
+                                n,
+                                failed.join("; ")
+                            ))
+                        }
+                    }),
+                )
+            }
             Op::HelmUninstall { namespace, name } => (
                 format!("Uninstall release {name}"),
                 Task::spawn(ctx, async move {
@@ -1402,6 +1464,34 @@ impl App {
             Action::OpenUrl(url) => {
                 if let Err(err) = open::that_detached(&url) {
                     self.toast(format!("Opening {url}: {err}"), true);
+                }
+            }
+            Action::ListNamespaces(id) => {
+                // One fetch at a time; a finished list is kept for the session.
+                if !matches!(
+                    self.mcp_namespaces.get(&id),
+                    Some(McpNamespaces::Loading | McpNamespaces::Ready(_))
+                ) {
+                    match self.catalog.clusters.iter().find(|c| c.id == *id).cloned() {
+                        Some(entry) => {
+                            self.mcp_namespaces.insert(id.clone(), McpNamespaces::Loading);
+                            let task = Task::spawn(ctx, async move {
+                                let client = Connection::bare_client(&entry).await?;
+                                let api: kube::Api<k8s_openapi::api::core::v1::Namespace> = kube::Api::all(client);
+                                let list = api.list(&kube::api::ListParams::default()).await?;
+                                Ok(list
+                                    .items
+                                    .into_iter()
+                                    .filter_map(|ns| ns.metadata.name)
+                                    .collect::<BTreeSet<_>>())
+                            });
+                            self.mcp_namespace_tasks.push((id.clone(), task));
+                        }
+                        None => {
+                            self.mcp_namespaces
+                                .insert(id.clone(), McpNamespaces::Failed("cluster is not in any kubeconfig".into()));
+                        }
+                    }
                 }
             }
             Action::Connect(id) => self.connect(ctx, &id),
@@ -2719,6 +2809,8 @@ fn startup_args() -> Option<Startup> {
                 "istio-dashboard" => Page::IstioDashboard,
                 "istio-upgrade" => Page::IstioUpgrade,
                 "load-test" => Page::LoadTest,
+                "security-advisor" | "advisor" => Page::SecurityAdvisor,
+                "security-cis" | "cis-benchmarks" => Page::SecurityCis,
                 _ => Page::Kind(p),
             });
         } else if !arg.starts_with('-') {
@@ -2846,12 +2938,16 @@ impl App {
                 let mut output = serde_json::Value::Null;
                 match message.tool.as_str() {
                     "kaleido_exec_pod" => {
+                        let command = match message.arguments["script"].as_str() {
+                            Some(script) => vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+                            None => serde_json::from_value(message.arguments["command"].clone())?,
+                        };
                         output = crate::k8s::ops::mcp_exec(
                             conn,
                             namespace,
                             name,
                             message.arguments["container"].as_str().map(str::to_owned),
-                            serde_json::from_value(message.arguments["command"].clone())?,
+                            command,
                         )
                         .await?;
                     }
@@ -2894,7 +2990,49 @@ impl App {
         }));
     }
 
+    /// One bounded line of an error chain: API servers that answer with an HTML page must not
+    /// push a whole document into a hint line.
+    fn short_error(err: &anyhow::Error) -> String {
+        let text = format!("{err:#}")
+            .split("<!DOCTYPE")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        text.chars().take(160).collect()
+    }
+
     fn pump_mcp(&mut self, ctx: &egui::Context) {
+        self.mcp_namespace_tasks.retain_mut(|(id, task)| {
+            if let Some(result) = task.take() {
+                let state = match result {
+                    Ok(names) => McpNamespaces::Ready(names),
+                    Err(err) => {
+                        let error = match err.downcast_ref::<kube::Error>() {
+                            Some(kube::Error::Api(response)) => {
+                                let detail = if response.message.contains('<') {
+                                    // Some API servers answer a forbidden request with an HTML
+                                    // page; the status code is the only usable part of it.
+                                    "the API server returned an error page".to_owned()
+                                } else if response.message.is_empty() {
+                                    response.reason.clone()
+                                } else {
+                                    response.message.chars().take(160).collect()
+                                };
+                                format!("HTTP {}: {detail}", response.code)
+                            }
+                            _ => Self::short_error(&err),
+                        };
+                        McpNamespaces::Failed(error)
+                    }
+                };
+                self.mcp_namespaces.insert(id.clone(), state);
+                false
+            } else {
+                true
+            }
+        });
         if !self.mcp_active_forwards.is_empty() || !self.mcp_forwards.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
@@ -2996,7 +3134,10 @@ impl App {
                 let detail = match message.tool.as_str() {
                     "kaleido_scale_resource" => format!("Scale to {} replicas", message.arguments["replicas"]),
                     "kaleido_delete_resource" => "Delete resource".into(),
-                    "kaleido_exec_pod" => format!("Execute command in container {:?}", message.arguments["container"]),
+                    "kaleido_exec_pod" => match message.arguments["script"].as_str() {
+                        Some(_) => format!("Run script with sh -c in container {:?}", message.arguments["container"]),
+                        None => format!("Execute command in container {:?}", message.arguments["container"]),
+                    },
                     "kaleido_port_forward" => format!(
                         "Forward localhost port {} to pod port {}. Pause it in Port Forwarding.",
                         message.arguments["local_port"], message.arguments["remote_port"]
@@ -3016,13 +3157,14 @@ impl App {
                     "{detail}\nCluster: {:?}\nKind: {kind}\nNamespace: {namespace}\nName: {name}",
                     message.cluster
                 );
+                let details_key = if message.tool == "kaleido_exec_pod" {
+                    if message.arguments["script"].is_string() { "script" } else { "command" }
+                } else {
+                    "payload"
+                };
                 let details = message
                     .arguments
-                    .get(if message.tool == "kaleido_exec_pod" {
-                        "command"
-                    } else {
-                        "payload"
-                    })
+                    .get(details_key)
                     .and_then(|v| serde_json::to_string_pretty(v).ok());
                 self.dialog = Some(Dialog::McpConfirm { description, details });
                 self.mcp_pending = Some(pending);

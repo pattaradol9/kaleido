@@ -100,18 +100,28 @@ pub fn validate_mutation(tool: &str, args: &Value, conn: &crate::k8s::conn::Conn
             );
         }
         "kaleido_exec_pod" => {
-            let command = args["command"].as_array().context("command must be an array")?;
-            anyhow::ensure!(
-                kind == "Pod" && !namespace.is_empty() && !command.is_empty() && command.len() <= 64,
-                "invalid pod command"
-            );
-            anyhow::ensure!(
-                serde_json::to_vec(command)?.len() <= 8192
-                    && command.iter().all(|v| v
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))),
-                "invalid command arguments"
-            );
+            anyhow::ensure!(kind == "Pod" && !namespace.is_empty(), "invalid pod command");
+            if let Some(script) = args["script"].as_str() {
+                // A script is one JSON string, so the confirmation dialog shows it whole; real
+                // newlines are fine for sh, carriage returns would hide a second line.
+                anyhow::ensure!(args["command"].as_array().is_none_or(Vec::is_empty), "specify either command or script");
+                anyhow::ensure!(
+                    !script.is_empty()
+                        && script.len() <= 8192
+                        && script.bytes().all(|b| b == b'\n' || (0x20..0x7f).contains(&b)),
+                    "invalid pod script"
+                );
+            } else {
+                let command = args["command"].as_array().context("command must be an array")?;
+                anyhow::ensure!(!command.is_empty() && command.len() <= 64, "invalid pod command");
+                anyhow::ensure!(
+                    serde_json::to_vec(command)?.len() <= 8192
+                        && command.iter().all(|v| v
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control))),
+                    "invalid command arguments"
+                );
+            }
             if let Some(container) = args["container"].as_str() {
                 anyhow::ensure!(valid_name(container, 63), "invalid container");
             }
@@ -305,6 +315,17 @@ mod tests {
         let mut spoofed = command.clone();
         spoofed["command"][0] = serde_json::json!("sh\nAllow once");
         assert!(super::validate_mutation("kaleido_exec_pod", &spoofed, &conn).is_err());
+        let script = serde_json::json!({"kind":"Pod", "namespace":"default", "name":"pod", "command":[], "script":"for i in 1 2 3\ndo\n  echo $i\ndone"});
+        assert!(super::validate_mutation("kaleido_exec_pod", &script, &conn).is_ok());
+        let mut carriage = script.clone();
+        carriage["script"] = serde_json::json!("echo a\r\nrm -rf /");
+        assert!(super::validate_mutation("kaleido_exec_pod", &carriage, &conn).is_err());
+        let mut both = script.clone();
+        both["command"] = serde_json::json!(["ls"]);
+        assert!(super::validate_mutation("kaleido_exec_pod", &both, &conn).is_err());
+        let mut oversized = script.clone();
+        oversized["script"] = serde_json::json!("x".repeat(8193));
+        assert!(super::validate_mutation("kaleido_exec_pod", &oversized, &conn).is_err());
     }
 
     #[test]

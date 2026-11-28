@@ -310,6 +310,8 @@ pub struct ExecRequest {
     container: Option<String>,
     /// Executable and arguments, passed directly without a shell.
     command: Vec<String>,
+    /// Shell script run with sh -c inside the container; omit command when set.
+    script: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -324,6 +326,17 @@ pub struct ForwardRequest {
     remote_port: u16,
     /// Localhost port; 0 or omitted selects a free port.
     local_port: Option<u16>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ShellRequest {
+    /// Shell command line. Only plain words and single pipes are accepted, and every pipe
+    /// segment must match an entry of the shell allowlist in Preferences → MCP.
+    command: String,
+    /// Working directory; defaults to the user's home directory.
+    cwd: Option<String>,
+    /// Timeout in seconds, default 30, maximum 120.
+    timeout_seconds: Option<u32>,
 }
 
 impl Server {
@@ -893,7 +906,15 @@ impl Server {
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn kaleido_exec_pod(&self, Parameters(req): Parameters<ExecRequest>) -> CallToolResult {
-        result(self.request_mutation("kaleido_exec_pod", &req.cluster, json!({"kind":"Pod","namespace":req.namespace,"name":req.pod,"container":req.container,"command":req.command})).await)
+        result(async {
+            anyhow::ensure!(req.script.is_none() || req.command.is_empty(), "specify either command or script");
+            let mut arguments =
+                json!({"kind":"Pod","namespace":req.namespace,"name":req.pod,"container":req.container,"command":req.command});
+            if let Some(script) = req.script {
+                arguments["script"] = json!(script);
+            }
+            self.request_mutation("kaleido_exec_pod", &req.cluster, arguments).await
+        }.await)
     }
 
     #[tool(
@@ -1428,6 +1449,33 @@ impl Server {
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
         }
     }
+
+    #[tool(
+        description = "Run a shell command on the local machine, in the user's home directory by default; only plain words and single pipes are accepted, and every pipe segment must match the shell allowlist in Preferences → MCP",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn kaleido_run_shell(&self, Parameters(req): Parameters<ShellRequest>) -> CallToolResult {
+        result(async {
+            let policy = self.policy()?;
+            if policy.disabled_tools.contains("kaleido_run_shell") {
+                bail!("tool disabled in Preferences → MCP");
+            }
+            let segments = super::shell::segments(&req.command)?;
+            anyhow::ensure!(
+                policy.permits_shell("kaleido_run_shell", &segments),
+                "command is not covered by the shell allowlist; add it in Preferences → MCP (every pipe segment must match)"
+            );
+            let timeout =
+                std::time::Duration::from_secs(u64::from(req.timeout_seconds.unwrap_or(30).clamp(1, 120)));
+            let value = super::shell::run(&req.command, req.cwd.as_deref(), timeout).await?;
+            // The policy file may have changed while the command ran.
+            anyhow::ensure!(
+                self.policy()?.permits_shell("kaleido_run_shell", &segments),
+                "shell allowlist changed while the command ran"
+            );
+            Ok(value)
+        }.await)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1489,7 +1537,9 @@ impl ServerHandler for Server {
              containers, and kaleido_get_metrics. truncated=true means more results exist; narrow by namespace or labels. \
              Which clusters, namespaces and tools are available, and whether changes are allowed, is set by the user in \
              Kaleido's Preferences → MCP; the default is read-only. Every change opens a confirmation dialog in the \
-             Kaleido app and waits for the user, so explain the change before requesting it.",
+             Kaleido app and waits for the user, so explain the change before requesting it. kaleido_run_shell runs a \
+             shell command on the local machine: it accepts only plain words and single pipes, and every pipe segment \
+             must match an entry of the shell allowlist the user sets in Preferences → MCP.",
         )
     }
 }

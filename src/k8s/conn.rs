@@ -339,16 +339,25 @@ async fn watch_link(client: Client, link: Arc<RwLock<Link>>, ctx: egui::Context)
 }
 
 impl Connection {
-    pub async fn connect(entry: ClusterEntry, ctx: egui::Context) -> Result<Self> {
+    /// A bare client for one-shot API calls, without a full connection's discovery and watchers.
+    pub async fn bare_client(entry: &ClusterEntry) -> Result<Client> {
+        Ok(Client::try_from(Self::kube_config(entry).await?)?)
+    }
+
+    async fn kube_config(entry: &ClusterEntry) -> Result<Config> {
         let kubeconfig = Kubeconfig::read_from(&entry.kubeconfig)
             .with_context(|| format!("reading {}", entry.kubeconfig.display()))?;
         let options = KubeConfigOptions {
             context: Some(entry.context.clone()),
             ..Default::default()
         };
-        let config = Config::from_custom_kubeconfig(kubeconfig, &options)
+        Config::from_custom_kubeconfig(kubeconfig, &options)
             .await
-            .with_context(|| format!("loading context `{}`", entry.context))?;
+            .with_context(|| format!("loading context `{}`", entry.context))
+    }
+
+    pub async fn connect(entry: ClusterEntry, ctx: egui::Context) -> Result<Self> {
+        let config = Self::kube_config(&entry).await?;
         let default_namespace = config.default_namespace.clone();
         let client = Client::try_from(config)?;
 

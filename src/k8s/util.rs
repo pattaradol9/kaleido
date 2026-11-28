@@ -10,6 +10,12 @@ pub fn get<'a>(obj: &'a DynamicObject, pointer: &str) -> Option<&'a Value> {
     obj.data.pointer(pointer)
 }
 
+/// Reads `pointer` from an untyped JSON value, the [`Value`]-level partner of [`get`], for code
+/// that walks into a spec already resolved out of an object.
+pub fn vget<'a>(value: &'a Value, pointer: &str) -> Option<&'a Value> {
+    value.pointer(pointer)
+}
+
 pub fn str_at<'a>(obj: &'a DynamicObject, pointer: &str) -> &'a str {
     get(obj, pointer).and_then(Value::as_str).unwrap_or("")
 }

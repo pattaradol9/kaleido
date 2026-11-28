@@ -72,10 +72,12 @@ impl LoadTestState {
         self.scripts = None;
     }
 
-    /// Uploads the script at `path`, as choosing it in the file dialog does.
-    pub fn upload_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+    /// Uploads the script at `path` for `cluster_id`, as choosing it in the file dialog does.
+    pub fn upload_path(&mut self, ctx: &egui::Context, path: PathBuf, cluster_id: &str) {
         let library = self.library.clone().unwrap_or_else(Library::standard);
-        self.upload = Some(Task::spawn(ctx, async move { library.upload(&path).map(Some) }));
+        let cluster_id = cluster_id.to_string();
+        self.upload =
+            Some(Task::spawn(ctx, async move { library.upload(&path, &cluster_id).map(Some) }));
     }
 
     /// Types a value for the open script.

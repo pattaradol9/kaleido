@@ -69,7 +69,7 @@ async fn world(main: &str) -> Option<World> {
     let path = dir.path().join("project/main.js");
     std::fs::write(&path, main).unwrap();
     let library = Library::new(dir.path().join("library with space"));
-    let script = library.upload(&path).unwrap().id;
+    let script = library.upload(&path, "e2e").unwrap().id;
     let vars = Vars {
         env: vec![("BASE_URL".to_string(), server().await)],
         secrets: vec![("api-token".to_string(), TOKEN.to_string())],

@@ -20,7 +20,9 @@ the real address (domain, load balancer, ingress), not through a port forward.
 
 **Upload script…** copies a `.js` or `.ts` script into Kaleido's settings folder
 (`loadtests/scripts/`) together with the local files it asks for: relative imports, `open()` paths
-and `.proto` files. The original is never written to. A file that is not found, or whose path is
+and `.proto` files. The original is never written to. Each script belongs to the cluster it was
+uploaded from, and the Scripts list shows that cluster's; scripts saved before this are shown in
+every cluster. A file that is not found, or whose path is
 computed, can be added by hand. Every change to the copy is a numbered version that can be
 restored; **Export a copy…** writes the fixed script back out.
 

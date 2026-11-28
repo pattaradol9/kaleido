@@ -5,6 +5,7 @@ pub mod history;
 mod http;
 pub mod install;
 pub mod policy;
+mod shell;
 mod server;
 
 use anyhow::{Result, bail};

@@ -12,7 +12,7 @@ use crate::ui::{self as kit, Button, Icon, pad, space, text};
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions: &mut Vec<Action>) {
     let p = env.p;
-    let scripts = state.scripts.get_or_insert_with(|| env.library.list());
+    let scripts = state.scripts.get_or_insert_with(|| env.library.list_in(&env.cluster_id));
     let history = state.history.get_or_insert_with(|| {
         if env.save {
             reports::list_in(&reports::dir(), &env.cluster_id)
@@ -54,6 +54,7 @@ fn upload_button(ui: &mut egui::Ui, busy: bool, p: &Palette) -> bool {
 /// Asks for a script and takes Kaleido's own copy of it.
 fn pick(ctx: &egui::Context, state: &mut LoadTestState, env: &Env) {
     let library = env.library.clone();
+    let cluster_id = env.cluster_id.clone();
     state.upload = Some(Task::spawn(ctx, async move {
         let picked = rfd::AsyncFileDialog::new()
             .set_title("Upload a k6 script")
@@ -61,7 +62,7 @@ fn pick(ctx: &egui::Context, state: &mut LoadTestState, env: &Env) {
             .pick_file()
             .await;
         match picked {
-            Some(file) => library.upload(file.path()).map(Some),
+            Some(file) => library.upload(file.path(), &cluster_id).map(Some),
             None => Ok(None),
         }
     }));

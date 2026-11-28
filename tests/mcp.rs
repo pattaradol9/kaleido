@@ -61,6 +61,7 @@ fn demo_stdio_lists_reads_and_denies_writes() {
         "kaleido_watch_resources",
         "kaleido_exec_pod",
         "kaleido_port_forward",
+        "kaleido_run_shell",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "missing {name}");
     }
@@ -145,6 +146,83 @@ fn demo_stdio_lists_reads_and_denies_writes() {
     );
     assert_ne!(receive(&mut output)["result"]["isError"], true);
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not modify");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn shell_tool_runs_only_allowlisted_pipes() {
+    let temp = std::env::temp_dir().join(format!(
+        "kaleido-mcp-shell-test-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kaleido"))
+        .args(["mcp", "--demo"])
+        .env("XDG_CONFIG_HOME", &temp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    fn send(input: &mut impl Write, value: Value) {
+        writeln!(input, "{value}").unwrap();
+        input.flush().unwrap();
+    }
+    fn receive(output: &mut impl BufRead) -> Value {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn call(id: u64, command: &str, input: &mut impl Write) {
+        send(
+            input,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"kaleido_run_shell","arguments":{"command":command}}}),
+        );
+    }
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+    );
+    assert!(receive(&mut output)["result"].is_object());
+    send(&mut input, json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    // An empty allowlist denies everything.
+    call(2, "echo hello", &mut input);
+    assert_eq!(receive(&mut output)["result"]["isError"], true);
+    let policy = temp.join("kaleido");
+    std::fs::create_dir_all(&policy).unwrap();
+    std::fs::write(
+        policy.join("mcp.json"),
+        json!({"version":1,"mode":"read_only","allowed_clusters":[],"namespaces":{},"disabled_tools":[],"reveal_secrets":false,"shell_allowlist":["echo","grep"]}).to_string(),
+    )
+    .unwrap();
+    call(3, "echo hello", &mut input);
+    let result = receive(&mut output);
+    assert_ne!(result["result"]["isError"], true);
+    let value: Value = serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(value["exit_code"], 0);
+    assert_eq!(value["stdout"], "hello\n");
+    call(4, "echo hello | grep ell", &mut input);
+    let piped: Value = serde_json::from_str(receive(&mut output)["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(piped["stdout"], "hello\n");
+    // Unallowlisted segment, separators and other shell syntax stay denied.
+    call(5, "echo hello | tr a-z A-Z", &mut input);
+    assert_eq!(receive(&mut output)["result"]["isError"], true);
+    call(6, "echo hi; echo bye", &mut input);
+    assert_eq!(receive(&mut output)["result"]["isError"], true);
+    call(7, "echo hi & echo bye", &mut input);
+    assert_eq!(receive(&mut output)["result"]["isError"], true);
+    std::fs::write(
+        policy.join("mcp.json"),
+        json!({"version":1,"mode":"read_only","allowed_clusters":[],"namespaces":{},"disabled_tools":["kaleido_run_shell"],"reveal_secrets":false,"shell_allowlist":["echo"]}).to_string(),
+    )
+    .unwrap();
+    call(8, "echo hello", &mut input);
+    assert_eq!(receive(&mut output)["result"]["isError"], true);
     drop(input);
     assert!(child.wait().unwrap().success());
     std::fs::remove_dir_all(temp).unwrap();

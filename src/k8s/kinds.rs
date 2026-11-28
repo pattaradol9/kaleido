@@ -21,6 +21,10 @@ pub enum Page {
     Chat,
     /// k6 load tests run from this computer, with the cluster recorded beside them.
     LoadTest,
+    /// The Advisor's scan for misconfigurations and risky configuration.
+    SecurityAdvisor,
+    /// The cluster against the CIS Kubernetes Benchmark.
+    SecurityCis,
 }
 
 pub enum Entry {
@@ -154,8 +158,16 @@ pub fn sidebar() -> Vec<Section> {
             ],
         },
         Section {
-            title: "Access Control",
+            title: "Security",
             icon: Icon::Shield,
+            entries: vec![
+                P("Advisor", Page::SecurityAdvisor),
+                P("CIS Benchmarks", Page::SecurityCis),
+            ],
+        },
+        Section {
+            title: "Access Control",
+            icon: Icon::Key,
             entries: vec![
                 Kind("Service Accounts", "ServiceAccount"),
                 Kind("Cluster Roles", "ClusterRole.rbac.authorization.k8s.io"),

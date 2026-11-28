@@ -846,8 +846,13 @@ pub fn apply_scale(ctx: &egui::Context, scale: f32) {
     }
 }
 
-/// Width in points of every scroll bar, hovered or not.
+/// Width in points of every scroll bar while the pointer is elsewhere.
 const SCROLL_BAR_WIDTH: f32 = 4.0;
+
+/// Width in points of the strip a scroll bar can be grabbed by. egui senses interaction across
+/// [`SCROLL_BAR_HOVER_WIDTH`] whether or not the bar is showing its hover width, so this is what
+/// decides how easy a thin bar — and a small handle inside a long list — is to catch and drag.
+const SCROLL_BAR_HOVER_WIDTH: f32 = 8.0;
 
 pub fn apply(ctx: &egui::Context, theme: &Theme) {
     let p = theme.palette;
@@ -917,9 +922,10 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     style.spacing.button_padding = egui::vec2(crate::ui::space::M, crate::ui::space::XS);
     style.spacing.interact_size.y = 20.0;
     style.spacing.menu_margin = egui::Margin::same(crate::ui::space::S as i8);
-    // Scroll bars float over the content and stay one width: egui's default is a 2 point sliver
-    // that swells to 10 points when the pointer comes near, which makes the content under it jump.
-    style.spacing.scroll.bar_width = SCROLL_BAR_WIDTH;
+    // Scroll bars float over the content: a 4 point sliver at rest that swells to an 8 point
+    // strip when the pointer comes near. The wider strip is not only looks — it is the whole hit
+    // zone, and the only way a thin bar with a small handle stays draggable.
+    style.spacing.scroll.bar_width = SCROLL_BAR_HOVER_WIDTH;
     style.spacing.scroll.floating_width = SCROLL_BAR_WIDTH;
     // Wheel and scroll-to targets apply instantly: egui's animated scrolling keeps chasing a
     // target computed from stale offsets, which reads as the view drifting after the wheel
@@ -1384,16 +1390,16 @@ mod tests {
     }
 
     #[test]
-    fn scroll_bars_keep_one_width_whether_or_not_they_are_hovered() {
+    fn scroll_bars_stay_thin_at_rest_but_grab_wide_on_hover() {
         let ctx = egui::Context::default();
         apply(&ctx, &THEMES[0]);
         let scroll = ctx.global_style().spacing.scroll;
         assert!(scroll.floating, "scroll bars float over the content");
+        assert_eq!(scroll.floating_width, SCROLL_BAR_WIDTH, "thin at rest");
         assert_eq!(
-            scroll.floating_width, scroll.bar_width,
-            "hovering must not widen the bar"
+            scroll.bar_width, SCROLL_BAR_HOVER_WIDTH,
+            "the hover strip is the hit zone, so it must stay grabbable"
         );
-        assert_eq!(scroll.bar_width, SCROLL_BAR_WIDTH);
     }
 
     #[test]

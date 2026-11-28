@@ -1699,6 +1699,8 @@ fn page_label(page: &Page) -> String {
         Page::IstioUpgrade => "Istio upgrade".into(),
         Page::Chat => "AI assistant chat".into(),
         Page::LoadTest => "Load test".into(),
+        Page::SecurityAdvisor => "Security advisor".into(),
+        Page::SecurityCis => "CIS benchmarks".into(),
     }
 }
 

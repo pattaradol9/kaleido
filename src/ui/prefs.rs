@@ -1961,7 +1961,7 @@ fn mcp(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>)
             mcp_access(ui, app, p, actions);
             false
         }
-        McpTab::Permissions => mcp_permissions(ui, app, p, &mut policy),
+        McpTab::Permissions => mcp_permissions(ui, app, p, &mut policy, actions),
         McpTab::Capabilities => mcp_capabilities(ui, p, &mut policy),
         McpTab::Activity => {
             mcp_activity(ui, p);
@@ -2227,7 +2227,65 @@ fn mcp_checkbox(ui: &mut egui::Ui, value: &mut bool, visible: &str, label: &str,
     response.changed()
 }
 
-fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate::mcp::policy::Policy) -> bool {
+/// Chips of the allowed namespaces, each one removable. True when one was removed.
+fn namespace_chips(ui: &mut egui::Ui, namespaces: &mut std::collections::BTreeSet<String>, p: &Palette) -> bool {
+    let mut removed = None;
+    super::wrap_row(ui, |ui| {
+        for ns in namespaces.iter() {
+            if super::remove_chip(ui, ns, p.accent) {
+                removed = Some(ns.clone());
+            }
+        }
+    });
+    removed.is_some_and(|ns| namespaces.remove(&ns))
+}
+
+/// True when the app knows the user cannot reach the cluster right now: its connection has
+/// failed, so its policy controls are disabled instead of offering edits that cannot work.
+fn unreachable_now(app: &App, id: &str) -> bool {
+    app.clusters
+        .get(id)
+        .is_some_and(|view| matches!(view.state, crate::app::ConnState::Failed(_)))
+}
+
+/// One namespace in the add menu: a full-width row with a drawn check box, like the cluster
+/// page's namespace filter. True when the row was clicked and the namespace should flip.
+fn namespace_menu_row(ui: &mut egui::Ui, name: &str, checked: bool, p: &Palette) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, name));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, radius::M, p.hover());
+        }
+        let check = super::paint_check_box(painter, rect.left() + space::S, rect.center().y, checked, response.hovered(), p);
+        let left = check.right() + space::S + space::XXS;
+        let right = rect.right() - space::S;
+        let font = if checked {
+            egui::FontId::new(13.0, theme::medium())
+        } else {
+            egui::FontId::proportional(13.0)
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), font, p.text);
+        job.wrap.max_width = (right - left).max(20.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        painter.galley(egui::pos2(left, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn mcp_permissions(
+    ui: &mut egui::Ui,
+    app: &App,
+    p: &Palette,
+    policy: &mut crate::mcp::policy::Policy,
+    actions: &mut Vec<Action>,
+) -> bool {
     use crate::mcp::policy::Mode;
     let mut changed = false;
     ui.label(RichText::new("Only the clusters you allow are available to MCP clients.").color(p.muted));
@@ -2271,14 +2329,20 @@ fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate
         }
         for cluster in &app.catalog.clusters {
             let name = app.settings.cluster_names.get(&cluster.id).unwrap_or(&cluster.context);
-            let hint = if name == &cluster.context {
+            let down = unreachable_now(app, &cluster.id);
+            let hint = if down {
+                "Cannot reach the cluster with the current credentials."
+            } else if name == &cluster.context {
                 "Kubernetes context"
             } else {
                 &cluster.context
             };
             let mut allowed = policy.allowed_clusters.contains(&cluster.id);
             if setting(ui, p, name, hint, |ui| {
-                mcp_checkbox(ui, &mut allowed, "", &format!("Allow {name}"), p)
+                ui.add_enabled_ui(!down, |ui| {
+                    mcp_checkbox(ui, &mut allowed, "", &format!("Allow {name}"), p)
+                })
+                .inner
             }) {
                 if allowed {
                     policy.allowed_clusters.insert(cluster.id.clone());
@@ -2289,13 +2353,18 @@ fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate
             }
         }
     });
-    group(ui, p, "Namespace restrictions", |ui| {
-        if !app
-            .catalog
-            .clusters
-            .iter()
-            .any(|cluster| policy.allowed_clusters.contains(&cluster.id))
-        {
+    // One card per context: a cluster's Restrict switch, its namespace picker and its chips own
+    // one box, instead of one card mixing every cluster's namespaces together.
+    super::caption(ui, "Namespace restrictions", p);
+    ui.add_space(space::S);
+    let restricted_clusters: Vec<_> = app
+        .catalog
+        .clusters
+        .iter()
+        .filter(|cluster| policy.allowed_clusters.contains(&cluster.id))
+        .collect();
+    if restricted_clusters.is_empty() {
+        super::card_rows(ui, p, |ui| {
             setting(
                 ui,
                 p,
@@ -2303,32 +2372,36 @@ fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate
                 "Allow a cluster above to set its namespace scope.",
                 |_| false,
             );
-        }
-        for cluster in app
-            .catalog
-            .clusters
-            .iter()
-            .filter(|cluster| policy.allowed_clusters.contains(&cluster.id))
-        {
-            let name = app.settings.cluster_names.get(&cluster.id).unwrap_or(&cluster.context);
+        });
+        ui.add_space(space::XL);
+    }
+    for cluster in &restricted_clusters {
+        let name = app.settings.cluster_names.get(&cluster.id).unwrap_or(&cluster.context);
+        let down = unreachable_now(app, &cluster.id);
+        super::card_rows(ui, p, |ui| {
             let mut restricted = policy.namespaces.contains_key(&cluster.id);
             if setting(
                 ui,
                 p,
                 name,
-                if restricted {
+                if down {
+                    "Cannot reach the cluster with the current credentials."
+                } else if restricted {
                     "Only the namespaces below are allowed."
                 } else {
                     "All namespaces are allowed."
                 },
                 |ui| {
-                    mcp_checkbox(
-                        ui,
-                        &mut restricted,
-                        "Restrict",
-                        &format!("Restrict {name} to selected namespaces"),
-                        p,
-                    )
+                    ui.add_enabled_ui(!down, |ui| {
+                        mcp_checkbox(
+                            ui,
+                            &mut restricted,
+                            "Restrict",
+                            &format!("Restrict {name} to selected namespaces"),
+                            p,
+                        )
+                    })
+                    .inner
                 },
             ) {
                 if restricted {
@@ -2339,32 +2412,198 @@ fn mcp_permissions(ui: &mut egui::Ui, app: &App, p: &Palette, policy: &mut crate
                 changed = true;
             }
             if let Some(namespaces) = policy.namespaces.get_mut(&cluster.id) {
-                let id = ui.id().with(("namespaces-draft", &cluster.id));
-                let mut draft = ui
-                    .data_mut(|data| data.get_temp::<String>(id))
-                    .unwrap_or_else(|| namespaces.iter().cloned().collect::<Vec<_>>().join(", "));
-                changed |= setting(
-                    ui,
-                    p,
-                    "Allowed namespaces",
-                    "Separate names with commas. An empty list denies all namespaces.",
-                    |ui| {
-                        let apply = super::tool_button(ui, "Apply", p).clicked();
-                        super::text_field(ui, &mut draft, "shop, payments", FIELD_WIDTH);
-                        if apply {
-                            *namespaces = draft
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .collect();
-                        }
-                        apply
-                    },
+                if down {
+                    // Read-only while the cluster is out of reach: what was configured stays
+                    // visible, but nothing can be listed or changed.
+                    if !namespaces.is_empty() {
+                        ui.add_space(space::M);
+                        ui.add_enabled_ui(false, |ui| {
+                            super::chips(ui, namespaces.iter().map(String::as_str), p.muted);
+                        });
+                    }
+                    return;
+                }
+                // A connected cluster's live namespace store first, then the one-shot fetch the
+                // action below starts; the comma field stays for clusters whose namespaces
+                // cannot be listed.
+                let mut available = app
+                    .clusters
+                    .get(&cluster.id)
+                    .and_then(|view| view.conn().cloned())
+                    .map(|conn| conn.namespaces())
+                    .filter(|all| !all.is_empty());
+                if available.is_none()
+                    && let Some(crate::app::McpNamespaces::Ready(names)) = app.mcp_namespaces.get(&cluster.id)
+                {
+                    available = Some(names.iter().cloned().collect());
+                }
+                let fetching = matches!(
+                    app.mcp_namespaces.get(&cluster.id),
+                    Some(crate::app::McpNamespaces::Loading)
                 );
-                ui.data_mut(|data| data.insert_temp(id, draft));
+                let error = match app.mcp_namespaces.get(&cluster.id) {
+                    Some(crate::app::McpNamespaces::Failed(error)) => Some(error.clone()),
+                    _ => None,
+                };
+                if available.is_none() && !fetching && error.is_none() {
+                    actions.push(Action::ListNamespaces(cluster.id.clone()));
+                }
+                let hint: String = if available.is_some() {
+                    "Tick namespaces in the menu; click a chip to remove it. An empty list denies all namespaces."
+                        .to_owned()
+                } else if fetching {
+                    "Loading the cluster's namespaces…".to_owned()
+                } else if let Some(error) = &error {
+                    format!("Separate names with commas. An empty list denies all namespaces. Listing namespaces failed: {error}")
+                } else {
+                    "Separate names with commas. An empty list denies all namespaces.".to_owned()
+                };
+                // The row holds the label, hint and add control; the chips of the chosen
+                // namespaces wrap across their own full-width block below, one per cluster.
+                changed |= setting(ui, p, "Allowed namespaces", &hint, |ui| {
+                    let mut changed = false;
+                    match (&available, &error, fetching) {
+                        (Some(all), _, _) => {
+                            // A multi-select menu with a filter, like the cluster page's
+                            // namespace menu: rows toggle in place and the menu stays open.
+                            let id = ui.id().with(("namespace-filter", &cluster.id));
+                            let mut filter = ui
+                                .data_mut(|data| data.get_temp::<String>(id))
+                                .unwrap_or_default();
+                            let response =
+                                super::select_field(ui, "Add namespace…", FIELD_WIDTH, !namespaces.is_empty(), p);
+                            let opening = response.clicked();
+                            let menu_width = response.rect.width();
+                            let mut picked = false;
+                            let shown = egui::Popup::menu(&response)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .width(menu_width)
+                                .show(|ui| {
+                                    // egui sizes a popup to its content after the first frame; pin
+                                    // the width, or the menu narrows as the filter bites.
+                                    let margin = ui.spacing().menu_margin;
+                                    ui.set_width(menu_width - f32::from(margin.left) - f32::from(margin.right));
+                                    ui.spacing_mut().item_spacing.y = space::XXS;
+                                    let field = super::search_field(
+                                        ui,
+                                        &mut filter,
+                                        "Filter namespaces…",
+                                        ui.available_width(),
+                                        p,
+                                    );
+                                    if opening {
+                                        field.request_focus();
+                                    }
+                                    let needle = filter.trim().to_lowercase();
+                                    let matches: Vec<_> = all
+                                        .iter()
+                                        .filter(|ns| needle.is_empty() || ns.to_lowercase().contains(&needle))
+                                        .collect();
+                                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                        for ns in &matches {
+                                            if namespace_menu_row(ui, ns, namespaces.contains(*ns), p) {
+                                                if namespaces.contains(*ns) {
+                                                    namespaces.remove(*ns);
+                                                } else {
+                                                    namespaces.insert((*ns).clone());
+                                                }
+                                                picked = true;
+                                            }
+                                        }
+                                        if matches.is_empty() {
+                                            ui.label(RichText::new("No namespaces match.").color(p.muted));
+                                        }
+                                    });
+                                });
+                            // Each opening starts with an empty filter.
+                            if shown.is_none() {
+                                filter.clear();
+                            }
+                            ui.data_mut(|data| data.insert_temp(id, filter));
+                            changed |= picked;
+                        }
+                        // Loading: the hint says so, and there is nothing to interact with yet.
+                        (None, _, true) => {}
+                        (None, Some(_), _) => {
+                            let id = ui.id().with(("namespaces-draft", &cluster.id));
+                            let mut draft = ui
+                                .data_mut(|data| data.get_temp::<String>(id))
+                                .unwrap_or_else(|| namespaces.iter().cloned().collect::<Vec<_>>().join(", "));
+                            let retry = super::tool_button(ui, "Retry", p).clicked();
+                            let apply = super::tool_button(ui, "Apply", p).clicked();
+                            super::text_field(ui, &mut draft, "shop, payments", FIELD_WIDTH);
+                            if retry {
+                                // A listing that failed this time may pass on another try.
+                                actions.push(Action::ListNamespaces(cluster.id.clone()));
+                            }
+                            if apply {
+                                *namespaces = draft
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .collect();
+                                changed = true;
+                            }
+                            ui.data_mut(|data| data.insert_temp(id, draft));
+                        }
+                        (None, None, _) => {
+                            let id = ui.id().with(("namespaces-draft", &cluster.id));
+                            let mut draft = ui
+                                .data_mut(|data| data.get_temp::<String>(id))
+                                .unwrap_or_else(|| namespaces.iter().cloned().collect::<Vec<_>>().join(", "));
+                            let apply = super::tool_button(ui, "Apply", p).clicked();
+                            super::text_field(ui, &mut draft, "shop, payments", FIELD_WIDTH);
+                            if apply {
+                                *namespaces = draft
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .collect();
+                                changed = true;
+                            }
+                            ui.data_mut(|data| data.insert_temp(id, draft));
+                        }
+                    }
+                    changed
+                });
+                if available.is_some() {
+                    ui.add_space(space::M);
+                    changed |= namespace_chips(ui, namespaces, p);
+                }
             }
-        }
+        });
+        ui.add_space(super::CARD_GAP);
+    }
+    ui.add_space(space::XL);
+    group(ui, p, "Shell allowlist", |ui| {
+        let id = ui.id().with("shell-allowlist-draft");
+        let mut draft = ui
+            .data_mut(|data| data.get_temp::<String>(id))
+            .unwrap_or_else(|| policy.shell_allowlist.iter().cloned().collect::<Vec<_>>().join(", "));
+        changed |= setting(
+            ui,
+            p,
+            "Allowed commands",
+            "Comma-separated word prefixes, for example \"kubectl get, helm list\". Every pipe segment of a command \
+             must match one. An empty list denies all local commands.",
+            |ui| {
+                let apply = super::tool_button(ui, "Apply", p).clicked();
+                super::text_field(ui, &mut draft, "kubectl get, helm list", FIELD_WIDTH);
+                if apply {
+                    policy.shell_allowlist = draft
+                        .split(',')
+                        .filter_map(|entry| {
+                            let words = crate::ai::tools::shell_split(entry);
+                            (!words.is_empty()).then(|| words.join(" "))
+                        })
+                        .collect();
+                }
+                apply
+            },
+        );
+        ui.data_mut(|data| data.insert_temp(id, draft));
     });
     group(ui, p, "Sensitive data", |ui| {
         changed |= setting(
@@ -2434,10 +2673,14 @@ fn mcp_capabilities(ui: &mut egui::Ui, p: &Palette, policy: &mut crate::mcp::pol
                 ("kaleido_cordon_node", "Cordon nodes"),
                 ("kaleido_uncordon_node", "Uncordon nodes"),
                 ("kaleido_drain_node", "Drain nodes"),
-                ("kaleido_exec_pod", "Execute pod commands"),
+                ("kaleido_exec_pod", "Execute pod commands and shell scripts"),
                 ("kaleido_port_forward", "Forward pod ports"),
                 ("kaleido_delete_resource", "Delete resources"),
             ],
+        ),
+        (
+            "Local machine",
+            &[("kaleido_run_shell", "Run local shell commands")],
         ),
     ];
     ui.label(RichText::new("Disabled capabilities are hidden from clients. Changes also require the appropriate access mode and your approval.").color(p.muted));

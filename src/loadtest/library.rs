@@ -6,6 +6,9 @@
 //! scripts/<id>/script.json      what is known about the script
 //! scripts/<id>/work/…           the files k6 runs, laid out as they were found
 //! scripts/<id>/history/<n>/…    the script files as of version n
+//!
+//! A script belongs to the cluster it was uploaded from. Scripts saved before they were tagged
+//! have no cluster and belong to every one.
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -54,6 +57,9 @@ pub struct Version {
 #[serde(default)]
 pub struct Script {
     pub id: String,
+    /// The cluster the script was uploaded from. Empty marks scripts saved before they were
+    /// tagged; they belong to every cluster.
+    pub cluster_id: String,
     /// The main file's name.
     pub name: String,
     /// Where it was uploaded from.
@@ -251,6 +257,15 @@ impl Library {
         scripts
     }
 
+    /// The scripts of one cluster, the most recently changed first. Scripts saved before they
+    /// were tagged with a cluster belong to every cluster.
+    pub fn list_in(&self, cluster_id: &str) -> Vec<Script> {
+        self.list()
+            .into_iter()
+            .filter(|s| s.cluster_id.is_empty() || s.cluster_id == cluster_id)
+            .collect()
+    }
+
     pub fn load(&self, id: &str) -> Result<Script> {
         let path = self.folder(id)?.join("script.json");
         let bytes = std::fs::read(&path).with_context(|| format!("couldn't read {}", path.display()))?;
@@ -273,8 +288,9 @@ impl Library {
         std::fs::rename(&staged, folder.join("script.json")).context("couldn't save the script record")
     }
 
-    /// Copies the script at `source` and the files it asks for into the library.
-    pub fn upload(&self, source: &Path) -> Result<Script> {
+    /// Copies the script at `source` and the files it asks for into the library, as a script
+    /// belonging to `cluster_id`.
+    pub fn upload(&self, source: &Path, cluster_id: &str) -> Result<Script> {
         let source = std::path::absolute(source).context("couldn't read the script's path")?;
         let source = tidy(&source);
         ensure!(
@@ -296,6 +312,7 @@ impl Library {
         };
         let mut script = Script {
             id,
+            cluster_id: cluster_id.to_string(),
             name: source
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -524,7 +541,7 @@ mod tests {
     #[test]
     fn an_upload_brings_the_files_the_script_asks_for() {
         let (dir, library) = project();
-        let script = library.upload(&dir.path().join("project/tests/main.js")).unwrap();
+        let script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
         assert_eq!(
             (script.name.as_str(), script.entry.as_str()),
             ("main.js", "tests/main.js")
@@ -542,7 +559,7 @@ mod tests {
         let (dir, library) = project();
         let original = dir.path().join("project/tests/main.js");
         let before = std::fs::read_to_string(&original).unwrap();
-        let mut script = library.upload(&original).unwrap();
+        let mut script = library.upload(&original, "one").unwrap();
         let change = BTreeMap::from([(
             "tests/main.js".to_string(),
             "export default function () { 1 }\n".to_string(),
@@ -565,7 +582,7 @@ mod tests {
     fn the_original_can_be_read_again_and_the_copy_written_out() {
         let (dir, library) = project();
         let original = dir.path().join("project/tests/main.js");
-        let mut script = library.upload(&original).unwrap();
+        let mut script = library.upload(&original, "one").unwrap();
         std::fs::write(dir.path().join("project/tests/absent.json"), "{}").unwrap();
         std::fs::write(
             dir.path().join("project/lib/a.js"),
@@ -586,7 +603,7 @@ mod tests {
     #[test]
     fn nothing_can_be_written_outside_the_scripts_folder() {
         let (dir, library) = project();
-        let mut script = library.upload(&dir.path().join("project/tests/main.js")).unwrap();
+        let mut script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
         for path in ["../x.js", "/tmp/x.js", "tests/../../x.js", ""] {
             let change = BTreeMap::from([(path.to_string(), "x".to_string())]);
             assert!(library.change(&mut script, &change, Author::Ai, "").is_err(), "{path}");
@@ -605,7 +622,7 @@ mod tests {
     #[test]
     fn a_missing_file_can_be_added_and_secret_values_are_not_saved() {
         let (dir, library) = project();
-        let mut script = library.upload(&dir.path().join("project/tests/main.js")).unwrap();
+        let mut script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
         library
             .add_file(
                 &mut script,
@@ -625,5 +642,19 @@ mod tests {
         );
         library.remove(&script.id).unwrap();
         assert!(library.list().is_empty());
+    }
+
+    #[test]
+    fn scripts_are_listed_per_cluster_and_untagged_ones_belong_to_every_cluster() {
+        let (dir, library) = project();
+        let script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
+        assert_eq!(library.list_in("one"), std::slice::from_ref(&script));
+        assert!(library.list_in("two").is_empty());
+        // A script saved before scripts were tagged has no cluster and is listed everywhere.
+        let mut untagged = script;
+        untagged.id = crate::loadtest::report::new_id();
+        untagged.cluster_id = String::new();
+        library.save(&untagged).unwrap();
+        assert_eq!(library.list_in("two"), std::slice::from_ref(&untagged));
     }
 }

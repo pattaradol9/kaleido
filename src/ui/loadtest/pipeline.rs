@@ -14,9 +14,9 @@ use crate::loadtest::stats::{Failure, HttpTarget};
 use crate::theme::{Palette, Weight as _};
 use crate::ui::{self as kit, margin_xy, radius, size, space, text};
 
-const NODE_WIDTH: f32 = 160.0;
+const NODE_WIDTH: f32 = 148.0;
 const NODE_HEIGHT: f32 = size::CONTROL * 3.0 + space::M;
-const CONNECTOR_WIDTH: f32 = space::XXL;
+const CONNECTOR_WIDTH: f32 = space::XL;
 const FLIGHT: f32 = 1.2;
 const SPREAD: f32 = 0.8;
 const MAX_PARTICLES: u64 = 8;
@@ -381,7 +381,11 @@ impl<'a> Diagram<'a> {
         let mut next_row = 0;
         self.place(0, 0, &mut next_row, &mut rects);
         let bounds = rects.iter().copied().reduce(|bounds, rect| bounds.union(rect)).unwrap();
-        (rects, bounds.size())
+        // The nodes sit inset from the canvas edge so the arrival pulse can ripple outside the
+        // outermost boxes without the viewport clipping it.
+        let pad = vec2(space::L, space::L);
+        let rects = rects.iter().map(|rect| rect.translate(pad)).collect::<Vec<_>>();
+        (rects, bounds.size() + pad * 2.0)
     }
 
     fn place(&self, node: usize, column: usize, next_row: &mut usize, rects: &mut [Rect]) -> f32 {
@@ -469,7 +473,7 @@ fn draw_diagram(
     p: &Palette,
 ) {
     let painter = ui.painter();
-    let track = Stroke::new(1.5, p.tint(p.accent, p.border, 0.45));
+    let track = Stroke::new(2.5, p.tint(p.accent, p.border, 0.45));
     for (parent, branch) in diagram.branches.iter().enumerate() {
         let Some((&first, rest)) = branch.children.split_first() else {
             continue;
@@ -489,7 +493,7 @@ fn draw_diagram(
             let stroke = Stroke::new(track.width, color);
             let start = if rest.is_empty() { start } else { junction };
             painter.line_segment([start, end], stroke);
-            let arrow = space::XS;
+            let arrow = space::S;
             painter.add(egui::Shape::line(
                 vec![end + vec2(-arrow, -arrow), end, end + vec2(-arrow, arrow)],
                 stroke,
@@ -498,9 +502,12 @@ fn draw_diagram(
     }
 
     draw_endpoint(ui, &diagram.endpoint, rects[0], p);
+    let sending = matches!(mode, Mode::Live { sending: true, .. });
+    let (pulses, reached) = arrival_pulses(diagram, rows);
     for (index, branch) in diagram.branches.iter().enumerate().skip(1) {
         if let Some(hop) = branch.hop {
-            draw_hop(ui, index, rects[index], hop, mode, p);
+            let dim = sending && hop.problem.is_none() && !reached.contains(&index);
+            draw_hop(ui, index, rects[index], hop, mode, pulses.get(&index).copied(), dim, p);
         }
     }
     for (index, path) in &diagram.paths {
@@ -542,6 +549,7 @@ fn draw_endpoint(ui: &mut egui::Ui, row: &Row<'_>, rect: Rect, p: &Palette) {
             accent,
             emphasized: failed > 0,
             clickable: false,
+            dim: false,
         },
         p,
     );
@@ -562,7 +570,16 @@ fn draw_endpoint(ui: &mut egui::Ui, row: &Row<'_>, rect: Rect, p: &Palette) {
     endpoint.on_hover_text(tooltip.join("\n"));
 }
 
-fn draw_hop(ui: &mut egui::Ui, index: usize, rect: Rect, hop: &RouteHop, mode: &mut Mode<'_>, p: &Palette) {
+fn draw_hop(
+    ui: &mut egui::Ui,
+    index: usize,
+    rect: Rect,
+    hop: &RouteHop,
+    mode: &mut Mode<'_>,
+    pulse: Option<f32>,
+    dim: bool,
+    p: &Palette,
+) {
     let clickable = hop.kind == "Workload" && matches!(mode, Mode::Analyze(_));
     let key = WorkloadRef::new(&hop.namespace, &hop.name);
     let watched = clickable && matches!(mode, Mode::Analyze(workloads) if workloads.contains(&key));
@@ -595,10 +612,14 @@ fn draw_hop(ui: &mut egui::Ui, index: usize, rect: Rect, hop: &RouteHop, mode: &
             accent,
             emphasized: watched || hop.problem.is_some(),
             clickable,
+            dim,
         },
         p,
     )
     .on_hover_text(title);
+    if let Some(phase) = pulse {
+        draw_pulse(ui.painter(), rect, phase, accent);
+    }
     if response.clicked()
         && let Mode::Analyze(workloads) = mode
     {
@@ -618,6 +639,66 @@ fn edge(from: Rect, to: Rect) -> [Pos2; 4] {
         pos2(x, to.center().y),
         to.left_center(),
     ]
+}
+
+/// Nodes a burst is landing on right now with the arrival phase (0..1), plus every node any
+/// in-flight burst travels through, so the untouched branches of the diagram dim instead.
+fn arrival_pulses(diagram: &Diagram<'_>, rows: &[Row<'_>]) -> (BTreeMap<usize, f32>, BTreeSet<usize>) {
+    let mut pulses = BTreeMap::new();
+    let mut reached = BTreeSet::new();
+    for (index, path) in &diagram.paths {
+        let Some(&last) = path.last() else {
+            continue;
+        };
+        if last == 0 {
+            continue;
+        }
+        let full = path.len() - 1;
+        for burst in &rows[*index].bursts {
+            // Every node the particles pass through stays lit; the rest of the branch dims.
+            reached.extend(path[..=burst.hops.min(full)].iter().copied());
+            if burst.hops != full {
+                continue;
+            }
+            let phase = (burst.age - FLIGHT) / SPREAD;
+            if (0.0..1.0).contains(&phase) {
+                pulses
+                    .entry(last)
+                    .and_modify(|e: &mut f32| *e = e.min(phase))
+                    .or_insert(phase);
+            }
+        }
+    }
+    (pulses, reached)
+}
+
+fn draw_pulse(painter: &egui::Painter, rect: Rect, phase: f32, accent: Color32) {
+    let fade = 1.0 - phase;
+    // A soft fill glow and a bright border flash while the particles land, with a ring
+    // rippling outward as they fade.
+    painter.rect(
+        rect,
+        radius::M,
+        faded(accent, (0.12 * fade * 255.0) as u8),
+        Stroke::NONE,
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect,
+        radius::M,
+        Stroke::new(2.5, faded(accent, (0.9 * fade * 255.0) as u8)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect.expand(2.0 + 10.0 * phase),
+        radius::M,
+        Stroke::new(2.0, faded(accent, (0.75 * fade * fade * 255.0) as u8)),
+        egui::StrokeKind::Outside,
+    );
+}
+
+fn faded(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 fn edge_length(points: &[Pos2; 4]) -> f32 {
@@ -681,19 +762,29 @@ struct Node<'a> {
     accent: Color32,
     emphasized: bool,
     clickable: bool,
+    dim: bool,
 }
 
 fn node(ui: &mut egui::Ui, index: usize, rect: Rect, node: Node<'_>, p: &Palette) -> egui::Response {
+    let dim = |color: Color32| {
+        if node.dim {
+            p.tint(color, p.panel, 0.55)
+        } else {
+            color
+        }
+    };
+    let accent = dim(node.accent);
     let stroke = if node.emphasized {
-        Stroke::new(1.5, node.accent)
+        Stroke::new(1.5, accent)
     } else {
-        Stroke::new(1.0, p.tint(node.accent, p.border, 0.40))
+        Stroke::new(1.0, p.tint(accent, p.border, 0.40))
     };
     let fill = if node.emphasized {
         p.tint(node.accent, p.card, 0.10)
     } else {
         p.card
     };
+    let fill = if node.dim { p.tint(fill, p.panel, 0.45) } else { fill };
     let sense = if node.clickable {
         egui::Sense::click()
     } else {
@@ -712,15 +803,15 @@ fn node(ui: &mut egui::Ui, index: usize, rect: Rect, node: Node<'_>, p: &Palette
     content.spacing_mut().item_spacing.y = space::XXS;
     content.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::XXS;
-        kit::dot(ui, node.accent);
-        ui.label(RichText::new(node.kind).size(text::XS).semibold().color(node.accent));
+        kit::dot(ui, accent);
+        ui.label(RichText::new(node.kind).size(text::XS).semibold().color(accent));
     });
     if !node.namespace.is_empty() {
-        content.add(egui::Label::new(RichText::new(node.namespace).size(text::XS).color(p.muted)).truncate());
+        content.add(egui::Label::new(RichText::new(node.namespace).size(text::XS).color(dim(p.muted))).truncate());
     }
-    content.add(egui::Label::new(RichText::new(node.name).size(text::M).semibold().color(p.text)).truncate());
+    content.add(egui::Label::new(RichText::new(node.name).size(text::M).semibold().color(dim(p.text))).truncate());
     if !node.detail.is_empty() {
-        content.add(egui::Label::new(RichText::new(node.detail).size(text::XS).color(node.accent)).truncate());
+        content.add(egui::Label::new(RichText::new(node.detail).size(text::XS).color(accent)).truncate());
     }
     if node.clickable {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -826,6 +917,70 @@ mod tests {
     }
 
     #[test]
+    fn arrivals_pulse_the_landed_workload_and_leave_the_idle_one_dimmed() {
+        let chains = ["redirector", "landing-web"].map(|name| TrafficChain {
+            target: target("/"),
+            hops: vec![
+                hop("Istio Gateway", "gateway"),
+                hop("Istio VS", name),
+                hop("Service", name),
+                hop("Workload", name),
+            ],
+            ambiguous: true,
+        });
+        let (mut rows, index) = configured_rows(&chains);
+        let now = Instant::now();
+        let samples = VecDeque::from([Arc::new(TrafficSample {
+            at: now - Duration::from_millis((FLIGHT * 1000.0 + 200.0) as u64),
+            activity: BTreeMap::from([(
+                Some(target("/")),
+                HttpActivity {
+                    requests: 2,
+                    responses: 2,
+                    ..Default::default()
+                },
+            )]),
+        })]);
+        add_observations(&mut rows, &index, &samples, Some(&envoy::test_routes()), now);
+        let diagram = &diagrams(&rows)[0];
+        let (pulses, reached) = arrival_pulses(diagram, &rows);
+        let landed_path = &diagram.paths[1].1;
+        let idle_path = &diagram.paths[0].1;
+        let landed = landed_path.last().copied().unwrap();
+        let idle = idle_path.last().copied().unwrap();
+        assert_ne!(landed, idle);
+        assert!(pulses[&landed] - 0.2 / SPREAD < 1e-3);
+        // The whole traveled path stays lit, every node of the untouched branch dims.
+        for &node in landed_path {
+            assert!(reached.contains(&node));
+        }
+        for &node in &idle_path[2..] {
+            assert!(!reached.contains(&node));
+        }
+        // The shared endpoint and gateway stay lit: the landing-web traffic passes through them.
+        assert!(reached.contains(&idle_path[0]));
+        assert!(reached.contains(&idle_path[1]));
+        // Before the particles land there is still "reached" traffic, but no pulse yet.
+        let (mut rows, index) = configured_rows(&chains);
+        let samples = VecDeque::from([Arc::new(TrafficSample {
+            at: now,
+            activity: BTreeMap::from([(
+                Some(target("/")),
+                HttpActivity {
+                    requests: 2,
+                    responses: 2,
+                    ..Default::default()
+                },
+            )]),
+        })]);
+        add_observations(&mut rows, &index, &samples, Some(&envoy::test_routes()), now);
+        let diagram = &diagrams(&rows)[0];
+        assert!(arrival_pulses(diagram, &rows).0.is_empty());
+        assert!(!arrival_pulses(diagram, &rows).1.is_empty());
+    }
+
+
+    #[test]
     fn only_fresh_k6_samples_send_particles_and_only_along_shared_hops() {
         let chains = ["main", "other"].map(|name| TrafficChain {
             target: target("/items/:param"),
@@ -871,3 +1026,5 @@ mod tests {
         assert!(rows.iter().all(|r| r.requests == 0 && r.bursts.is_empty()));
     }
 }
+
+

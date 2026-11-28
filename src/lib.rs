@@ -13,6 +13,7 @@ pub mod loadtest;
 pub mod mcp;
 #[cfg(target_os = "macos")]
 pub mod reopen;
+pub mod security;
 pub mod settings;
 pub mod shell_env;
 pub mod task;

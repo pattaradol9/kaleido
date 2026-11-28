@@ -22,6 +22,7 @@ pub mod overview;
 pub mod palette;
 pub mod prefs;
 pub mod probes;
+pub mod security;
 pub mod service_map;
 pub mod terminal;
 pub mod titlebar;
@@ -345,6 +346,45 @@ pub fn chips<'a>(ui: &mut egui::Ui, items: impl IntoIterator<Item = &'a str>, co
             chip(ui, item, color);
         }
     });
+}
+
+/// A [`chip`] with a trailing × that removes its item on click. Unlike `chip`, the whole chip is
+/// one remove button — announced as "Remove …" — so a selected value and its dismissal stay
+/// together instead of pairing a chip with a separate close box.
+pub fn remove_chip(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
+    const MAX: usize = 64;
+    const CLOSE_ZONE: f32 = 16.0;
+    let long = text.chars().count() > MAX;
+    let short: String = if long {
+        format!("{}…", text.chars().take(MAX).collect::<String>())
+    } else {
+        text.to_string()
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(short, egui::FontId::proportional(12.0), color);
+    job.wrap.max_width = (ui.max_rect().width() - 40.0).max(40.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + egui::vec2(7.0 + CLOSE_ZONE + 6.0, 6.0), egui::Sense::click());
+    // One remove button, not a copy chip with a close box bolted on.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {text}")));
+    let fill = if response.hovered() {
+        color.gamma_multiply(0.28)
+    } else {
+        color.gamma_multiply(0.14)
+    };
+    ui.painter().rect(rect, radius::S, fill, Stroke::new(1.0, color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.min + egui::vec2(7.0, 3.0), galley, color);
+    Icon::Close.paint(
+        ui.painter(),
+        egui::pos2(rect.right() - 6.0 - CLOSE_ZONE / 2.0, rect.center().y),
+        glyph::SIZE_S,
+        color,
+    );
+    pointer(response)
+        .on_hover_text(if long { text.to_owned() } else { format!("Click to remove {text}") })
+        .clicked()
 }
 
 /// Section heading: small uppercase label over a hairline, as in VS Code's side panels.
@@ -1221,7 +1261,9 @@ fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Pale
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
     let galley = painter.layout_job(job);
     painter.galley(egui::pos2(left, mid - galley.size().y / 2.0), galley, p.text);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    // Announced by its label, so tests and screen readers can pick a menu row by name.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    pointer(response)
 }
 
 /// A single-choice select whose menu is as wide as the field, with roomy rows, a check on the

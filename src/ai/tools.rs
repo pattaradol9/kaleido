@@ -688,7 +688,7 @@ fn command_of(args: &Value) -> Result<Vec<String>> {
 /// Splits a command line into words the way a shell would: whitespace separates, single or
 /// double quotes group words, and a backslash outside quotes escapes the next character. No
 /// expansions — the words are passed to the pod as they are.
-fn shell_split(line: &str) -> Vec<String> {
+pub(crate) fn shell_split(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
