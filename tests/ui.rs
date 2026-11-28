@@ -426,18 +426,51 @@ fn bulk_delete_asks_first() {
 }
 
 #[test]
-fn columns_give_way_in_narrow_windows() {
+fn narrow_windows_scroll_the_columns_instead_of_hiding_them() {
     let mut h = harness(1920.0, 1080.0);
     go(&mut h, Page::Kind("Pod".into()));
     assert!(
         h.query_by_label_contains("Columns  +").is_none(),
-        "all columns fit at 1920"
+        "columns are never hidden to fit the window"
     );
-    h.set_size(egui::vec2(1024.0, 640.0));
+    h.set_size(egui::vec2(640.0, 400.0));
     settle(&mut h);
     assert!(
-        h.query_by_label_contains("Columns  +").is_some(),
-        "some columns hide at 1024"
+        h.query_by_label_contains("Columns  +").is_none(),
+        "columns are never hidden to fit the window"
+    );
+    // The table is wider than the card now: the rightmost header lies past the window's edge,
+    // reached with the card's horizontal scroll bar.
+    let status = h
+        .query_by_label_contains("STATUS")
+        .expect("the last column is still laid out");
+    assert!(
+        status.rect().right() > 640.0,
+        "the table overflows instead of hiding columns: {:?}",
+        status.rect()
+    );
+    // Wheeling sideways over the rows carries every column along together.
+    h.event(egui::Event::PointerMoved(egui::pos2(320.0, 300.0)));
+    h.step();
+    let before = h
+        .query_by_label_contains("NAMESPACE")
+        .expect("the namespace header")
+        .rect();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::Vec2::new(-60.0, 0.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.step();
+    let after = h
+        .query_by_label_contains("NAMESPACE")
+        .expect("the namespace header")
+        .rect();
+    assert!(
+        after.right() < before.right() - 20.0,
+        "the columns move together with the scroll: {before:?} -> {after:?}"
     );
 }
 
@@ -1701,38 +1734,65 @@ fn drag_from_to(h: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2) {
 }
 
 #[test]
-fn a_column_border_follows_the_pointer_and_the_rest_stay_put() {
+fn a_column_border_follows_the_pointer_and_carries_the_columns_beyond_it() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Deployment.apps".into()));
-    let before = column_borders(&mut h);
+    let initial = column_borders(&mut h);
     assert!(
-        before.len() >= 4,
-        "expected a border between neighbouring columns, got {before:?}"
+        initial.len() >= 4,
+        "expected a border between neighbouring columns, got {initial:?}"
     );
-    // The border between two fixed columns (Pods | Replicas here).
+    // The border between two flexible columns (Name | Namespace here).
     let k = 1;
-    for dx in [-20.0, 30.0] {
-        let before = column_borders(&mut h);
-        drag_from_to(
-            &mut h,
-            egui::pos2(before[k], HEADER_Y),
-            egui::pos2(before[k] + dx, HEADER_Y),
-        );
-        let after = column_borders(&mut h);
-        assert_eq!(after.len(), before.len());
+    // Dragged a little, the column keeps the width it was given while the stretchy ones give way,
+    // so the border lands where it started and the table spans the card again.
+    drag_from_to(
+        &mut h,
+        egui::pos2(initial[k], HEADER_Y),
+        egui::pos2(initial[k] - 20.0, HEADER_Y),
+    );
+    let after = column_borders(&mut h);
+    assert_eq!(after.len(), initial.len());
+    let width = |b: &[f32]| b[1] - b[0];
+    assert!(
+        (width(&after) - (width(&initial) - 20.0)).abs() <= 3.0,
+        "the column keeps the width it was dragged to: {initial:?} -> {after:?}"
+    );
+    assert!(
+        (after[k] - initial[k]).abs() <= 3.0,
+        "the stretchy columns give way so the table spans the card: {initial:?} -> {after:?}"
+    );
+    // Dragged far beyond what the stretchy columns can give, the table overflows — and there,
+    // with nothing left to give, the border carries every column beyond it bodily.
+    let now = column_borders(&mut h);
+    drag_from_to(
+        &mut h,
+        egui::pos2(now[0], HEADER_Y),
+        egui::pos2(now[0] + 400.0, HEADER_Y),
+    );
+    let overflowed = column_borders(&mut h);
+    let far_before = h.query_by_label_contains("AGE").expect("the last header").rect();
+    drag_from_to(
+        &mut h,
+        egui::pos2(overflowed[0], HEADER_Y),
+        egui::pos2(overflowed[0] + 40.0, HEADER_Y),
+    );
+    let carried = column_borders(&mut h);
+    let far_after = h.query_by_label_contains("AGE").expect("the last header").rect();
+    assert!(
+        far_before.right() > 1392.0,
+        "the table overflows the card: {far_before:?}"
+    );
+    for (i, (b, a)) in overflowed.iter().zip(&carried).enumerate() {
         assert!(
-            (after[k] - (before[k] + dx)).abs() <= 2.0,
-            "the border should follow: {before:?} -> {after:?}"
+            (a - (b + 40.0)).abs() <= 2.0,
+            "border {i} follows the drag: {overflowed:?} -> {carried:?}"
         );
-        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
-            if i != k {
-                assert!(
-                    (a - b).abs() <= 2.0,
-                    "border {i} must not move: {before:?} -> {after:?}"
-                );
-            }
-        }
     }
+    assert!(
+        (far_after.right() - far_before.right() - 40.0).abs() <= 2.0,
+        "the far end of the table is carried too: {far_before:?} -> {far_after:?}"
+    );
 }
 
 #[test]
@@ -1769,25 +1829,78 @@ fn column_borders_can_only_be_grabbed_in_the_header() {
 }
 
 #[test]
-fn dragging_a_border_to_the_extreme_stops_at_the_neighbours_least_width() {
+fn dragging_a_border_to_the_extreme_never_collapses_the_columns() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Deployment.apps".into()));
-    let before = column_borders(&mut h);
     let k = 1;
-    for dx in [4000.0, -4000.0] {
-        let now = column_borders(&mut h);
-        drag_from_to(
-            &mut h,
-            egui::pos2(now[k], HEADER_Y),
-            egui::pos2((now[k] + dx).clamp(1.0, 1430.0), HEADER_Y),
-        );
-        let after = column_borders(&mut h);
-        assert_eq!(after.len(), before.len(), "no border may be lost: {after:?}");
-        assert!(
-            after.windows(2).all(|w| w[1] - w[0] > 12.0),
-            "columns must not collapse: {after:?}"
-        );
-    }
+    // Dragged far left the column stops at its least readable width; nothing collapses.
+    let before = column_borders(&mut h);
+    drag_from_to(
+        &mut h,
+        egui::pos2(before[k], HEADER_Y),
+        egui::pos2((before[k] - 4000.0).max(1.0), HEADER_Y),
+    );
+    let after = column_borders(&mut h);
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "no border may be lost: {before:?} -> {after:?}"
+    );
+    assert!(
+        after.windows(2).all(|w| w[1] - w[0] > 12.0),
+        "columns must not collapse: {before:?} -> {after:?}"
+    );
+    // Dragged far right the columns beyond the border are carried past the card's edge, where the
+    // card's horizontal scroll bar takes over.
+    let now = column_borders(&mut h);
+    drag_from_to(
+        &mut h,
+        egui::pos2(now[k], HEADER_Y),
+        egui::pos2((now[k] + 4000.0).min(1430.0), HEADER_Y),
+    );
+    let after = column_borders(&mut h);
+    assert!(
+        after.len() < now.len(),
+        "the columns beyond the border were carried past the card's edge: {now:?} -> {after:?}"
+    );
+    assert!(
+        (after[0] - now[0]).abs() <= 2.0,
+        "the columns before the border stay put: {now:?} -> {after:?}"
+    );
+    assert!(
+        after.windows(2).all(|w| w[1] - w[0] > 12.0),
+        "columns must not collapse: {after:?}"
+    );
+}
+
+#[test]
+fn a_fresh_table_spans_the_card_so_the_actions_stay_on_screen() {
+    // The Pods table at this size cannot keep every column at its default width. The defaults
+    // give way instead, down to their least readable widths, so the whole table — the actions
+    // column past STATUS included — fits the card and nothing needs the scroll bar.
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    let status = h.query_by_label_contains("STATUS").expect("the status header");
+    assert!(
+        status.rect().right() < 1392.0,
+        "the actions column past STATUS is off screen: {:?}",
+        status.rect()
+    );
+    // Drag a column far wider than the card and the table overflows instead: the width the user
+    // asked for is kept, and the card's scroll bar takes over.
+    let borders = column_borders(&mut h);
+    let k = 2; // The border left of the Containers column.
+    drag_from_to(
+        &mut h,
+        egui::pos2(borders[k], HEADER_Y),
+        egui::pos2(borders[k] + 400.0, HEADER_Y),
+    );
+    let status = h.query_by_label_contains("STATUS").expect("the status header");
+    assert!(
+        status.rect().right() > 1392.0,
+        "a table the user widened overflows the card: {:?}",
+        status.rect()
+    );
 }
 
 #[test]
@@ -1801,9 +1914,15 @@ fn a_double_click_on_a_border_restores_the_default_widths() {
         egui::pos2(original[1] - 25.0, HEADER_Y),
     );
     let moved = column_borders(&mut h);
+    // The column keeps the width it was dragged to, and Name stretches to keep the table spanning
+    // the card, so the border itself lands close to where it began.
     assert!(
-        (moved[1] - original[1] + 25.0).abs() <= 2.0,
-        "{original:?} -> {moved:?}"
+        (moved[1] - moved[0]) <= (original[1] - original[0]) - 22.0,
+        "the column keeps its dragged width: {original:?} -> {moved:?}"
+    );
+    assert!(
+        moved[0] >= original[0],
+        "Name gives way: {original:?} -> {moved:?}"
     );
     let at = egui::pos2(moved[1], HEADER_Y);
     h.event(egui::Event::PointerMoved(at));

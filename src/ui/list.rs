@@ -41,6 +41,8 @@ pub struct Row {
 pub struct RowCache {
     key: CacheKey,
     pub titles: Vec<String>,
+    /// The titles upper-cased once at build, for the header row and its width measurements.
+    pub headers: Vec<String>,
     pub widths: Vec<f32>,
     /// Columns whose values are all numbers; they are right-aligned.
     pub numeric: Vec<bool>,
@@ -115,6 +117,7 @@ fn build(conn: &Connection, key: &str, view: &ClusterView, sort: (usize, bool), 
     RowCache {
         key: cache_key,
         titles: cols.iter().map(|c| c.title.clone()).collect(),
+        headers: cols.iter().map(|c| c.title.to_uppercase()).collect(),
         widths: cols.iter().map(|c| c.width).collect(),
         numeric,
         rows,
@@ -169,11 +172,6 @@ pub fn show(
         (snap.revision, snap.state.clone())
     };
 
-    let default_sort = {
-        let info = conn.resource(key);
-        let cols = columns::columns_for(key, info.is_some_and(|i| i.namespaced), None);
-        columns::default_sort(key, &cols)
-    };
     let list = view.lists.entry(key.to_string()).or_default();
     // Checked rows whose objects are gone (deleted, here or elsewhere) are let go, so the bulk
     // actions never count or act on what no longer exists.
@@ -181,10 +179,20 @@ pub fn show(
         let snap = store.read();
         list.checked.retain(|id| snap.items.contains_key(id));
     }
-    // Name sorts ascending by default; other default columns keep their own direction.
-    let sort = list.sort.unwrap_or(match default_sort {
-        (0, _) => (0, true),
-        other => other,
+    // Name sorts ascending by default; other default columns keep their own direction. Only Events
+    // sort by anything else, and they alone need their columns built to answer — the other kinds
+    // pay nothing, and a kind the user has sorted pays nothing at all.
+    let sort = list.sort.unwrap_or_else(|| {
+        if key == "Event" {
+            let info = conn.resource(key);
+            let cols = columns::columns_for(key, info.is_some_and(|i| i.namespaced), None);
+            match columns::default_sort(key, &cols) {
+                (0, _) => (0, true),
+                other => other,
+            }
+        } else {
+            (0, true)
+        }
     });
     let cache_key = CacheKey {
         kind: key.to_string(),
@@ -208,39 +216,16 @@ pub fn show(
     let list = view.lists.get_mut(key).unwrap();
     let cache = list.cache.as_ref().unwrap();
     let hidden = list.hidden.get_or_insert_with(|| default_hidden(key));
-    // Name (column 0) always shows; it stretches to fill the width the other columns leave.
-    let mut visible: Vec<usize> = (0..cache.titles.len())
+    // Name (column 0) always shows, and stretches to fill the width the other columns leave —
+    // until a drag fixes it at the width it had, like every other column.
+    let visible: Vec<usize> = (0..cache.titles.len())
         .filter(|&i| i == 0 || !hidden.contains(&cache.titles[i]))
         .collect();
-    // Columns that don't fit the window are left out, least useful first, rather than pushing
-    // Status and Age off the right edge.
     // Widths the user dragged columns to, by title. They are kept with the app's other state, so
-    // they survive a restart.
+    // they survive a restart. Only a column a border was dragged across holds a width of its own;
+    // the rest stretch and give way, so the table always tries to span the card again.
     let widths_id = egui::Id::new(("kaleido-column-widths", key));
     let mut user: BTreeMap<String, f32> = ui.data_mut(|d| d.get_persisted(widths_id)).unwrap_or_default();
-    // One gap between each pair of the check, Name, the other columns and the actions column.
-    let fixed = CHECK_WIDTH + MORE_WIDTH + NAME_MIN + 3.0 * space::S;
-    let width_of = |cols: &[usize]| {
-        fixed
-            + cols
-                .iter()
-                .skip(1)
-                .map(|&i| {
-                    let least = flex_min(&cache.titles[i], cache.widths[i]);
-                    user.get(&cache.titles[i]).copied().unwrap_or(least) + space::S
-                })
-                .sum::<f32>()
-    };
-    // What the table gets: the card's own padding and border come off the width.
-    let room = ui.available_width() - 2.0 * space::S - 2.0;
-    let mut squeezed = 0;
-    while width_of(&visible) > room {
-        let Some(drop) = least_useful(&visible, &cache.titles) else {
-            break;
-        };
-        visible.retain(|&i| i != drop);
-        squeezed += 1;
-    }
 
     if let Some((title, message)) = access_message(
         &state,
@@ -377,18 +362,7 @@ pub fn show(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if squeezed > 0 {
-                format!("Columns  +{squeezed}")
-            } else {
-                "Columns".to_string()
-            };
-            let mut columns = ui.add(super::Button::new(label, p).icon(super::Icon::Lines));
-            if squeezed > 0 {
-                columns = columns.on_hover_text(format!(
-                    "{squeezed} column{} hidden to fit the window",
-                    if squeezed == 1 { "" } else { "s" }
-                ));
-            }
+            let columns = ui.add(super::Button::new("Columns", p).icon(super::Icon::Lines));
             egui::Popup::menu(&columns)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
@@ -496,18 +470,22 @@ pub fn show(
             let mut edges: Vec<(usize, f32)> = Vec::new();
             let mut col_widths: Vec<(usize, f32)> = Vec::new();
             let header_mins: Vec<f32> = (0..cache.titles.len())
-                .map(|i| header_min(ui, &cache.titles[i]))
+                .map(|i| header_min(ui, &cache.headers[i]))
                 .collect();
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // The table always spans the card. Name, Namespace and the long free-text columns
-                    // (event messages) share the room the other columns leave, in proportion to their
-                    // weights, and are recomputed every frame so a resized window never leaves a gap.
-                    // The other columns keep the width they are given or dragged to.
+                    // The table spans the card, and only overflows into the card's scroll bar when
+                    // even its columns' least readable widths cannot fit. Name, Namespace and the
+                    // long free-text columns (event messages) share what is left, in proportion to
+                    // their weights, recomputed every frame so a resized window never leaves a gap;
+                    // the other columns give width back when the card runs short, and keep the
+                    // width the user dragged them to.
                     let flexible = |i: usize| i == 0 || flex_weight(&cache.titles[i], cache.widths[i]).is_some();
-                    // Name, and any flexible column the user has not sized, share what the others leave.
-                    let free = |i: usize| i == 0 || (flexible(i) && !user.contains_key(&cache.titles[i]));
+                    // A column the user has dragged holds a width of its own. Name, and any
+                    // flexible column the user has not sized, share what the others leave.
+                    let set = |i: usize| user.contains_key(&cache.titles[i]);
+                    let free = |i: usize| flexible(i) && !set(i);
                     let least = |i: usize| col_least(i, cache, &header_mins);
                     let fixed_width = |i: usize| {
                         user.get(&cache.titles[i])
@@ -529,31 +507,78 @@ pub fn show(
                             flex_min(&cache.titles[i], cache.widths[i])
                         }
                     };
-                    let others: f32 = visible
-                        .iter()
-                        .filter(|&&i| !free(i))
-                        .map(|&i| fixed_width(i) + space::S)
-                        .sum();
-                    let free_cols: Vec<usize> = visible.iter().copied().filter(|&i| free(i)).collect();
                     // A point narrower than the scroll area, or the table fills it exactly and the
                     // rounding of the area's edge to whole pixels makes a scroll bar appear.
                     ui.set_max_width(ui.available_width() - 1.0);
-                    let room = ui.available_width()
-                        - CHECK_WIDTH
-                        - MORE_WIDTH
-                        - others
-                        - 2.0 * space::S
-                        - free_cols.len() as f32 * space::S;
-                    let total_weight: f32 = free_cols.iter().map(|&i| weight(i)).sum();
+                    // The room the columns share, once the check box, the actions column and the
+                    // gaps around them have had theirs.
+                    let card = ui.available_width() - CHECK_WIDTH - MORE_WIDTH - 2.0 * space::S;
+                    // The table is laid out from the left, leftmost column first. Name, then
+                    // Namespace, then the long free-text columns claim what is left once the other
+                    // columns have reserved their least readable widths, each in proportion to its
+                    // weight; the columns at their defaults give up exactly as much of their slack
+                    // above that least width as was claimed, so none is squeezed further than it
+                    // must be and the table still ends flush with the card's right edge. Only when
+                    // even the least widths cannot fit does the table overflow into the card's
+                    // scroll bar.
+                    let loose: Vec<usize> = visible.iter().copied().filter(|&i| !free(i) && !set(i)).collect();
+                    let free_cols: Vec<usize> = visible.iter().copied().filter(|&i| free(i)).collect();
+                    let set_sum: f32 = visible
+                        .iter()
+                        .filter(|&&i| set(i))
+                        .map(|&i| fixed_width(i) + space::S)
+                        .sum();
+                    let default_sum: f32 = loose.iter().map(|&i| cache.widths[i] + space::S).sum();
+                    let loose_least: f32 = loose.iter().map(|&i| least(i) + space::S).sum();
+                    let reserve = default_sum.max(loose_least);
+                    let free_room = (card - set_sum - reserve - free_cols.len() as f32 * space::S).max(0.0);
+                    // Shared out by weight, but a column never takes less than its minimum: what
+                    // one leaves on the table is shared among the rest again.
+                    let mut widths_of_free: BTreeMap<usize, f32> = BTreeMap::new();
+                    let mut pool = free_room;
+                    let mut waiting: Vec<usize> = free_cols.clone();
+                    while !waiting.is_empty() {
+                        let weight_left: f32 = waiting.iter().map(|&i| weight(i)).sum();
+                        let under: Vec<usize> = waiting
+                            .iter()
+                            .copied()
+                            .filter(|&i| pool * weight(i) / weight_left < min_of(i))
+                            .collect();
+                        if under.is_empty() {
+                            for &i in &waiting {
+                                widths_of_free.insert(i, (pool * weight(i) / weight_left).floor());
+                            }
+                            break;
+                        }
+                        for i in under {
+                            widths_of_free.insert(i, min_of(i).floor());
+                            pool -= min_of(i);
+                        }
+                        pool = pool.max(0.0);
+                        waiting.retain(|&i| !widths_of_free.contains_key(&i));
+                    }
+                    let free_used: f32 = free_cols.iter().map(|&i| widths_of_free[&i] + space::S).sum();
+                    let leftover = card - set_sum - free_used;
+                    let slack = (default_sum - loose_least).max(0.0);
+                    let cut = (default_sum - leftover).max(0.0).min(slack);
+                    let give = |i: usize| {
+                        if slack > 0.0 {
+                            (cache.widths[i] - least(i)) * (cut / slack)
+                        } else {
+                            0.0
+                        }
+                    };
                     // Every column's width this frame, in the order shown. The handles between
                     // columns start their drags from these.
                     col_widths = visible
                         .iter()
                         .map(|&i| {
                             let width = if free(i) {
-                                (room * weight(i) / total_weight).max(min_of(i)).floor()
-                            } else {
+                                widths_of_free[&i]
+                            } else if set(i) {
                                 fixed_width(i)
+                            } else {
+                                (cache.widths[i] - give(i)).floor()
                             };
                             (i, width)
                         })
@@ -587,7 +612,6 @@ pub fn show(
                                 }
                             });
                             for &i in &visible {
-                                let title = &cache.titles[i];
                                 header.col(|ui| {
                                     edges.retain(|e| e.0 != i);
                                     edges.push((i, ui.max_rect().right() + ui.spacing().item_spacing.x / 2.0));
@@ -596,7 +620,7 @@ pub fn show(
                                         (false, _) => "",
                                         (true, _) => "      ",
                                     };
-                                    let text = RichText::new(format!("{}{arrow}", title.to_uppercase()))
+                                    let text = RichText::new(format!("{}{arrow}", cache.headers[i]))
                                         .semibold()
                                         .size(super::text::XS)
                                         .extra_letter_spacing(super::text::CAPTION_SPACING)
@@ -673,8 +697,11 @@ pub fn show(
                         });
                 });
             // The border between two neighbouring columns: drag it to move it, double-click to give
-            // both columns their default widths back. Moving it hands width from one column to the
-            // other, so the border stays under the pointer and the table keeps its width.
+            // both columns their default widths back. While it is held down it carries every column
+            // to its right bodily — the column left of it takes the width — so the border stays
+            // under the pointer and the table grows or shrinks, scrolling when it no longer fits
+            // the card. Let go, and only the column the border moves keeps its new width; the rest
+            // stretch and give way until the table spans the card again.
             let mut changed = false;
             if reset_widths {
                 changed = !user.is_empty();
@@ -702,18 +729,41 @@ pub fn show(
                 if response.drag_started()
                     && let Some(pointer) = ui.input(|i| i.pointer.press_origin().map(|p| p.x))
                 {
+                    // While the border is held down every column keeps the width it had when the
+                    // drag began: the border carries the columns to its right bodily, instead of
+                    // handing width from one neighbour to the other, and the table grows or
+                    // shrinks with the drag, scrolling when it no longer fits the card. The widths
+                    // the user had set before the drag go with it, because only the column the
+                    // border moves keeps a width of its own once the drag ends — the rest go back
+                    // to stretching and giving way, so a drag never pins the whole table down.
+                    let before = user.clone();
+                    for &(i, w) in &col_widths {
+                        user.insert(cache.titles[i].clone(), w.round());
+                    }
                     let start = ColumnDrag {
                         pointer,
                         left: width_of(a),
-                        right: width_of(b),
+                        before,
                     };
                     ui.data_mut(|d| d.insert_temp(drag_id, start));
                 }
                 if response.dragged()
                     && let (Some(pointer), Some(start)) = (pointer_x, ui.data(|d| d.get_temp::<ColumnDrag>(drag_id)))
                 {
-                    drag_columns(&mut user, cache, &header_mins, (a, b), start, pointer - start.pointer);
+                    drag_columns(&mut user, cache, &header_mins, a, &start, pointer - start.pointer);
                     changed = true;
+                }
+                if response.drag_stopped()
+                    && let Some(start) = ui.data(|d| d.get_temp::<ColumnDrag>(drag_id))
+                {
+                    let dropped = user.get(&cache.titles[a]).copied().unwrap_or(start.left);
+                    user = start.before;
+                    // A border that never moved leaves no width behind.
+                    if (dropped - start.left).abs() > 0.5 {
+                        user.insert(cache.titles[a].clone(), dropped);
+                    }
+                    changed = true;
+                    ui.data_mut(|d| d.remove::<ColumnDrag>(drag_id));
                 }
                 if response.double_clicked() {
                     changed |= user.remove(&cache.titles[a]).is_some();
@@ -818,23 +868,23 @@ const MIN_COLUMN: f32 = 40.0;
 /// How far either side of a column border the pointer grabs its handle.
 const HANDLE_GRAB: f32 = 5.0;
 
-/// Where a drag of a border between two columns started: the pointer, and the two widths.
-#[derive(Clone, Copy)]
+/// Where a drag of a column border started: the pointer, the width of the column left of the
+/// border, and the widths the user had set before it began.
+#[derive(Clone)]
 struct ColumnDrag {
     pointer: f32,
     left: f32,
-    right: f32,
+    before: BTreeMap<String, f32>,
 }
 
-/// The width a column's title needs to show whole.
-fn header_min(ui: &egui::Ui, title: &str) -> f32 {
-    let text = title.to_uppercase();
+/// The width a column's header needs to show whole. `header` is the title, upper-cased.
+fn header_min(ui: &egui::Ui, header: &str) -> f32 {
     let galley = ui.painter().layout_no_wrap(
-        text.clone(),
+        header.to_owned(),
         egui::FontId::new(super::text::XS, crate::theme::semibold()),
         egui::Color32::WHITE,
     );
-    (galley.size().x + super::text::CAPTION_SPACING * text.chars().count() as f32 + 2.0 * space::M).max(MIN_COLUMN)
+    (galley.size().x + super::text::CAPTION_SPACING * header.chars().count() as f32 + 2.0 * space::M).max(MIN_COLUMN)
 }
 
 /// The narrowest the user can drag column `i` to: its title stays readable, but a column that is
@@ -849,36 +899,26 @@ fn col_least(i: usize, cache: &RowCache, header_mins: &[f32]) -> f32 {
     }
 }
 
-/// Moves the border between columns `a` and `b` by `dx` from where the drag started. The width one
-/// gains the other loses. Name is the column that always takes up the slack, so when it is `a` only
-/// `b` is set.
+/// Moves the border left of column `a`'s right neighbour by `dx` from where the drag started: `a`
+/// takes the width, and every column to its right keeps its own, so they all shift with the border
+/// and the table's width changes with the drag. The columns were all fixed when the drag began, so
+/// nothing is resized behind the user's back; `a` only stops at its least readable width.
 fn drag_columns(
     user: &mut BTreeMap<String, f32>,
     cache: &RowCache,
     header_mins: &[f32],
-    (a, b): (usize, usize),
-    start: ColumnDrag,
+    a: usize,
+    start: &ColumnDrag,
     dx: f32,
 ) {
-    let (least_a, least_b) = (col_least(a, cache, header_mins), col_least(b, cache, header_mins));
-    if a == 0 {
-        let dx = dx.max(least_a - start.left).min(start.right - least_b);
-        user.insert(cache.titles[b].clone(), (start.right - dx).round());
-    } else {
-        let total = start.left + start.right;
-        let left = (start.left + dx).max(least_a).min(total - least_b).round();
-        user.insert(cache.titles[a].clone(), left);
-        user.insert(cache.titles[b].clone(), total - left);
-    }
+    let left = (start.left + dx).max(col_least(a, cache, header_mins)).round();
+    user.insert(cache.titles[a].clone(), left);
 }
 
 const CHECK_WIDTH: f32 = 32.0;
 /// Wide enough to keep the actions button clear of the floating scroll bar.
 const MORE_WIDTH: f32 = 44.0;
 const NAME_MIN: f32 = 180.0;
-
-/// Columns that always stay when the window is too narrow for all of them.
-const KEEP: &[&str] = &["Namespace", "Status", "Ready", "Age", "Last Seen"];
 
 /// Columns at least this wide by default (long free text such as event messages) share the
 /// leftover width with Name instead of having a fixed width.
@@ -908,30 +948,6 @@ fn flex_min(title: &str, default: f32) -> f32 {
     } else {
         flex_width(default).unwrap_or(default)
     }
-}
-/// Columns to leave out first when the window is too narrow, most expendable first.
-const EXPENDABLE: &[&str] = &[
-    "QoS",
-    "Controlled By",
-    "Node",
-    "Selector",
-    "Containers",
-    "Restarts",
-    "Memory",
-    "CPU",
-    "Conditions",
-    "Labels",
-];
-
-/// The visible column to give up first: a known expendable one, else the rightmost that isn't
-/// Name or one of [`KEEP`].
-fn least_useful(visible: &[usize], titles: &[String]) -> Option<usize> {
-    let droppable = |i: &&usize| **i != 0 && !KEEP.contains(&titles[**i].as_str());
-    EXPENDABLE
-        .iter()
-        .find_map(|t| visible.iter().filter(droppable).find(|&&i| titles[i] == *t))
-        .or_else(|| visible.iter().rfind(droppable))
-        .copied()
 }
 
 /// One table cell: status pills, condition tags, right-aligned numbers, or plain text.
@@ -998,8 +1014,11 @@ fn containers_boxes(ui: &mut egui::Ui, cell: &Cell, p: &Palette) {
             ui.painter()
                 .rect_filled(egui::Rect::from_min_size(min, egui::vec2(BOX, BOX)), 2.0, color);
         }
-        let list: Vec<String> = cell.marks.iter().map(|m| format!("{}: {}", m.name, m.state)).collect();
-        response.on_hover_text(format!("{} ready\n{}", cell.text, list.join("\n")));
+        // The tooltip is built only while hovered: the rows off the pointer format nothing.
+        if response.hovered() {
+            let list: Vec<String> = cell.marks.iter().map(|m| format!("{}: {}", m.name, m.state)).collect();
+            response.on_hover_text(format!("{} ready\n{}", cell.text, list.join("\n")));
+        }
     });
 }
 

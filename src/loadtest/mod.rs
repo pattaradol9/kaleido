@@ -5,6 +5,7 @@
 
 pub mod analyze;
 pub(crate) mod envoy;
+pub mod fixer;
 pub mod k6;
 pub mod k6install;
 pub mod library;
@@ -13,8 +14,10 @@ pub mod record;
 pub mod report;
 pub mod run;
 pub mod scaling;
+pub mod session;
 pub mod stats;
 mod targets;
+pub mod verify;
 
 /// Whether a variable of this name is likely to hold a secret: it is typed into a masked field and
 /// its value is never written to disk.

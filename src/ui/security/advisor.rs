@@ -6,13 +6,13 @@ use std::collections::BTreeSet;
 
 use eframe::egui::{self, Align, Layout, RichText, Stroke};
 
-use super::{severity_color, SecurityState};
+use super::{SecurityState, severity_color};
 use crate::app::{Action, ObjRef, Op};
 use crate::k8s::conn::Connection;
-use crate::security::{self, advisor as engine, Category, Finding, ScanReport, Severity};
+use crate::security::{Category, Finding, ScanReport, Severity, advisor as engine};
 use crate::theme::Palette;
 use crate::ui as kit;
-use crate::ui::{radius, size, space, text, Button, Icon};
+use crate::ui::{Button, Icon, radius, size, space, text};
 
 /// Height of one row in the Affected list: roomy enough to hit squarely.
 const TARGET_ROW: f32 = 26.0;
@@ -180,30 +180,28 @@ fn group_card(
                 }
                 kit::tag(ui, findings[0].category.title(), p.muted, p);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
-                if kit::icon_button(ui, chevron, if open { "Collapse" } else { "Expand" }, p).clicked() {
-                    toggle(state);
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "{} target{}",
-                        findings.len(),
-                        if findings.len() == 1 { "" } else { "s" }
-                    ))
-                    .size(text::S)
-                    .color(p.muted),
-                );
-                // The fix sits left of its target count, so the action reads with what it acts on.
-                if engine::is_fixable(check)
-                    && ui
-                        .add(Button::new("Fix all", p).icon(Icon::Wrench))
-                        .on_hover_text(
-                            "Build a patch for every affected object and apply it after you confirm",
-                        )
-                        .clicked()
-                {
-                    fix_all(conn, check, findings, actions);
-                }
+                    let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+                    if kit::icon_button(ui, chevron, if open { "Collapse" } else { "Expand" }, p).clicked() {
+                        toggle(state);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} target{}",
+                            findings.len(),
+                            if findings.len() == 1 { "" } else { "s" }
+                        ))
+                        .size(text::S)
+                        .color(p.muted),
+                    );
+                    // The fix sits left of its target count, so the action reads with what it acts on.
+                    if engine::is_fixable(check)
+                        && ui
+                            .add(Button::new("Fix all", p).icon(Icon::Wrench))
+                            .on_hover_text("Build a patch for every affected object and apply it after you confirm")
+                            .clicked()
+                    {
+                        fix_all(conn, check, findings, actions);
+                    }
                 });
             },
         );
@@ -250,10 +248,7 @@ fn target_row(
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), TARGET_ROW),
-        egui::Sense::click(),
-    );
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TARGET_ROW), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &finding.target));
     let painter = ui.painter();
     if response.hovered() {
@@ -270,10 +265,18 @@ fn target_row(
         egui::text::LayoutJob::simple_singleline(finding.target.clone(), egui::FontId::monospace(text::S), p.text);
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 2.0 * space::M).max(40.0));
     let galley = painter.layout_job(job);
-    painter.galley(egui::pos2(rect.left() + space::M, rect.center().y - galley.size().y / 2.0), galley, p.text);
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{}\n\nClick to open in the details drawer", finding.target));
+    painter.galley(
+        egui::pos2(rect.left() + space::M, rect.center().y - galley.size().y / 2.0),
+        galley,
+        p.text,
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // The tooltip is built only while hovered: the targets off the pointer format nothing.
+    let response = if response.hovered() {
+        response.on_hover_text(format!("{}\n\nClick to open in the details drawer", finding.target))
+    } else {
+        response
+    };
     if response.clicked()
         && let Some(obj) = target_ref(conn, &finding.target)
     {
@@ -337,7 +340,9 @@ fn fix_all(conn: &Connection, check: &'static str, findings: &[Finding], actions
     let mut patches: Vec<(ObjRef, serde_json::Value)> = Vec::new();
     let mut warning = String::new();
     for (objref, containers) in &per_object {
-        let Some(obj) = conn.store(&objref.key).and_then(|s| s.get(&objref.namespace, &objref.name))
+        let Some(obj) = conn
+            .store(&objref.key)
+            .and_then(|s| s.get(&objref.namespace, &objref.name))
         else {
             continue;
         };
