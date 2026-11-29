@@ -417,6 +417,19 @@ fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
                 changed
             },
         );
+        changed |= setting(
+            ui,
+            p,
+            "CJK font fallback",
+            "Renders Chinese, Japanese and Korean text; holds 15-20 MB of memory the whole run",
+            |ui| {
+                let changed = super::checkbox(ui, &mut app.settings.cjk_fallback, "", p).changed();
+                if changed {
+                    theme::install_selected_fonts(ui.ctx(), &app.settings);
+                }
+                changed
+            },
+        );
     });
     super::caption(ui, "Theme", p);
     ui.add_space(space::S);

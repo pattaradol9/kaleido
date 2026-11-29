@@ -540,7 +540,9 @@ fn header(
                     }
                 });
             });
-            ui.add_space(space::XS);
+            // The kind badge is a caption above the name, so it keeps the same small gap a section
+            // caption has to its content, and the name keeps air below it before the meta line.
+            ui.add_space(space::S);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XXS;
                 let room = (ui.available_width() - 34.0).max(60.0);
@@ -554,6 +556,7 @@ fn header(
                 }
             });
             let Some(obj) = obj else { return };
+            ui.add_space(space::XS);
             ui.horizontal_wrapped(|ui| {
                 let mut meta = Vec::new();
                 if !target.namespace.is_empty() {
@@ -771,7 +774,7 @@ fn summary_card(ui: &mut egui::Ui, figures: Vec<Stat>, facts: Vec<Stat>, p: &Pal
         .fill(p.tint(p.text, p.panel, 0.03))
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(super::radius::L)
-        .inner_margin(super::margin_xy(space::L, space::M))
+        .inner_margin(super::margin(space::L))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             figures_row(ui, &figures, p, actions);
@@ -823,19 +826,19 @@ fn facts_grid(ui: &mut egui::Ui, items: &[Stat], p: &Palette, actions: &mut Vec<
             let cell = (ui.available_width() - space::M * (row.len() - 1) as f32) / row.len() as f32;
             ui.horizontal_top(|ui| {
                 for stat in row {
-                    ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(cell);
-                        ui.spacing_mut().item_spacing.y = space::XXS;
-                        super::caption(ui, stat.label, p);
-                        stat_value(
-                            ui,
-                            stat,
-                            RichText::new(stat.value_or_dash()).size(super::text::M),
-                            true,
-                            p,
-                            actions,
-                        );
-                    });
+                ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(cell);
+                    ui.spacing_mut().item_spacing.y = space::XS;
+                    super::caption(ui, stat.label, p);
+                    stat_value(
+                        ui,
+                        stat,
+                        RichText::new(stat.value_or_dash()).size(super::text::M),
+                        true,
+                        p,
+                        actions,
+                    );
+                });
                 }
             });
         }
@@ -1388,11 +1391,11 @@ fn resource_row(ui: &mut egui::Ui, row: &Resource, p: &Palette) {
             ui.label(RichText::new((row.fmt)(row.used)).medium().color(color));
         });
     });
-    ui.add_space(space::XXS);
+    ui.add_space(space::XS);
     super::bar(ui, fraction, color, p);
     if !row.detail.is_empty() {
-        ui.add_space(space::XXS);
-        ui.label(RichText::new(&row.detail).size(super::text::XS).color(p.muted));
+        ui.add_space(space::XS);
+        ui.label(RichText::new(&row.detail).size(super::text::S).color(p.muted));
     }
 }
 
@@ -1464,7 +1467,7 @@ fn container(
             egui::Frame::new()
                 .fill(p.tint(p.text, p.card, 0.04))
                 .corner_radius(super::radius::S)
-                .inner_margin(super::margin_xy(space::S, space::XS))
+                .inner_margin(super::margin_xy(space::S, space::S))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let r = ui

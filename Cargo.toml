@@ -71,6 +71,9 @@ toml_edit = "0.25"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 # The font parser egui itself uses (through epaint), to check a system font before handing it over.
 skrifa = "0.44"
+# glibc malloc keeps freed heap pages, so the RSS sits at the high-water mark after a peak;
+# mimalloc returns them to the OS, which the watch object churn and markdown caches need.
+mimalloc = "0.1"
 
 # The tray icon on Linux is driven by GTK, which winit does not run.
 [target.'cfg(unix)'.dependencies]

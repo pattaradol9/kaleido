@@ -9,6 +9,10 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
+# Kaleido patch: kept out of the app's workspace, so its tests can run directly from the
+# vendored copy (`cargo test --manifest-path vendor/cm-backend/Cargo.toml`).
+[workspace]
+
 [package]
 edition = "2024"
 rust-version = "1.95"

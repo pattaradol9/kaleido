@@ -457,7 +457,7 @@ pub struct CommonMarkCache {
     // Everything stored in `CommonMarkCache` must take into account that
     // the cache is for multiple `CommonMarkviewer`s with different source_ids.
     #[cfg(feature = "better_syntax_highlighting")]
-    ps: SyntaxSet,
+    ps: std::sync::Arc<SyntaxSet>,
 
     #[cfg(feature = "better_syntax_highlighting")]
     ts: ThemeSet,
@@ -470,12 +470,22 @@ pub struct CommonMarkCache {
     pub(self) has_installed_loaders: bool,
 }
 
+/// Kaleido patch: the syntax set costs tens of megabytes, and hosts that render many markdown
+/// blocks (a chat transcript, for one) used to pay that once per cache. Every cache now points at
+/// one process-wide copy; `add_syntax_*` still opt out by swapping in a private set. The theme
+/// set stays per-cache: it is small and `ThemeSet` cannot be cloned to opt out.
+#[cfg(feature = "better_syntax_highlighting")]
+fn shared_syntax_set() -> &'static std::sync::Arc<SyntaxSet> {
+    static SHARED: std::sync::OnceLock<std::sync::Arc<SyntaxSet>> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| std::sync::Arc::new(SyntaxSet::load_defaults_newlines()))
+}
+
 #[allow(clippy::derivable_impls)]
 impl Default for CommonMarkCache {
     fn default() -> Self {
         Self {
             #[cfg(feature = "better_syntax_highlighting")]
-            ps: SyntaxSet::load_defaults_newlines(),
+            ps: shared_syntax_set().clone(),
             #[cfg(feature = "better_syntax_highlighting")]
             ts: ThemeSet::load_defaults(),
             link_hooks: HashMap::new(),
@@ -489,9 +499,9 @@ impl Default for CommonMarkCache {
 impl CommonMarkCache {
     #[cfg(feature = "better_syntax_highlighting")]
     pub fn add_syntax_from_folder(&mut self, path: &str) {
-        let mut builder = self.ps.clone().into_builder();
+        let mut builder = self.ps.as_ref().clone().into_builder();
         let _ = builder.add_from_folder(path, true);
-        self.ps = builder.build();
+        self.ps = std::sync::Arc::new(builder.build());
     }
 
     #[cfg(feature = "better_syntax_highlighting")]
@@ -500,9 +510,9 @@ impl CommonMarkCache {
         s: &str,
         fallback_name: Option<&str>,
     ) -> Result<(), syntect::parsing::ParseSyntaxError> {
-        let mut builder = self.ps.clone().into_builder();
+        let mut builder = self.ps.as_ref().clone().into_builder();
         SyntaxDefinition::load_from_str(s, true, fallback_name).map(|d| builder.add(d))?;
-        self.ps = builder.build();
+        self.ps = std::sync::Arc::new(builder.build());
         Ok(())
     }
 
@@ -648,4 +658,34 @@ pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
     }
 
     cache.deactivate_link_hooks();
+}
+
+#[cfg(all(test, feature = "better_syntax_highlighting"))]
+mod tests {
+    use super::*;
+
+    /// Every cache starts from the process-wide syntax set; a transcript with many markdown
+    /// blocks must not pay for a private SyntaxSet each time one is created.
+    #[test]
+    fn caches_share_one_syntax_set() {
+        let a = CommonMarkCache::default();
+        let b = CommonMarkCache::default();
+        assert!(std::sync::Arc::ptr_eq(&a.ps, &b.ps));
+    }
+
+    /// Adding a private syntax still works: the cache swaps in its own copy and the shared set
+    /// stays untouched for everyone else.
+    #[test]
+    fn added_syntax_detaches_from_the_shared_set() {
+        let mut a = CommonMarkCache::default();
+        let b = CommonMarkCache::default();
+        a.add_syntax_from_str(
+            r#"{ "name": "Test", "scope": "source.test", "contexts": { "main": [] } }"#,
+            None,
+        )
+        .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a.ps, &b.ps));
+        // The default syntaxes are still there in the detached copy.
+        assert!(a.ps.find_syntax_by_extension("rs").is_some());
+    }
 }

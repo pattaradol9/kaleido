@@ -1159,9 +1159,13 @@ const SCRIPT_FALLBACKS: &[ScriptFont] = &[
     },
 ];
 
+/// The `cjk` entry's id in [`SCRIPT_FALLBACKS`]; its font loads only on request (see [`cjk_font`]).
+const CJK_FONT_ID: &str = "cjk";
+
 /// Installs the interface fonts, then adds system fonts as fallbacks for glyphs they lack: a
 /// Nerd Font for the powerline and icon glyphs shell prompts use, DejaVu Sans Mono for box
-/// drawing, and a Thai and a CJK font for those scripts (see [`SCRIPT_FALLBACKS`]).
+/// drawing, and a Thai font (see [`SCRIPT_FALLBACKS`]). The CJK one joins only when the user
+/// turns it on in settings: it holds 15-20 MB for the whole run (see [`cjk_font`]).
 pub fn install_fallback_fonts(ctx: &egui::Context) {
     install_selected_fonts(ctx, &crate::settings::Settings::default());
 }
@@ -1169,6 +1173,21 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
 pub fn install_selected_fonts(ctx: &egui::Context, settings: &crate::settings::Settings) {
     static DEFAULTS: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
     let mut fonts = DEFAULTS.get_or_init(fonts_with_system_fallbacks).clone();
+    // The CJK fallback rides in only when the setting asks for it, at the end of every fallback
+    // chain — the place the base build used to keep it.
+    if settings.cjk_fallback
+        && let Some(font) = cjk_font()
+    {
+        fonts.font_data.insert(CJK_FONT_ID.into(), font);
+        for family in [
+            egui::FontFamily::Monospace,
+            egui::FontFamily::Proportional,
+            medium(),
+            semibold(),
+        ] {
+            fonts.families.entry(family).or_default().push(CJK_FONT_ID.into());
+        }
+    }
     // The first font of the list that is there wins; the bundled default stays behind it.
     for name in font_list(&settings.terminal_font_family) {
         if name.eq_ignore_ascii_case(DEFAULT_TERMINAL_FONT) {
@@ -1242,13 +1261,8 @@ fn fonts_with_system_fallbacks() -> egui::FontDefinitions {
             ("dejavu-mono", find_font(&listing, &["DejaVu Sans Mono"])),
         ]
     };
-    for script in SCRIPT_FALLBACKS {
-        let path = if listing.is_empty() {
-            script.files.iter().find_map(|needle| find_font_file(&files, needle))
-        } else {
-            find_font(&listing, script.families)
-        };
-        candidates.push((script.name, path));
+    for script in SCRIPT_FALLBACKS.iter().filter(|script| script.name != CJK_FONT_ID) {
+        candidates.push((script.name, script_candidate(script, &listing, &files)));
     }
 
     let mut fonts = font_definitions();
@@ -1274,6 +1288,41 @@ fn fonts_with_system_fallbacks() -> egui::FontDefinitions {
     }
     with_terminal_family(&mut fonts);
     fonts
+}
+
+/// The first candidate file of a script fallback: by fontconfig family on fontconfig platforms,
+/// by file name in the font folders elsewhere (no fontconfig, as on Windows and macOS).
+fn script_candidate(script: &ScriptFont, listing: &str, files: &[std::path::PathBuf]) -> Option<String> {
+    if listing.is_empty() {
+        script.files.iter().find_map(|needle| find_font_file(files, needle))
+    } else {
+        find_font(listing, script.families)
+    }
+}
+
+/// The CJK fallback font: the file is 15-20 MB resident for the whole run, so it loads only when
+/// [`Settings::cjk_fallback`](crate::settings::Settings::cjk_fallback) asks for it. One parse is
+/// shared through an `Arc` no matter how often the fonts are re-installed afterwards.
+fn cjk_font() -> Option<std::sync::Arc<egui::FontData>> {
+    static FONT: std::sync::OnceLock<Option<std::sync::Arc<egui::FontData>>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let script = SCRIPT_FALLBACKS.iter().find(|script| script.name == CJK_FONT_ID)?;
+        let listing = std::process::Command::new("fc-list")
+            .args([":", "file", "family", "style"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let files = if listing.is_empty() { font_files() } else { Vec::new() };
+        let path = script_candidate(script, &listing, &files)?;
+        let Ok(bytes) = std::fs::read(&path) else { return None };
+        if let Err(err) = readable_font(&bytes) {
+            tracing::warn!("fallback font {path} can't be read ({err}); left out");
+            return None;
+        }
+        tracing::info!("fallback font {}: {path}", script.name);
+        Some(std::sync::Arc::new(egui::FontData::from_owned(bytes)))
+    })
+    .clone()
 }
 
 /// Whether egui can use `bytes` as a font. It panics on one it can't parse, and a fallback font is
@@ -1387,6 +1436,27 @@ mod tests {
         assert!(readable_font(include_bytes!("../assets/fonts/Inter.ttf")).is_ok());
         assert!(readable_font(b"not a font at all").is_err());
         assert!(readable_font(&[]).is_err());
+    }
+
+    /// The CJK font holds 15-20 MB for the whole run, so the base definitions never carry it:
+    /// it joins only when [`cjk_font`] is asked for by the setting.
+    #[test]
+    fn base_fallbacks_never_load_cjk() {
+        let fonts = fonts_with_system_fallbacks();
+        assert!(!fonts.font_data.contains_key(CJK_FONT_ID));
+    }
+
+    #[test]
+    fn the_cjk_candidate_resolves_from_an_fc_list_listing() {
+        let listing = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc: Noto Sans CJK:style=Regular\n\
+                       /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf: DejaVu Sans Mono:style=Book\n";
+        let script = SCRIPT_FALLBACKS.iter().find(|script| script.name == CJK_FONT_ID).unwrap();
+        assert_eq!(
+            script_candidate(script, listing, &[]).as_deref(),
+            Some("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+        );
+        // A listing without the family leaves the fallback out instead of guessing.
+        assert_eq!(script_candidate(script, "nothing relevant here\n", &[]), None);
     }
 
     #[test]

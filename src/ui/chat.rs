@@ -90,6 +90,11 @@ const TABLE_COLUMN_MIN: f32 = 96.0;
 /// The longest edge an attached image keeps; anything longer is downscaled before it is staged.
 const MAX_EDGE: u32 = 2000;
 
+/// The longest edge the display texture of an attached image keeps. The staged data the model
+/// reads stays at its own [`MAX_EDGE`]; this only bounds the GPU-side copy, which no chat card
+/// renders larger than.
+const TEXTURE_MAX_EDGE: u32 = 1024;
+
 /// The widest one side of an attached image may decode at.
 const MAX_PIXELS: u32 = 8192;
 
@@ -169,7 +174,13 @@ const IMAGE_BUDGET: usize = 32 * 1024 * 1024;
 const SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How many decoded image textures the chat keeps at most; the oldest goes when a new one lands.
-const TEXTURE_CACHE_MAX: usize = 32;
+const TEXTURE_CACHE_MAX: usize = 16;
+
+/// How many markdown layout caches the transcript keeps. The syntax and theme sets behind
+/// [`CommonMarkCache`] are shared process-wide, so a cache is small — but its scroll and
+/// link-hook state still adds up over a long session. The oldest goes when a new block first
+/// renders, the same age-order rule the texture cache uses.
+const MARKDOWN_CACHE_MAX: usize = 64;
 
 /// The share of the context window's token budget past which the next turn is preceded by an
 /// automatic compaction: the transcript is summarized so the request fits again.
@@ -477,6 +488,9 @@ pub struct ChatState {
     pub error: Option<String>,
     /// Markdown layout per assistant message, keyed by a hash of the message's text.
     pub caches: HashMap<u64, CommonMarkCache>,
+    /// The keys of [`ChatState::caches`], oldest first; the cap bounds the map like the texture
+    /// cache above it.
+    pub cache_order: VecDeque<u64>,
     /// The object "Ask AI about this object" pointed this conversation at, with the snapshot taken
     /// at that moment. It rides in the system prompt of every turn until the user drops the chip
     /// over the composer, so follow-up questions stay about the same object.
@@ -536,6 +550,7 @@ impl Default for ChatState {
             awaiting: false,
             error: None,
             caches: HashMap::new(),
+            cache_order: VecDeque::new(),
             focus: None,
             focus_input: false,
         }
@@ -548,6 +563,7 @@ impl ChatState {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.caches.clear();
+        self.cache_order.clear();
         self.input.clear();
         self.attachments.clear();
         self.textures.clear();
@@ -929,6 +945,7 @@ fn load_session_from(base: &Path, cluster_id: &str, chat: &mut ChatState, id: &s
         (now_millis(), Vec::new(), Vec::new())
     });
     chat.caches.clear();
+    chat.cache_order.clear();
     chat.textures.clear();
     chat.texture_order.clear();
     chat.input.clear();
@@ -2310,6 +2327,7 @@ fn apply_compaction(chat: &mut ChatState, raw: &str) {
     messages.push(assistant_message("Context compacted.".into(), None, None));
     chat.messages = messages;
     chat.caches.clear();
+    chat.cache_order.clear();
     chat.last_context_tokens = 0;
     chat.compact_failures = 0;
     chat.error = None;
@@ -2554,6 +2572,7 @@ pub fn page(
                 let ChatState {
                     messages,
                     caches,
+                    cache_order,
                     textures,
                     texture_order,
                     streaming,
@@ -2568,6 +2587,7 @@ pub fn page(
                     card_width,
                     table_bounds,
                     caches,
+                    cache_order,
                     textures: Textures {
                         map: textures,
                         order: texture_order,
@@ -3930,6 +3950,13 @@ fn image_texture(
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(&image.data).ok()?;
     let decoded = decode_image(&bytes).ok()?;
+    // The display copy stays under [`TEXTURE_MAX_EDGE`]: no chat card draws an image larger
+    // than that, and the staged data the model reads is already capped on its own.
+    let decoded = if decoded.width().max(decoded.height()) > TEXTURE_MAX_EDGE {
+        decoded.resize(TEXTURE_MAX_EDGE, TEXTURE_MAX_EDGE, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
     let color = egui::ColorImage::from_rgba_unmultiplied(
         [decoded.width() as usize, decoded.height() as usize],
         decoded.to_rgba8().as_raw(),
@@ -4211,6 +4238,8 @@ struct Render<'a> {
     card_width: f32,
     table_bounds: egui::Rangef,
     caches: &'a mut HashMap<u64, CommonMarkCache>,
+    /// The age order of [`Render::caches`], so the map stays under [`MARKDOWN_CACHE_MAX`].
+    cache_order: &'a mut VecDeque<u64>,
     textures: Textures<'a>,
     /// Calls whose RBAC precheck is still running; their cards hold the buttons back.
     checking: &'a [String],
@@ -4748,6 +4777,7 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
         card_width,
         table_bounds,
         caches,
+        cache_order,
         textures,
         checking,
         expanded,
@@ -4841,11 +4871,19 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
                                 // keeps only scroll and link-hook state — so a stable width is
                                 // all it needs to stay valid.
                                 let block_key = text_key(&format!("{index}\u{1}{text}"));
-                                egui_commonmark::CommonMarkViewer::new().show(
-                                    ui,
-                                    caches.entry(block_key).or_default(),
-                                    &text,
-                                );
+                                // The same age-order cap the texture cache applies: the oldest
+                                // layout state goes when a new block first renders.
+                                if !caches.contains_key(&block_key) {
+                                    cache_order.push_back(block_key);
+                                    while cache_order.len() > MARKDOWN_CACHE_MAX {
+                                        let Some(oldest) = cache_order.pop_front() else {
+                                            break;
+                                        };
+                                        caches.remove(&oldest);
+                                    }
+                                }
+                                let cache = caches.entry(block_key).or_default();
+                                egui_commonmark::CommonMarkViewer::new().show(ui, cache, &text);
                             }
                             Block::Table(table) => {
                                 render_chat_table(ui, &table, table_bounds, p);
@@ -6364,6 +6402,7 @@ mod tests {
         let palette = chat_palette();
         let mut expanded = HashMap::new();
         let mut caches = HashMap::new();
+        let mut cache_order = VecDeque::new();
         let mut textures = HashMap::new();
         let mut order = VecDeque::new();
         let mut clicked = Vec::new();
@@ -6376,6 +6415,7 @@ mod tests {
                     card_width: 800.0,
                     table_bounds: ui.available_rect_before_wrap().x_range(),
                     caches: &mut caches,
+                    cache_order: &mut cache_order,
                     textures: Textures {
                         map: &mut textures,
                         order: &mut order,

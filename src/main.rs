@@ -7,6 +7,28 @@ use anyhow::Result;
 use eframe::egui;
 use kaleido::{app, shell_env, tray};
 
+// The whole process — UI, watch tasks and the MCP subprocess — allocates through mimalloc, which
+// releases freed heap back to the OS instead of parking it in arena high-water marks like glibc.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// `PR_SET_THP_DISABLE`, from linux/prctl.h; the libc crate leaves it out of the gnu module.
+#[cfg(target_os = "linux")]
+const PR_SET_THP_DISABLE: libc::c_int = 41;
+
+/// Opts the process out of transparent huge pages. mimalloc madvises its arenas for them on
+/// kernels in `madvise` mode, and khugepaged then makes whole 2 MiB pages resident — over a
+/// hundred megabytes of RSS holding untouched space, which the Resource usage page reports.
+/// Huge pages buy nothing here, so the allocator's purging alone keeps the working set resident.
+#[cfg(target_os = "linux")]
+fn disable_transparent_huge_pages() {
+    // Safe: prctl on the calling thread only; a failure (old kernel) just keeps THP as it was.
+    let ok = unsafe { libc::prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) } == 0;
+    if !ok {
+        tracing::warn!("could not disable transparent huge pages; the RSS may read higher than it should");
+    }
+}
+
 fn main() -> Result<()> {
     // Before the runtime starts any thread: Finder-launched apps lack the shell's PATH.
     shell_env::import_login_path();
@@ -23,6 +45,9 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "kaleido=info,kube=warn".into()),
         )
         .init();
+
+    #[cfg(target_os = "linux")]
+    disable_transparent_huge_pages();
 
     // Published builds and MCP subprocesses never participate in desktop instance replacement.
     let instance = if option_env!("KALEIDO_BUILD_ID").is_some() {

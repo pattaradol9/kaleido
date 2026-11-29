@@ -373,7 +373,25 @@ impl ClusterView {
             self.details = Some(obj);
             self.details_view = view;
         }
-        std::mem::replace(&mut self.page, page)
+        let previous = std::mem::replace(&mut self.page, page);
+        self.drop_left_row_caches();
+        previous
+    }
+
+    /// Drops the row caches of the list pages the view has left. Only the list page being shown
+    /// keeps its cache; every other kind keeps its state — sort, checks, hidden columns, and the
+    /// dragged column widths, which egui persists on its own — but rebuilds its rows when visited
+    /// again, so browsing kinds does not pin one string set per kind for the cluster's lifetime.
+    fn drop_left_row_caches(&mut self) {
+        let shown = match &self.page {
+            Page::Kind(kind) => Some(kind.as_str()),
+            _ => None,
+        };
+        for (kind, state) in &mut self.lists {
+            if Some(kind.as_str()) != shown {
+                state.cache = None;
+            }
+        }
     }
 
     pub fn conn(&self) -> Option<&Arc<Connection>> {

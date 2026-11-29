@@ -33,6 +33,9 @@ pub struct Settings {
     /// Fonts for chat messages, VS Code style (see [`crate::theme::font_list`]); absent, the
     /// interface's Open Sans.
     pub ai_chat_font_family: Option<String>,
+    /// Loads a CJK fallback font (15-20 MB held for the whole run) for Chinese, Japanese and
+    /// Korean glyphs in cluster data; off, those render as the system tofu boxes.
+    pub cjk_fallback: bool,
     /// Distinguishes a saved Hack terminal font from the value older builds wrote by default.
     #[serde(default)]
     pub font_defaults_updated: bool,
@@ -221,6 +224,7 @@ impl Default for Settings {
             theme: "kaleido-dark".into(),
             font_size: DEFAULT_FONT_SIZE,
             ai_chat_font_family: None,
+            cjk_fallback: false,
             font_defaults_updated: true,
             display_scale: None,
             window_fitted: false,
@@ -533,10 +537,21 @@ mod tests {
 
         settings.terminal_font_family = "Hack".into();
         settings.ai_chat_font_family = Some("Open Sans".into());
+        settings.cjk_fallback = true;
         settings.save_to(&path).unwrap();
         let restored = Settings::load_from(&path);
         assert_eq!(restored.terminal_font_family, "Hack");
         assert_eq!(restored.ai_chat_font_family.as_deref(), Some("Open Sans"));
+        assert!(restored.cjk_fallback);
+    }
+
+    #[test]
+    fn cjk_fallback_defaults_to_off_for_settings_written_before_it_existed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"theme":"kaleido-dark"}"#).unwrap();
+        assert!(!Settings::load_from(&path).cjk_fallback);
+        assert!(!Settings::default().cjk_fallback);
     }
 
     #[test]
