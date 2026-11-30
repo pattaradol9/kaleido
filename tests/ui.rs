@@ -1690,6 +1690,40 @@ fn titlebar_buttons_show_a_pointing_hand() {
     assert_eq!(cursor_at(&mut h, egui::pos2(w / 2.0, 16.0)), egui::CursorIcon::Default);
 }
 
+/// The window is named after the cluster on screen, and takes the app's own name again on the
+/// catalog. The name is drawn in the titlebar, above the cluster's own header.
+#[test]
+fn titlebar_names_the_cluster_on_screen() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = harness(1440.0, 900.0);
+    let bar_height = kaleido::ui::titlebar::bar_height(&h.ctx);
+    // How many nodes carry the name inside the bar, where the bar's own drag area is the one node
+    // that does; the cluster page's header holds the same name further down.
+    let in_bar = |h: &Harness<'_, App>, name: &str| {
+        h.query_all_by_label(name)
+            .filter(|node| node.rect().center().y < bar_height)
+            .count()
+    };
+
+    assert_eq!(in_bar(&h, "demo-cluster"), 1, "the bar should name the cluster on screen");
+    assert_eq!(in_bar(&h, kaleido::app::APP_NAME), 0);
+
+    // A cluster the user renamed shows that name, exactly as the catalog does.
+    h.state_mut()
+        .settings
+        .cluster_names
+        .insert(kaleido::demo::CLUSTER_ID.into(), "Tagthai UAT".into());
+    settle(&mut h);
+    assert_eq!(in_bar(&h, "Tagthai UAT"), 1);
+    assert_eq!(in_bar(&h, "demo-cluster"), 0);
+
+    // Back on the catalog, the window is the app's own again.
+    h.state_mut().screen = Screen::Catalog;
+    settle(&mut h);
+    assert_eq!(in_bar(&h, kaleido::app::APP_NAME), 1);
+    assert_eq!(in_bar(&h, "Tagthai UAT"), 0);
+}
+
 /// Middle of the list's header row, in points, at the window size the tests use.
 const HEADER_Y: f32 = 155.0;
 

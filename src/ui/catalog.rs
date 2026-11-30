@@ -35,11 +35,7 @@ fn status_of(app: &App, id: &str, p: &Palette) -> Option<(egui::Color32, &'stati
 
 /// The name a cluster shows: its display name if the user set one, else its context.
 fn display_name(app: &App, c: &ClusterEntry) -> String {
-    app.settings
-        .cluster_names
-        .get(&c.id)
-        .cloned()
-        .unwrap_or_else(|| c.context.clone())
+    app.cluster_name(c)
 }
 
 fn parse_hex(hex: &str) -> Option<Color32> {

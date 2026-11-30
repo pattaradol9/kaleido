@@ -24,6 +24,9 @@ use crate::update;
 /// Where the monitor's display factor is kept between runs, in eframe's own storage.
 const DISPLAY_FACTOR_KEY: &str = "display_factor";
 
+/// The app's own name: the window's title while no cluster is open.
+pub const APP_NAME: &str = "Kaleido";
+
 /// An object in a cluster, addressed by kind key, namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ObjRef {
@@ -621,6 +624,8 @@ pub struct App {
     seen_ppp: f32,
     /// A first run still has to size its window to the monitor, see [`crate::display::first_window`].
     fit_window: bool,
+    /// The name last given to the window system's title, so it is only sent when it changes.
+    window_title: String,
 }
 
 impl App {
@@ -691,6 +696,8 @@ impl App {
             seen_ppp: 0.0,
             // Nothing saved about the window yet: this is the first run on this machine.
             fit_window: !fitted && cc.storage.is_some_and(|s| s.get_string("window").is_none()),
+            // The titlebar startup gave the window; one more send on the first frame is harmless.
+            window_title: String::new(),
         }
     }
 
@@ -766,6 +773,7 @@ impl App {
             display_factor: 1.0,
             seen_ppp: 0.0,
             fit_window: false,
+            window_title: String::new(),
         })
     }
 
@@ -928,6 +936,28 @@ impl App {
             Screen::Cluster(id) => self.clusters.get_mut(id),
             _ => None,
         }
+    }
+
+    /// What the window calls itself: the cluster on screen — by the same name the catalog shows,
+    /// so a name set in the icon editor is the one in the titlebar — and the app's own name while
+    /// no cluster is open.
+    pub fn title_name(&self) -> String {
+        match &self.screen {
+            Screen::Cluster(id) => self.catalog.clusters.iter().find(|c| &c.id == id).map_or_else(
+                || APP_NAME.to_string(),
+                |entry| self.cluster_name(entry),
+            ),
+            _ => APP_NAME.to_string(),
+        }
+    }
+
+    /// The name a cluster shows: the one the user gave it, else its kubeconfig context.
+    pub fn cluster_name(&self, entry: &ClusterEntry) -> String {
+        self.settings
+            .cluster_names
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_else(|| entry.context.clone())
     }
 
     fn connect(&mut self, ctx: &egui::Context, id: &str) {
@@ -3347,7 +3377,14 @@ impl App {
             _ => None,
         };
         let (can_back, can_forward) = history.unwrap_or((false, false));
-        ui::titlebar::show(root, can_back, can_forward, &self.palette, &mut actions);
+        // The window's name follows the cluster on screen, in the bar and in the window system's
+        // own title (Mission Control, the window menu, the taskbar).
+        let title = self.title_name();
+        if self.window_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title.clone();
+        }
+        ui::titlebar::show(root, &title, can_back, can_forward, &self.palette, &mut actions);
         ui::titlebar::resize_edges(&ctx);
 
         ui::catalog::hotbar(root, self, &mut actions);
@@ -3734,6 +3771,58 @@ mod mcp_tests {
         app.finish_mcp_confirmation(false, &egui::Context::default());
         assert!(response.await.unwrap()["error"].is_string());
         assert!(app.mcp_write_tasks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    /// An app with two clusters in its catalog and no cluster open.
+    fn app_with_two_clusters() -> App {
+        let ctx = egui::Context::default();
+        let mut app = App::demo(&ctx).unwrap();
+        let other = ClusterEntry {
+            id: "kubeconfig#gke-tagthai-prd".into(),
+            kubeconfig: PathBuf::from("/tmp/kubeconfig"),
+            context: "gke-tagthai-prd".into(),
+            server: "https://127.0.0.1:26443".into(),
+            namespace: None,
+        };
+        app.catalog.clusters.push(other);
+        app.screen = Screen::Catalog;
+        app
+    }
+
+    #[tokio::test]
+    async fn the_window_is_named_after_the_cluster_on_screen() {
+        let mut app = app_with_two_clusters();
+        app.screen = Screen::Cluster(crate::demo::CLUSTER_ID.into());
+        assert_eq!(app.title_name(), "demo-cluster");
+
+        app.screen = Screen::Cluster("kubeconfig#gke-tagthai-prd".into());
+        assert_eq!(app.title_name(), "gke-tagthai-prd");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_named_by_the_user_shows_that_name() {
+        let mut app = app_with_two_clusters();
+        app.settings
+            .cluster_names
+            .insert("kubeconfig#gke-tagthai-prd".into(), "Tagthai PRD".into());
+        app.screen = Screen::Cluster("kubeconfig#gke-tagthai-prd".into());
+        assert_eq!(app.title_name(), "Tagthai PRD");
+    }
+
+    #[tokio::test]
+    async fn the_app_names_itself_when_no_cluster_is_open() {
+        let mut app = app_with_two_clusters();
+        assert_eq!(app.title_name(), APP_NAME);
+        app.screen = Screen::Preferences;
+        assert_eq!(app.title_name(), APP_NAME);
+        // A cluster that has left the catalog still names the window with the app.
+        app.screen = Screen::Cluster("gone#nowhere".into());
+        assert_eq!(app.title_name(), APP_NAME);
     }
 }
 

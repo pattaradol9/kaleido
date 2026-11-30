@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Stroke, ViewportCo
 use super::glyph::{self, Icon};
 use super::space;
 use crate::app::Action;
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 
 /// Width in physical pixels of the strip along each window edge that resizes the window. In
 /// pixels, not points, so the target stays the same size however the interface is scaled.
@@ -23,6 +23,15 @@ const BUTTON_RADIUS: u8 = 6;
 const CONTROLS_MARGIN: f32 = space::S;
 /// Corner radius of the window. Zero when maximized, since a maximized window fills the screen.
 pub const WINDOW_RADIUS: u8 = 10;
+/// Room at each end of the bar taken by its buttons: the history buttons (and the menu where the
+/// platform has no menu bar of its own) on the left, the window controls on the right.
+const BUTTONS_RESERVE: f32 = 3.0 * (BUTTON_SIZE.x + space::XS);
+
+/// How wide the window's name may be drawn: the bar less the buttons at either end, so a long
+/// cluster name is cut short of them instead of running under them.
+fn title_width(bar_width: f32) -> f32 {
+    (bar_width - 2.0 * BUTTONS_RESERVE).max(0.0)
+}
 
 /// macOS keeps its own frame — the rounded corners, the shadow, the resize edges and the window
 /// controls — and the app moves those controls onto this bar (see `crate::window_controls`). So the
@@ -101,7 +110,16 @@ pub fn release_after_grab(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
     }
 }
 
-pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette, actions: &mut Vec<Action>) {
+/// Draws the bar. `title` is what the window calls itself: the cluster on screen, or the app's own
+/// name while none is open (see [`crate::app::App::title_name`]).
+pub fn show(
+    root: &mut egui::Ui,
+    title: &str,
+    can_back: bool,
+    can_forward: bool,
+    p: &Palette,
+    actions: &mut Vec<Action>,
+) {
     let ctx = root.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized).unwrap_or(false);
     // The system's window controls sit over this bar, so they are centred in it each frame before
@@ -134,14 +152,24 @@ pub fn show(root: &mut egui::Ui, can_back: bool, can_forward: bool, p: &Palette,
                 pointer_grabbed(&ctx);
             }
 
-            // The name is centred in the bar, on the same line as the buttons and the lights.
-            ui.painter().text(
-                bar.center(),
-                egui::Align2::CENTER_CENTER,
-                "Kaleido",
-                egui::FontId::proportional(13.0),
+            // The name is centred in the bar, on the same line as the buttons and the lights. It is
+            // semibold, and cut short of the buttons at either end rather than run under them.
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                title.to_owned(),
+                egui::FontId::new(super::text::M, theme::semibold()),
                 p.muted,
             );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(title_width(bar.width()));
+            let galley = ui.painter().layout_job(job);
+            ui.painter().galley(
+                egui::pos2(bar.center().x - galley.size().x / 2.0, bar.center().y - galley.size().y / 2.0),
+                galley,
+                p.muted,
+            );
+            // Announced, so the window's name can be read and picked out by tests.
+            drag.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), title)
+            });
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
