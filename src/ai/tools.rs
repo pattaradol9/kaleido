@@ -853,11 +853,7 @@ async fn get_object(conn: &Connection, key: &str, namespace: &str, name: &str) -
 fn helm_for(conn: &Connection) -> helm::Helm {
     let settings = crate::settings::Settings::load();
     helm::Helm {
-        binary: if settings.helm_path.is_empty() {
-            "helm".into()
-        } else {
-            settings.helm_path
-        },
+        binary: settings.helm(),
         entry: Some(conn.entry.clone()),
     }
 }

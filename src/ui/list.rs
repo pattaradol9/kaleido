@@ -11,7 +11,7 @@ use super::{radius, size, space};
 use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns::{self, Cell, Ctx, SortKey};
 use crate::k8s::conn::{Connection, kind_key};
-use crate::k8s::kinds::{self, CRD_KEY};
+use crate::k8s::kinds;
 use crate::k8s::observe::Scope;
 use crate::k8s::portforward::Target;
 use crate::k8s::store::StoreState;
@@ -55,7 +55,7 @@ fn crd_for(conn: &Connection, key: &str) -> Option<Arc<DynamicObject>> {
     if !key.contains('.') {
         return None;
     }
-    let store = conn.store(CRD_KEY)?;
+    let store = conn.crd_index()?;
     store
         .list()
         .into_iter()

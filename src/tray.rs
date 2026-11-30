@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
+use anyhow::Context as _;
 use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -55,7 +57,14 @@ pub fn menu_events() -> Vec<MenuId> {
 }
 
 pub struct Tray {
+    /// On Linux the icon lives on the GTK thread instead; see [`Tray::new`].
+    #[cfg(not(target_os = "linux"))]
     _icon: TrayIcon,
+    ids: Ids,
+}
+
+/// The menu items of the tray, by the id their events carry.
+struct Ids {
     show: MenuId,
     updates: MenuId,
     resources: MenuId,
@@ -64,11 +73,33 @@ pub struct Tray {
 
 impl Tray {
     /// Creates the icon on the calling thread, which must be the UI thread.
+    #[cfg(not(target_os = "linux"))]
     pub fn new() -> Result<Self> {
-        // On Linux the tray menu is a GTK widget, so GTK has to be initialised first.
-        #[cfg(target_os = "linux")]
-        gtk::init()?;
+        let (icon, ids) = Self::build()?;
+        Ok(Self { _icon: icon, ids })
+    }
 
+    /// Creates the icon. On Linux the tray menu is a GTK widget, and winit does not run GTK: a
+    /// thread of its own does, so a click is delivered at once and an idle app draws no frames
+    /// just to look for one.
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Result<Self> {
+        let (sender, built) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("kaleido-tray".into()).spawn(move || {
+            match gtk::init().map_err(anyhow::Error::from).and_then(|()| Self::build()) {
+                Ok((_icon, ids)) => {
+                    if sender.send(Ok(ids)).is_ok() {
+                        gtk::main();
+                    }
+                }
+                Err(err) => drop(sender.send(Err(err))),
+            }
+        })?;
+        let ids = built.recv().context("the tray thread ended")??;
+        Ok(Self { ids })
+    }
+
+    fn build() -> Result<(TrayIcon, Ids)> {
         let show = MenuItem::new("Open Kaleido", true, None);
         let updates = MenuItem::new("Check for updates", true, None);
         let resources = MenuItem::new("Resource usage", true, None);
@@ -97,34 +128,26 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(true)
             .build()?;
-        Ok(Self {
-            _icon: tray,
+        let ids = Ids {
             show: show.id().clone(),
             updates: updates.id().clone(),
             resources: resources.id().clone(),
             quit: quit.id().clone(),
-        })
-    }
-
-    /// On Linux, lets GTK deliver the menu's events. Call once per frame, before `menu_events`.
-    pub fn pump(&self) {
-        #[cfg(target_os = "linux")]
-        while gtk::events_pending() {
-            gtk::main_iteration_do(false);
-        }
+        };
+        Ok((tray, ids))
     }
 
     /// Returns the commands picked since the last call, given the menu events of this frame.
     pub fn poll(&self, events: &[MenuId]) -> Vec<Command> {
         let mut commands = Vec::new();
         for id in events {
-            if *id == self.show {
+            if *id == self.ids.show {
                 commands.push(Command::Show);
-            } else if *id == self.updates {
+            } else if *id == self.ids.updates {
                 commands.push(Command::CheckUpdates);
-            } else if *id == self.resources {
+            } else if *id == self.ids.resources {
                 commands.push(Command::ResourceUsage);
-            } else if *id == self.quit {
+            } else if *id == self.ids.quit {
                 commands.push(Command::Quit);
             }
         }

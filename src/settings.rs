@@ -52,7 +52,7 @@ pub struct Settings {
     pub log_font_size: f32,
     /// Shell for local terminals; empty means `$SHELL`, or PowerShell on Windows.
     pub shell: String,
-    /// Path to the helm binary; empty means `helm` from `PATH`.
+    /// Path to the helm binary; empty means the one Kaleido finds: its own installs, then `PATH`.
     pub helm_path: String,
     /// Path to the istioctl binary; empty means `istioctl` from `PATH`. Upgrades need the istioctl
     /// of the version being installed, so this is the one to change before an upgrade.
@@ -420,11 +420,12 @@ impl Settings {
         crate::catalog::write_private(path, &json)
     }
 
-    pub fn helm(&self) -> &str {
+    /// The helm to run: the path Preferences names, else the one Kaleido finds (see `helminstall`).
+    pub fn helm(&self) -> String {
         if self.helm_path.is_empty() {
-            "helm"
+            crate::k8s::helminstall::default_binary()
         } else {
-            &self.helm_path
+            self.helm_path.clone()
         }
     }
 

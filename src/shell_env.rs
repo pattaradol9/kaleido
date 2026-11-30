@@ -1,6 +1,7 @@
-//! Apps opened from Finder or Launchpad get a bare `PATH` (`/usr/bin:/bin:...`), so kubeconfig exec
-//! plugins such as `gke-gcloud-auth-plugin` and `aws` are not found. This borrows the `PATH` of the
-//! user's login shell, the way editors like VS Code do.
+//! Apps opened from Finder, Launchpad or a desktop launcher get a bare `PATH` (`/usr/bin:/bin:...`),
+//! so kubeconfig exec plugins such as `gke-gcloud-auth-plugin` and `aws` are not found. This borrows
+//! the `PATH` of the user's login shell, the way editors like VS Code do. That includes the folders
+//! `mise` puts its tools in, since the shell's rc files activate mise before the `PATH` is read.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -10,32 +11,56 @@ use std::time::Duration;
 const MARK: &str = "__KALEIDO_PATH__";
 
 /// Merges the login shell's `PATH` into this process's. Call before any other thread starts.
+///
+/// The order is: the login shell's entries, what this process already had, then the usual folders
+/// that exist on this machine. The last group covers a shell that cannot be run or does not set
+/// `PATH` (a desktop session with no `SHELL`, or an rc file that hangs), so tools installed there
+/// still resolve.
 pub fn import_login_path() {
-    if !cfg!(target_os = "macos") {
-        return;
-    }
-    let Some(shell_path) = login_shell_path() else { return };
+    let shell_path = login_shell_path().unwrap_or_default();
     let current = std::env::var("PATH").unwrap_or_default();
-    // The shell's entries first, then anything this process already had.
-    let mut seen = Vec::new();
-    let merged: Vec<&str> = shell_path
-        .split(':')
-        .chain(current.split(':'))
-        .filter(|dir| {
-            !dir.is_empty() && !seen.contains(dir) && {
-                seen.push(*dir);
-                true
-            }
-        })
-        .collect();
+    let usual = usual_dirs().join(":");
+    let merged = merge_paths(&[&shell_path, &current, &usual]);
     // SAFETY: called from `main` before the runtime or any other thread exists.
-    unsafe { std::env::set_var("PATH", merged.join(":")) };
+    unsafe { std::env::set_var("PATH", merged) };
+}
+
+/// Joins the `:`-separated lists in order, dropping empty and repeated entries (the first kept).
+fn merge_paths(lists: &[&str]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    lists
+        .iter()
+        .flat_map(|list| list.split(':'))
+        .filter(|dir| !dir.is_empty() && seen.insert(*dir))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// The folders where CLIs are commonly installed, kept only when they exist here: home-based
+/// installers (pip, cargo, go, krew, snap-style links) and Homebrew or system folders.
+fn usual_dirs() -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<String> = [".local/bin", "bin", ".cargo/bin", "go/bin", ".krew/bin"]
+        .iter()
+        .map(|rel| format!("{home}/{rel}"))
+        .collect();
+    dirs.extend(["/snap/bin", "/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin", "/opt/homebrew/sbin"].map(String::from));
+    dirs.retain(|dir| std::path::Path::new(dir).is_dir());
+    dirs
+}
+
+/// The `PATH` line from `env` output, which every shell (bash, zsh, fish, sh) prints the same way.
+fn path_from_env(env_output: &str) -> Option<String> {
+    env_output.lines().find_map(|line| line.strip_prefix("PATH=")).map(str::to_string)
 }
 
 fn login_shell_path() -> Option<String> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    // The user's shell, else a POSIX shell that every system has.
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty() && std::path::Path::new(s).exists());
+    let shell = shell.unwrap_or_else(|| "/bin/sh".into());
+    // `env` rather than `$PATH`: fish keeps PATH as a list, which `$PATH` would print space-separated.
     let mut child = Command::new(shell)
-        .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .args(["-ilc", &format!("printf '{MARK}'; env; printf '{MARK}'")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -48,7 +73,7 @@ fn login_shell_path() -> Option<String> {
     let out = read_marked(stdout, Duration::from_secs(3));
     let _ = child.kill();
     let _ = child.wait();
-    marked(&out?).map(str::to_string)
+    path_from_env(marked(&out?)?)
 }
 
 /// Reads `source` on a thread until it holds the `PATH` between two marks, ends, or `timeout`
@@ -117,7 +142,7 @@ mod reading {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, unix))]
 mod tests {
     #[test]
     fn login_shell_path_is_found_from_a_bare_environment() {
@@ -127,5 +152,25 @@ mod tests {
         let path = std::env::var("PATH").unwrap();
         assert!(path.starts_with('/') && path.contains("/usr/bin"), "{path}");
         assert!(path.split(':').count() > 2, "login PATH was not imported: {path}");
+    }
+
+    #[test]
+    fn the_path_line_is_read_from_env_output_whatever_the_shell() {
+        let env = "HOME=/home/u\nPATH=/opt/tools/bin:/usr/bin\nSHLVL=1\n";
+        assert_eq!(super::path_from_env(env).as_deref(), Some("/opt/tools/bin:/usr/bin"));
+        assert_eq!(super::path_from_env("HOME=/home/u\n"), None);
+    }
+
+    #[test]
+    fn merge_keeps_the_shell_order_and_drops_repeats_and_empties() {
+        let merged = super::merge_paths(&["/a:/b::/c", "/b:/d", ""]);
+        assert_eq!(merged, "/a:/b:/c:/d");
+    }
+
+    #[test]
+    fn usual_folders_are_only_added_when_they_exist() {
+        for dir in super::usual_dirs() {
+            assert!(std::path::Path::new(&dir).is_dir(), "{dir} is not a folder");
+        }
     }
 }

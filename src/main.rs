@@ -29,14 +29,40 @@ fn disable_transparent_huge_pages() {
     }
 }
 
+/// At most `most` runtime workers. The work is waiting on API servers, and every further thread
+/// keeps an allocator heap of its own: one per core holds memory for parallelism nothing uses.
+fn worker_threads(most: usize) -> usize {
+    std::thread::available_parallelism().map_or(most, |cores| cores.get().min(most))
+}
+
+/// The renderer's settings. wgpu's default takes video memory in blocks sized for games, which
+/// for this window held about 180 MB that were never drawn with.
+fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::WgpuSetup;
+    let mut config = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        let describe = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| eframe::wgpu::DeviceDescriptor {
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            ..describe(adapter)
+        });
+    }
+    config
+}
+
 fn main() -> Result<()> {
-    // Before the runtime starts any thread: Finder-launched apps lack the shell's PATH.
+    // Before the runtime starts any thread: Finder- and desktop-launched apps lack the shell's PATH.
     shell_env::import_login_path();
 
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("mcp") {
         tracing_subscriber::fmt().with_writer(std::io::stderr).init();
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        #[cfg(target_os = "linux")]
+        disable_transparent_huge_pages();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads(2))
+            .enable_all()
+            .build()?;
         return runtime.block_on(kaleido::mcp::run(args));
     }
 
@@ -58,6 +84,7 @@ fn main() -> Result<()> {
     let replacement_request = instance.as_ref().map(|instance| instance.request_path());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads(4))
         .enable_all()
         .thread_name("kaleido-worker")
         .build()?;
@@ -88,6 +115,7 @@ fn main() -> Result<()> {
         // Reopen where and how large the window was left (or maximized), kept on a visible monitor.
         // The demo never remembers anything.
         persist_window: !demo,
+        wgpu_options: graphics(),
         ..Default::default()
     };
 
@@ -95,6 +123,10 @@ fn main() -> Result<()> {
         "kaleido",
         options,
         Box::new(move |cc| {
+            if let Some(request) = &replacement_request {
+                let wake = cc.egui_ctx.clone();
+                kaleido::dev_instance::wake_on_request(request, move || wake.request_repaint());
+            }
             #[cfg(target_os = "macos")]
             kaleido::reopen::watch(&cc.egui_ctx);
             if demo {

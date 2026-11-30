@@ -585,7 +585,7 @@ fn istio_status(
 /// Custom resource kinds the cluster serves, by API group, as (plural, page).
 fn custom_groups(conn: &Connection) -> BTreeMap<String, Vec<(String, Page)>> {
     let mut groups: BTreeMap<String, Vec<(String, Page)>> = BTreeMap::new();
-    let Some(store) = conn.store(CRD_KEY) else {
+    let Some(store) = conn.crd_index() else {
         return groups;
     };
     for crd in store.list() {

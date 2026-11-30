@@ -93,6 +93,20 @@ impl DevInstance {
     }
 }
 
+/// Wakes the app once another instance asks it to quit. A thread looks for the request, rather
+/// than the app on a timer: every look of the app's would draw a whole frame.
+pub fn wake_on_request(request: &Path, wake: impl Fn() + Send + 'static) {
+    let request = request.to_owned();
+    std::thread::spawn(move || {
+        loop {
+            if request.exists() {
+                wake();
+            }
+            std::thread::sleep(POLL_INTERVAL * 2);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +119,22 @@ mod tests {
         File::create(&request).unwrap();
         let _instance = DevInstance::acquire_in(dir.path()).unwrap();
         assert!(!request.exists());
+    }
+
+    #[test]
+    fn a_request_wakes_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = dir.path().join("dev-instance.quit");
+        let (sender, receiver) = mpsc::channel();
+        wake_on_request(&request, move || {
+            let _ = sender.send(());
+        });
+        assert!(
+            receiver.recv_timeout(POLL_INTERVAL * 4).is_err(),
+            "nothing was asked yet"
+        );
+        File::create(&request).unwrap();
+        receiver.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]

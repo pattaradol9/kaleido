@@ -62,7 +62,7 @@ settings are never saved.
 `--page` takes a kind key (`Pod`, `Deployment.apps`, `Application.argoproj.io`, …) or one of
 `overview`, `workloads`, `port-forwards`, `helm-charts`, `helm-releases`, `istio-upgrade`, `load-test`.
 
-Requirements: `helm` on `PATH` (or set its path in Preferences) for the Helm pages. The Istio upgrade wizard also needs `istioctl` (Preferences > Helm) for its pre-check and for meshes installed with it; an install or upgrade must use the `istioctl` of the version you are moving to. `kubectl` is only
+Requirements: `helm` for the Helm pages. Kaleido uses one it finds on this computer, or installs its own from Preferences > Helm. The Istio upgrade wizard also needs `istioctl` (Preferences > Helm) for its pre-check and for meshes installed with it; an install or upgrade must use the `istioctl` of the version you are moving to. `kubectl` is only
 needed inside the terminal. The window reopens where and how large it was left, or maximized, and is moved back onto a visible monitor if the one it was on is gone (kept in `app.ron` next to `settings.json`; `--demo` remembers nothing). Settings, including the theme, live in `~/.config/kaleido/settings.json`
 (`~/Library/Application Support/kaleido` on macOS, `%APPDATA%\kaleido` on Windows). Appearance
 uses Open Sans by default and Terminal uses Roboto Mono. Both fonts are bundled under the

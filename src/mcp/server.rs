@@ -476,11 +476,7 @@ impl Server {
         if tool == "kaleido_plan_istio_upgrade" && !conn.is_offline() {
             let settings = Settings::load();
             let helm = crate::k8s::helm::Helm {
-                binary: if settings.helm_path.is_empty() {
-                    "helm".into()
-                } else {
-                    settings.helm_path
-                },
+                binary: settings.helm(),
                 entry: Some(conn.entry.clone()),
             };
             let args: Vec<String> = ["list", "--all-namespaces", "--output", "json", "--max", "2001"]
@@ -1047,11 +1043,7 @@ impl Server {
                 }
                 let settings = Settings::load();
                 let helm = crate::k8s::helm::Helm {
-                    binary: if settings.helm_path.is_empty() {
-                        "helm".into()
-                    } else {
-                        settings.helm_path
-                    },
+                    binary: settings.helm(),
                     entry: Some(conn.entry.clone()),
                 };
                 let mut args = vec![
@@ -1094,7 +1086,7 @@ impl Server {
             let conn = self.connection(&req.cluster).await?;
             if conn.is_offline() { bail!("Helm is unavailable in the offline demo"); }
             let settings = Settings::load();
-            let helm = crate::k8s::helm::Helm { binary: if settings.helm_path.is_empty() { "helm".into() } else { settings.helm_path }, entry:Some(conn.entry.clone()) };
+            let helm = crate::k8s::helm::Helm { binary: settings.helm(), entry: Some(conn.entry.clone()) };
             let mut truncated = false;
             let output = match req.section.as_str() {
                 "history" => {

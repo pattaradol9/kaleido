@@ -584,6 +584,8 @@ pub struct App {
     pub istioctl_setup: ui::prefs::IstioctlSetup,
     /// The k6 programs found on this machine and an install under way, for Preferences.
     pub k6_setup: ui::prefs::K6Setup,
+    /// The helm programs found on this machine and an install under way, for Preferences.
+    pub helm_setup: ui::prefs::HelmSetup,
     /// The provider connection and model catalog shown in Preferences > AI.
     pub ai_setup: ui::prefs::AiSetupState,
     pub mcp_install: Option<crate::task::Task<String>>,
@@ -673,6 +675,7 @@ impl App {
             update: update::State::check(&cc.egui_ctx),
             istioctl_setup: Default::default(),
             k6_setup: Default::default(),
+            helm_setup: Default::default(),
             ai_setup: Default::default(),
             mcp_install: None,
             forwards: Vec::new(),
@@ -751,6 +754,7 @@ impl App {
             update: Default::default(),
             istioctl_setup: Default::default(),
             k6_setup: Default::default(),
+            helm_setup: Default::default(),
             ai_setup: Default::default(),
             mcp_install: None,
             forwards: Vec::new(),
@@ -780,17 +784,11 @@ impl App {
     /// Tray commands, and the window's close button: with a tray icon, closing hides the window
     /// instead of ending the process.
     fn window_events(&mut self, ctx: &egui::Context) {
-        if let Some(request) = &self.replacement_request {
-            if !self.quitting && request.exists() {
-                // Unlike the ordinary quit watchdog, replacement must let eframe save and unwind.
-                self.quitting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
-            }
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-        if let Some(tray) = &self.tray {
-            tray.pump();
+        if !self.quitting && self.replacement_request.as_ref().is_some_and(|request| request.exists()) {
+            // Unlike the ordinary quit watchdog, replacement must let eframe save and unwind.
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         let events = crate::tray::menu_events();
         let menu_actions = self.menu.as_ref().map(|menu| menu.actions(&events)).unwrap_or_default();
@@ -3384,7 +3382,25 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title.clone();
         }
-        ui::titlebar::show(root, &title, can_back, can_forward, &self.palette, &mut actions);
+        let title_cluster = match &self.screen {
+            Screen::Cluster(id) if self.catalog.clusters.iter().any(|c| &c.id == id) => {
+                Some(ui::titlebar::TitleCluster {
+                    id,
+                    textures: &self.icon_textures,
+                    icons: &self.settings.cluster_icons,
+                })
+            }
+            _ => None,
+        };
+        ui::titlebar::show(
+            root,
+            &title,
+            title_cluster,
+            can_back,
+            can_forward,
+            &self.palette,
+            &mut actions,
+        );
         ui::titlebar::resize_edges(&ctx);
 
         ui::catalog::hotbar(root, self, &mut actions);

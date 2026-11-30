@@ -1445,7 +1445,7 @@ fn install_dialog(
         let path = form.write_manifest();
         actions.push(Action::RunInTerminal(form.command(
             settings.istioctl(),
-            settings.helm(),
+            &settings.helm(),
             path.as_deref(),
         )));
         close = true;
@@ -1567,7 +1567,7 @@ pub(super) fn istio_install_guide(
     }
     if form.open && form.charts.idle() && form.method == Method::Helm {
         let helm = Helm {
-            binary: settings.helm().to_string(),
+            binary: settings.helm(),
             entry: None,
         };
         form.charts.start(&ctx, async move {

@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::app::{Action, App};
 use crate::catalog;
+use crate::k8s::helminstall;
 use crate::k8s::istioctl;
 use crate::loadtest::k6install;
 use crate::settings::Settings;
@@ -90,7 +91,9 @@ impl Section {
             }
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
-            Section::Helm => "The Helm program Kaleido runs for chart and release actions.",
+            Section::Helm => {
+                "The Helm program Kaleido runs for chart and release actions. Kaleido finds one on this computer automatically and can install its own."
+            }
             Section::Istio => {
                 "The istioctl program Kaleido uses for Istio actions. Kaleido finds a compatible version automatically and can install it."
             }
@@ -526,6 +529,20 @@ pub struct IstioctlSetup {
     remove: super::helm::Loadable<String>,
 }
 
+/// What the Preferences page knows about helm on this machine, and an install in progress.
+#[derive(Default)]
+pub struct HelmSetup {
+    /// The version to install; empty for the newest release.
+    version: String,
+    found: super::helm::Loadable<Vec<helminstall::Found>>,
+    install: super::helm::Loadable<(String, std::path::PathBuf)>,
+    /// The releases github.com/helm/helm lists.
+    releases: super::helm::Loadable<Vec<String>>,
+    /// The program whose removal is waiting for a second click.
+    confirm: Option<std::path::PathBuf>,
+    remove: super::helm::Loadable<String>,
+}
+
 /// What the Preferences page knows about k6 on this machine, and an install in progress.
 #[derive(Default)]
 pub struct K6Setup {
@@ -556,10 +573,242 @@ pub struct AiSetupState {
 fn helm(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     let mut changed = false;
     group(ui, p, "", |ui| {
-        changed |= setting(ui, p, "Helm binary", "A name on PATH, or a full path", |ui| {
-            super::text_field(ui, &mut app.settings.helm_path, "helm (from PATH)", FIELD_WIDTH).changed()
-        });
+        changed |= setting(
+            ui,
+            p,
+            "Helm binary",
+            "Leave empty and Kaleido picks the helm that chart and release actions run, from its own installs, \
+             PATH and the usual folders. Or give a full path.",
+            |ui| super::text_field(ui, &mut app.settings.helm_path, "found automatically", FIELD_WIDTH).changed(),
+        );
     });
+    changed |= helm_install(ui, app, p);
+    changed
+}
+
+/// The helm programs Kaleido can see, and a way to install one when none is there.
+fn helm_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
+    let ctx = ui.ctx().clone();
+    let configured = app.settings.helm_path.clone();
+    let mut changed = false;
+    let setup = &mut app.helm_setup;
+    setup.found.poll();
+    if setup.install.poll()
+        && let Some(Ok((_, path))) = &setup.install.value
+    {
+        // The installed version is what Kaleido runs too.
+        setup.found = super::helm::Loadable::default();
+        app.settings.helm_path = path.to_string_lossy().into_owned();
+        changed = true;
+    }
+    setup.releases.poll();
+    if setup.releases.idle() {
+        setup
+            .releases
+            .start(&ctx, async { tokio::task::spawn_blocking(helminstall::releases).await? });
+    }
+    if setup.remove.poll() {
+        setup.found = super::helm::Loadable::default();
+    }
+    if setup.found.idle() {
+        setup.found.start(&ctx, async { Ok(helminstall::scan().await) });
+    }
+    let installing = setup.install.loading();
+    let found_versions: Vec<String> = match &setup.found.value {
+        Some(Ok(found)) => found.iter().map(|f| f.version.clone()).collect(),
+        _ => Vec::new(),
+    };
+    let chosen = if configured.trim().is_empty() {
+        None
+    } else {
+        std::fs::canonicalize(configured.trim()).ok()
+    };
+    group(ui, p, "Helm on this computer", |ui| {
+        match &setup.found.value {
+            Some(Ok(found)) if !found.is_empty() => {
+                for f in found {
+                    let active = chosen.is_some() && chosen == std::fs::canonicalize(&f.path).ok();
+                    let ours = helminstall::is_managed(&f.path);
+                    let confirming = setup.confirm.as_ref() == Some(&f.path);
+                    let busy = setup.remove.loading();
+                    let mut ask = false;
+                    let mut cancel = false;
+                    let mut choose = false;
+                    let mut delete = false;
+                    row(
+                        ui,
+                        p,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("helm {}", f.version)).semibold());
+                                if active {
+                                    super::tag(ui, "active", p.accent, p);
+                                }
+                                if ours {
+                                    super::tag(ui, "installed by Kaleido", p.muted, p);
+                                }
+                            });
+                            ui.label(RichText::new(f.path.display().to_string()).size(12.0).color(p.muted));
+                        },
+                        |ui| {
+                            if confirming {
+                                if ui.add(super::Button::new("Cancel", p)).clicked() {
+                                    cancel = true;
+                                }
+                                if ui.add(super::Button::new("Remove", p).danger()).clicked() {
+                                    delete = true;
+                                }
+                            } else {
+                                if ui
+                                    .add_enabled(!busy && !active, super::Button::new("Remove", p))
+                                    .on_hover_text(if ours {
+                                        "Deletes this version from Kaleido's folder"
+                                    } else {
+                                        "Deletes this program from your computer"
+                                    })
+                                    .on_disabled_hover_text(
+                                        "It is the one chart and release actions run. Make another one active first.",
+                                    )
+                                    .clicked()
+                                {
+                                    ask = true;
+                                }
+                                if !active
+                                    && ui
+                                        .add_enabled(!busy, super::Button::new("Use", p).primary())
+                                        .on_hover_text("Makes this the helm that chart and release actions run")
+                                        .clicked()
+                                {
+                                    choose = true;
+                                }
+                            }
+                            false
+                        },
+                    );
+                    if ask {
+                        setup.confirm = Some(f.path.clone());
+                        setup.remove.value = None;
+                    }
+                    if cancel {
+                        setup.confirm = None;
+                    }
+                    if choose {
+                        app.settings.helm_path = f.path.to_string_lossy().into_owned();
+                        changed = true;
+                    }
+                    if delete {
+                        let (path, configured) = (f.path.clone(), configured.clone());
+                        setup.confirm = None;
+                        setup.remove.start(&ctx, async move {
+                            tokio::task::spawn_blocking(move || helminstall::remove(&path, &configured)).await?
+                        });
+                    }
+                }
+            }
+            Some(_) => {
+                setting(
+                    ui,
+                    p,
+                    "None found",
+                    "Neither PATH nor the usual folders have a helm that runs. Install one below.",
+                    |_| false,
+                );
+            }
+            None => {
+                row(
+                    ui,
+                    p,
+                    |ui| {
+                        lead(ui);
+                        ui.label(RichText::new("Looking for helm…").color(p.muted));
+                    },
+                    |_| false,
+                );
+            }
+        }
+        setting(
+            ui,
+            p,
+            "Install helm",
+            "Pick a release from github.com/helm/helm. It is downloaded from get.helm.sh into Kaleido's own folder, \
+             checked against its SHA-256 and becomes the helm that chart and release actions run.",
+            |ui| {
+                // Right to left: the button comes first, then the version beside it.
+                let go = ui
+                    .add_enabled(!installing, super::Button::new("Install", p).primary())
+                    .clicked();
+                if installing {
+                    ui.add(egui::Spinner::new());
+                }
+                match &setup.releases.value {
+                    Some(Ok(list)) if !list.is_empty() => {
+                        if !list.contains(&setup.version) {
+                            setup.version = list[0].clone();
+                        }
+                        let have: Vec<&str> = found_versions.iter().map(String::as_str).collect();
+                        let items: Vec<(String, String)> = list
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let mut notes = Vec::new();
+                                if i == 0 {
+                                    notes.push("latest");
+                                }
+                                if have.contains(&v.as_str()) {
+                                    notes.push("installed");
+                                }
+                                (v.clone(), notes.join(", "))
+                            })
+                            .collect();
+                        let chosen = list.iter().position(|v| *v == setup.version);
+                        let shown = setup.version.clone();
+                        if let Some(i) = super::select_menu(ui, &shown, FIELD_WIDTH, &items, chosen, p) {
+                            setup.version = list[i].clone();
+                        }
+                    }
+                    Some(_) => {
+                        super::text_field(ui, &mut setup.version, "newest (couldn't load the list)", FIELD_WIDTH);
+                    }
+                    None => {
+                        ui.add(egui::Spinner::new());
+                        ui.label(RichText::new("Loading releases…").color(p.muted));
+                    }
+                }
+                if go {
+                    let version = setup.version.clone();
+                    setup.install.start(&ctx, async move {
+                        tokio::task::spawn_blocking(move || helminstall::install(&version)).await?
+                    });
+                }
+                false
+            },
+        );
+    });
+    match &setup.install.value {
+        Some(Ok((version, path))) => {
+            ui.label(
+                RichText::new(format!(
+                    "Installed helm {version}. Chart and release actions run it from {}.",
+                    path.display()
+                ))
+                .color(p.ok)
+                .size(12.0),
+            );
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
+        }
+        None => {}
+    }
+    match &setup.remove.value {
+        Some(Ok(done)) => {
+            ui.label(RichText::new(done).color(p.ok).size(12.0));
+        }
+        Some(Err(e)) => {
+            ui.add(egui::Label::new(RichText::new(e).color(p.error).size(12.0)).wrap());
+        }
+        None => {}
+    }
     changed
 }
 

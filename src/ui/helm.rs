@@ -17,7 +17,7 @@ use crate::theme::Weight as _;
 
 pub fn helm_for(settings: &Settings, entry: &ClusterEntry) -> Helm {
     Helm {
-        binary: settings.helm().to_string(),
+        binary: settings.helm(),
         entry: Some(entry.clone()),
     }
 }

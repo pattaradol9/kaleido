@@ -1,6 +1,7 @@
 pub mod columns;
 pub mod conn;
 pub mod helm;
+pub mod helminstall;
 pub mod istio;
 pub mod istio_history;
 pub mod istio_metrics;

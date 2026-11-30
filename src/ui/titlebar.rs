@@ -1,11 +1,14 @@
 //! The window's own titlebar. The native frame is off, so this bar carries the menus, the history
 //! buttons, the drag area and the window controls, in the spirit of Lens' title bar.
 
+use std::collections::{BTreeMap, HashMap};
+
 use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Stroke, ViewportCommand};
 
 use super::glyph::{self, Icon};
 use super::space;
 use crate::app::Action;
+use crate::settings::ClusterIcon;
 use crate::theme::{self, Palette};
 
 /// Width in physical pixels of the strip along each window edge that resizes the window. In
@@ -26,6 +29,16 @@ pub const WINDOW_RADIUS: u8 = 10;
 /// Room at each end of the bar taken by its buttons: the history buttons (and the menu where the
 /// platform has no menu bar of its own) on the left, the window controls on the right.
 const BUTTONS_RESERVE: f32 = 3.0 * (BUTTON_SIZE.x + space::XS);
+/// Size of the active cluster's icon next to the title, and the gap between them.
+const ICON_SIZE: f32 = 20.0;
+const ICON_GAP: f32 = space::S;
+
+/// The cluster whose icon is shown beside the window title while a cluster screen is open.
+pub struct TitleCluster<'a> {
+    pub id: &'a str,
+    pub textures: &'a HashMap<String, egui::TextureHandle>,
+    pub icons: &'a BTreeMap<String, ClusterIcon>,
+}
 
 /// How wide the window's name may be drawn: the bar less the buttons at either end, so a long
 /// cluster name is cut short of them instead of running under them.
@@ -111,10 +124,12 @@ pub fn release_after_grab(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
 }
 
 /// Draws the bar. `title` is what the window calls itself: the cluster on screen, or the app's own
-/// name while none is open (see [`crate::app::App::title_name`]).
+/// name while none is open (see [`crate::app::App::title_name`]). When a cluster is open,
+/// `cluster` provides its avatar so the titlebar shows the cluster's icon next to its name.
 pub fn show(
     root: &mut egui::Ui,
     title: &str,
+    cluster: Option<TitleCluster<'_>>,
     can_back: bool,
     can_forward: bool,
     p: &Palette,
@@ -152,20 +167,52 @@ pub fn show(
                 pointer_grabbed(&ctx);
             }
 
-            // The name is centred in the bar, on the same line as the buttons and the lights. It is
-            // semibold, and cut short of the buttons at either end rather than run under them.
+            // The name (with the cluster's icon when a cluster is on screen) is centred in the
+            // bar, on the same line as the buttons and the lights. It is semibold, and cut short
+            // of the buttons at either end rather than run under them.
+            let max_width = title_width(bar.width());
+            let show_icon = cluster.is_some() && max_width >= ICON_SIZE;
+            let text_max = if show_icon {
+                (max_width - ICON_SIZE - ICON_GAP).max(0.0)
+            } else {
+                max_width
+            };
             let mut job = egui::text::LayoutJob::simple_singleline(
                 title.to_owned(),
                 egui::FontId::new(super::text::M, theme::semibold()),
                 p.muted,
             );
-            job.wrap = egui::text::TextWrapping::truncate_at_width(title_width(bar.width()));
+            job.wrap = egui::text::TextWrapping::truncate_at_width(text_max);
             let galley = ui.painter().layout_job(job);
-            ui.painter().galley(
-                egui::pos2(bar.center().x - galley.size().x / 2.0, bar.center().y - galley.size().y / 2.0),
-                galley,
-                p.muted,
-            );
+            if let Some(c) = cluster
+                && show_icon
+            {
+                let has_text = text_max > 0.0 && galley.size().x > 0.0;
+                let total_w = if has_text {
+                    ICON_SIZE + ICON_GAP + galley.size().x
+                } else {
+                    ICON_SIZE
+                };
+                let start_x = bar.center().x - total_w / 2.0;
+                let icon_rect = Rect::from_min_size(
+                    egui::pos2(start_x, bar.center().y - ICON_SIZE / 2.0),
+                    egui::vec2(ICON_SIZE, ICON_SIZE),
+                );
+                super::catalog::paint_avatar_at(ui, c.textures, c.icons, c.id, title, icon_rect);
+                if has_text {
+                    ui.painter().galley(
+                        egui::pos2(start_x + ICON_SIZE + ICON_GAP, bar.center().y - galley.size().y / 2.0),
+                        galley,
+                        p.muted,
+                    );
+                }
+            } else {
+                ui.painter().galley(
+                    egui::pos2(bar.center().x - galley.size().x / 2.0, bar.center().y - galley.size().y / 2.0),
+                    galley,
+                    p.muted,
+                );
+            }
             // Announced, so the window's name can be read and picked out by tests.
             drag.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), title)

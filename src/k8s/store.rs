@@ -1,6 +1,7 @@
 //! A live, in-memory mirror of one resource kind, fed by the Kubernetes watch API.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use eframe::egui;
@@ -36,6 +37,8 @@ pub struct Snapshot {
 
 pub struct Store {
     inner: Arc<RwLock<Snapshot>>,
+    /// Whether anyone read the store since its last repaint; see [`Store::read`].
+    looked_at: Arc<AtomicBool>,
     /// The watch feeding the store; `None` for a fixed store.
     task: Option<JoinHandle<()>>,
 }
@@ -50,15 +53,28 @@ impl Drop for Store {
 
 impl Store {
     pub fn start(client: Client, resource: ApiResource, ctx: egui::Context) -> Self {
+        Self::start_trimmed(client, resource, ctx, slim)
+    }
+
+    /// Like [`Store::start`], keeping only what `trim` leaves of each object. Such a store must
+    /// never feed an editor: saving a trimmed object would delete the rest from the cluster.
+    pub fn start_trimmed(
+        client: Client,
+        resource: ApiResource,
+        ctx: egui::Context,
+        trim: fn(DynamicObject) -> DynamicObject,
+    ) -> Self {
         let inner = Arc::new(RwLock::new(Snapshot {
             items: BTreeMap::new(),
             state: StoreState::Loading,
             revision: 0,
         }));
         let api: Api<DynamicObject> = Api::all_with(client, &resource);
-        let task = tokio::spawn(run(api, inner.clone(), ctx));
+        let looked_at = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(run(api, inner.clone(), looked_at.clone(), ctx, trim));
         Self {
             inner,
+            looked_at,
             task: Some(task),
         }
     }
@@ -71,11 +87,24 @@ impl Store {
             state: StoreState::Ready,
             revision: 1,
         }));
-        Self { inner, task: None }
+        Self {
+            inner,
+            looked_at: Default::default(),
+            task: None,
+        }
     }
 
+    /// The current objects. Reading them asks for a repaint on the next change: a store nothing
+    /// on screen reads (another cluster's, a page left long ago) changes without drawing a frame.
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
+        // Set before locking, so a change that this read misses is one that sees the flag.
+        self.looked_at.store(true, Ordering::Relaxed);
         self.inner.read().unwrap()
+    }
+
+    /// How many objects are held, without counting as a look at them.
+    pub fn count(&self) -> usize {
+        self.inner.read().unwrap().items.len()
     }
 
     pub fn get(&self, namespace: &str, name: &str) -> Option<Arc<DynamicObject>> {
@@ -108,7 +137,36 @@ fn slim(mut obj: DynamicObject) -> DynamicObject {
     obj
 }
 
-async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::Context) {
+/// What the sidebar and the custom resource lists read of a CRD: its names and, per version, the
+/// printer columns. The OpenAPI schemas it leaves out were nearly half of all objects in memory.
+pub fn crd_summary(mut obj: DynamicObject) -> DynamicObject {
+    use serde_json::{Map, Value};
+    fn pick(from: &mut Value, fields: &[&str]) -> Value {
+        let picked = fields.iter().filter_map(|&field| {
+            let value = from.get_mut(field)?.take();
+            Some((field.to_string(), value))
+        });
+        Value::Object(picked.collect::<Map<_, _>>())
+    }
+    obj.metadata.managed_fields = None;
+    obj.metadata.annotations = None;
+    let mut spec = obj.data.get_mut("spec").map(Value::take).unwrap_or_default();
+    if let Some(versions) = spec.get_mut("versions").and_then(Value::as_array_mut) {
+        for version in versions {
+            *version = pick(version, &["name", "served", "storage", "additionalPrinterColumns"]);
+        }
+    }
+    obj.data = serde_json::json!({ "spec": pick(&mut spec, &["group", "names", "scope", "versions"]) });
+    obj
+}
+
+async fn run(
+    api: Api<DynamicObject>,
+    inner: Arc<RwLock<Snapshot>>,
+    looked_at: Arc<AtomicBool>,
+    ctx: egui::Context,
+    trim: fn(DynamicObject) -> DynamicObject,
+) {
     let mut stream = watcher(api.clone(), watcher::Config::default()).boxed();
     // Objects of an in-progress relist; swapped in at InitDone so the view never sees half a list.
     let mut pending: BTreeMap<Key, Arc<DynamicObject>> = BTreeMap::new();
@@ -122,7 +180,7 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
             match event {
                 Ok(watcher::Event::Init) => pending.clear(),
                 Ok(watcher::Event::InitApply(obj)) => {
-                    pending.insert(key(&obj), Arc::new(slim(obj)));
+                    pending.insert(key(&obj), Arc::new(trim(obj)));
                     continue;
                 }
                 Ok(watcher::Event::InitDone) => {
@@ -130,7 +188,7 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
                     snap.state = StoreState::Ready;
                 }
                 Ok(watcher::Event::Apply(obj)) => {
-                    snap.items.insert(key(&obj), Arc::new(slim(obj)));
+                    snap.items.insert(key(&obj), Arc::new(trim(obj)));
                     snap.state = StoreState::Ready;
                 }
                 Ok(watcher::Event::Delete(obj)) => {
@@ -145,7 +203,10 @@ async fn run(api: Api<DynamicObject>, inner: Arc<RwLock<Snapshot>>, ctx: egui::C
             snap.revision += 1;
         }
         // A busy cluster sends many events a second; one repaint covers a burst of them.
-        ctx.request_repaint_after(REPAINT_DELAY);
+        // Nobody has read the store since the last one: nothing on screen shows the change.
+        if looked_at.swap(false, Ordering::Relaxed) {
+            ctx.request_repaint_after(REPAINT_DELAY);
+        }
         if failed {
             // Resuming a watch can be silent (bookmarks are hidden by kube-runtime), so
             // waiting for Apply to clear the error can leave a healthy idle cluster red
@@ -303,6 +364,51 @@ mod tests {
         drop(store);
         let _ = release_tx.send(());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn a_crd_summary_keeps_names_and_columns_without_the_schema() {
+        let crd: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "certs.example.com", "resourceVersion": "7"},
+            "spec": {
+                "group": "example.com", "scope": "Namespaced", "conversion": {"strategy": "None"},
+                "names": {"kind": "Cert", "plural": "certs"},
+                "versions": [{
+                    "name": "v1", "served": true, "storage": true,
+                    "additionalPrinterColumns": [{"name": "Ready", "type": "string", "jsonPath": ".status.ready"}],
+                    "schema": {"openAPIV3Schema": {"type": "object"}}
+                }]
+            },
+            "status": {"acceptedNames": {"kind": "Cert"}}
+        }))
+        .unwrap();
+        let titles = |crd: &DynamicObject| -> Vec<String> {
+            crate::k8s::columns::printer_columns(crd)
+                .into_iter()
+                .map(|c| c.title)
+                .collect()
+        };
+        let summary = crd_summary(crd.clone());
+        assert_eq!(titles(&summary), titles(&crd));
+        assert_eq!(titles(&summary), ["Ready"]);
+        assert_eq!(summary.data["spec"]["names"]["plural"], "certs");
+        assert_eq!(summary.data["spec"]["group"], "example.com");
+        assert_eq!(summary.metadata.name.as_deref(), Some("certs.example.com"));
+        assert!(!summary.data.to_string().contains("openAPIV3Schema"));
+        assert!(summary.data.get("status").is_none());
+        // A CRD with nothing in it is summarised too, not a panic.
+        let bare: DynamicObject = serde_json::from_value(serde_json::json!({"metadata": {"name": "x"}})).unwrap();
+        assert_eq!(crd_summary(bare).data["spec"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn counting_is_not_a_look_but_reading_is() {
+        let store = Store::fixed([]);
+        assert_eq!(store.count(), 0);
+        assert!(!store.looked_at.load(Ordering::Relaxed));
+        drop(store.read());
+        assert!(store.looked_at.load(Ordering::Relaxed));
     }
 
     #[test]

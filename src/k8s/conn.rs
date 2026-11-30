@@ -255,6 +255,8 @@ pub struct Connection {
     pub default_namespace: String,
     pub schemas: super::schema::Cache,
     stores: Arc<Mutex<HashMap<String, Arc<Store>>>>,
+    /// See [`Connection::crd_index`].
+    crd_index: std::sync::OnceLock<Arc<Store>>,
     pub metrics: Arc<RwLock<Metrics>>,
     metrics_task: Mutex<Option<JoinHandle<()>>>,
     /// Whether the API server still answers; see [`Link`].
@@ -388,6 +390,7 @@ impl Connection {
             default_namespace,
             schemas: Default::default(),
             stores,
+            crd_index: Default::default(),
             metrics: Arc::new(RwLock::new(Metrics::default())),
             metrics_task: Mutex::new(None),
             link,
@@ -427,6 +430,7 @@ impl Connection {
             default_namespace: "default".into(),
             schemas: Default::default(),
             stores: Arc::new(Mutex::new(stores)),
+            crd_index: Default::default(),
             metrics: Arc::new(RwLock::new(metrics)),
             metrics_task: Mutex::new(None),
             link: Default::default(),
@@ -493,11 +497,32 @@ impl Connection {
         Some(store.clone())
     }
 
+    /// The cluster's CRDs without their schemas (see [`super::store::crd_summary`]), for the
+    /// sidebar and the columns of custom resource lists. Anything that shows or edits a CRD itself
+    /// takes the whole object from [`Connection::store`].
+    pub fn crd_index(&self) -> Option<Arc<Store>> {
+        if self.offline {
+            return self.store(super::kinds::CRD_KEY);
+        }
+        let info = self.resource(super::kinds::CRD_KEY)?;
+        let store = self.crd_index.get_or_init(|| {
+            Arc::new(Store::start_trimmed(
+                self.client.clone(),
+                info.resource,
+                self.ctx.clone(),
+                super::store::crd_summary,
+            ))
+        });
+        Some(store.clone())
+    }
+
     /// How many watches are running and how many objects they hold in memory.
     pub fn watch_stats(&self) -> (usize, usize) {
         let stores = self.stores.lock().unwrap();
-        let objects = stores.values().map(|s| s.read().items.len()).sum();
-        (stores.len(), objects)
+        let running = stores.values().chain(self.crd_index.get());
+        running.fold((0, 0), |(watches, objects), store| {
+            (watches + 1, objects + store.count())
+        })
     }
 
     /// The store for a kind if its watch is already running; never starts one.

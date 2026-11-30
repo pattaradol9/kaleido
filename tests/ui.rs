@@ -1724,6 +1724,52 @@ fn titlebar_names_the_cluster_on_screen() {
     assert_eq!(in_bar(&h, "Tagthai UAT"), 0);
 }
 
+/// While a cluster is open, the titlebar paints its avatar beside its name; on the catalog, the
+/// app title appears without a cluster avatar.
+#[test]
+fn titlebar_shows_the_cluster_icon() {
+    let mut h = harness(1440.0, 900.0);
+    h.state_mut().settings.cluster_icons.insert(
+        kaleido::demo::CLUSTER_ID.into(),
+        kaleido::settings::ClusterIcon {
+            color: Some("#EF4444".into()),
+            image: None,
+            mark: kaleido::settings::AvatarMark::Plain,
+        },
+    );
+    settle(&mut h);
+
+    let bar_height = kaleido::ui::titlebar::bar_height(&h.ctx);
+    let count_red_in_title = |image: &image::RgbaImage| {
+        let mid_x = image.width() / 2;
+        let mut count = 0usize;
+        for y in 4..(bar_height as u32).saturating_sub(4) {
+            for x in mid_x.saturating_sub(150)..(mid_x + 150).min(image.width()) {
+                let p = image.get_pixel(x, y);
+                if p[0] > 220 && p[1] < 90 && p[2] < 90 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+
+    let cluster_img = h.render().expect("render cluster");
+    assert!(
+        count_red_in_title(&cluster_img) >= 200,
+        "expected cluster avatar pixels in titlebar"
+    );
+
+    h.state_mut().screen = Screen::Catalog;
+    settle(&mut h);
+    let catalog_img = h.render().expect("render catalog");
+    assert_eq!(
+        count_red_in_title(&catalog_img),
+        0,
+        "catalog titlebar should not show a cluster avatar"
+    );
+}
+
 /// Middle of the list's header row, in points, at the window size the tests use.
 const HEADER_Y: f32 = 155.0;
 

@@ -185,9 +185,24 @@ pub fn avatar_in(
     size: f32,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    paint_avatar_at(ui, textures, icons, id, name, rect);
+    response
+}
+
+/// Paints a cluster's avatar into `rect` without allocating an interactive widget, for surfaces
+/// like the titlebar whose own drag area covers the whole bar.
+pub fn paint_avatar_at(
+    ui: &egui::Ui,
+    textures: &HashMap<String, egui::TextureHandle>,
+    icons: &BTreeMap<String, crate::settings::ClusterIcon>,
+    id: &str,
+    name: &str,
+    rect: egui::Rect,
+) {
+    let size = rect.width();
     if let Some(texture) = textures.get(id) {
         egui::Image::new(texture).corner_radius(size * 0.24).paint_at(ui, rect);
-        return response;
+        return;
     }
     let icon = icons.get(id);
     let chosen = icon.and_then(|icon| icon.color.as_deref()).and_then(parse_hex);
@@ -201,7 +216,6 @@ pub fn avatar_in(
         &mark,
         name,
     );
-    response
 }
 
 /// The hotbar on the far left: the logo (to the catalog), pinned and connected clusters, and the
