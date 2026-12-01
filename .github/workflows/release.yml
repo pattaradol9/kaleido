@@ -68,7 +68,12 @@ jobs:
         run: |
           # Pinned, so a new packager release can't change the installers between two tags.
           cargo install cargo-packager --locked --version 0.11.8
-          cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+          formats="${{ matrix.formats }}"
+          # WiX MSI ProductVersion rejects non-numeric prerelease suffixes (e.g. -beta.1).
+          if [[ "${{ runner.os }}" == "Windows" && "${{ github.ref_name }}" == *-* ]]; then
+            formats="${formats//,wix/}"
+          fi
+          cargo packager --release --target ${{ matrix.target }} --formats "$formats"
 
       - name: Collect artifacts
         shell: bash
