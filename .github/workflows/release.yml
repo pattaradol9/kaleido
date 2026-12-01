@@ -73,6 +73,8 @@ jobs:
           if [[ "${{ runner.os }}" == "Windows" && "${{ github.ref_name }}" == *-* ]]; then
             formats="${formats//,wix/}"
           fi
+          # AppImage's appimagetool rejects AppRun without group/other execute bits (0755).
+          chmod 0755 ~/.cache/.cargo-packager/AppImage/AppRun-* 2>/dev/null || true
           cargo packager --release --target ${{ matrix.target }} --formats "$formats"
 
       - name: Collect artifacts
