@@ -650,7 +650,10 @@ impl App {
             settings.ui_scale() * settings.display_scale.unwrap_or(display_factor).clamp(0.5, 4.0),
         );
         theme::install_selected_fonts(&cc.egui_ctx, &settings);
-        crate::app_icon::select(&cc.egui_ctx, crate::app_icon::app_icon(&settings.app_icon));
+        let icon = crate::app_icon::app_icon(&settings.app_icon);
+        crate::app_icon::select(&cc.egui_ctx, icon);
+        #[cfg(target_os = "linux")]
+        crate::app_icon::install_launcher_icon(icon);
         let catalog = catalog::load(&settings.kubeconfigs);
         let fitted = settings.window_fitted;
         Self {
@@ -787,7 +790,12 @@ impl App {
     /// Tray commands, and the window's close button: with a tray icon, closing hides the window
     /// instead of ending the process.
     fn window_events(&mut self, ctx: &egui::Context) {
-        if !self.quitting && self.replacement_request.as_ref().is_some_and(|request| request.exists()) {
+        if !self.quitting
+            && self
+                .replacement_request
+                .as_ref()
+                .is_some_and(|request| request.exists())
+        {
             // Unlike the ordinary quit watchdog, replacement must let eframe save and unwind.
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -944,10 +952,12 @@ impl App {
     /// no cluster is open.
     pub fn title_name(&self) -> String {
         match &self.screen {
-            Screen::Cluster(id) => self.catalog.clusters.iter().find(|c| &c.id == id).map_or_else(
-                || APP_NAME.to_string(),
-                |entry| self.cluster_name(entry),
-            ),
+            Screen::Cluster(id) => self
+                .catalog
+                .clusters
+                .iter()
+                .find(|c| &c.id == id)
+                .map_or_else(|| APP_NAME.to_string(), |entry| self.cluster_name(entry)),
             _ => APP_NAME.to_string(),
         }
     }
@@ -1119,22 +1129,22 @@ impl App {
                 (
                     format!("Auto fix {n} objects"),
                     Task::spawn(ctx, async move {
-                    use futures::StreamExt as _;
-                    let failed: Vec<String> = futures::stream::iter(patches)
-                        .map(|(o, patch)| {
-                            let label = o.label();
-                            let conn = conn.clone();
-                            async move {
-                                ops::patch(conn, o.key, o.namespace, o.name, patch)
-                                    .await
-                                    .err()
-                                    .map(|err| format!("{label}: {}", operation_error(&err)))
-                            }
-                        })
-                        .buffer_unordered(BULK_PARALLEL)
-                        .filter_map(futures::future::ready)
-                        .collect()
-                        .await;
+                        use futures::StreamExt as _;
+                        let failed: Vec<String> = futures::stream::iter(patches)
+                            .map(|(o, patch)| {
+                                let label = o.label();
+                                let conn = conn.clone();
+                                async move {
+                                    ops::patch(conn, o.key, o.namespace, o.name, patch)
+                                        .await
+                                        .err()
+                                        .map(|err| format!("{label}: {}", operation_error(&err)))
+                                }
+                            })
+                            .buffer_unordered(BULK_PARALLEL)
+                            .filter_map(futures::future::ready)
+                            .collect()
+                            .await;
                         if failed.is_empty() {
                             Ok(format!("Auto-fixed {n} objects"))
                         } else {
@@ -1537,8 +1547,10 @@ impl App {
                             self.mcp_namespace_tasks.push((id.clone(), task));
                         }
                         None => {
-                            self.mcp_namespaces
-                                .insert(id.clone(), McpNamespaces::Failed("cluster is not in any kubeconfig".into()));
+                            self.mcp_namespaces.insert(
+                                id.clone(),
+                                McpNamespaces::Failed("cluster is not in any kubeconfig".into()),
+                            );
                         }
                     }
                 }
@@ -3193,7 +3205,10 @@ impl App {
                     "kaleido_scale_resource" => format!("Scale to {} replicas", message.arguments["replicas"]),
                     "kaleido_delete_resource" => "Delete resource".into(),
                     "kaleido_exec_pod" => match message.arguments["script"].as_str() {
-                        Some(_) => format!("Run script with sh -c in container {:?}", message.arguments["container"]),
+                        Some(_) => format!(
+                            "Run script with sh -c in container {:?}",
+                            message.arguments["container"]
+                        ),
                         None => format!("Execute command in container {:?}", message.arguments["container"]),
                     },
                     "kaleido_port_forward" => format!(
@@ -3216,7 +3231,11 @@ impl App {
                     message.cluster
                 );
                 let details_key = if message.tool == "kaleido_exec_pod" {
-                    if message.arguments["script"].is_string() { "script" } else { "command" }
+                    if message.arguments["script"].is_string() {
+                        "script"
+                    } else {
+                        "command"
+                    }
                 } else {
                     "payload"
                 };

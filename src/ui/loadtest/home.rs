@@ -12,7 +12,9 @@ use crate::ui::{self as kit, Button, Icon, pad, space, text};
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, actions: &mut Vec<Action>) {
     let p = env.p;
-    let scripts = state.scripts.get_or_insert_with(|| env.library.list_in(&env.cluster_id));
+    let scripts = state
+        .scripts
+        .get_or_insert_with(|| env.library.list_in(&env.cluster_id));
     let history = state.history.get_or_insert_with(|| {
         if env.save {
             reports::list_in(&reports::dir(), &env.cluster_id)

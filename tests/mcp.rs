@@ -189,7 +189,10 @@ fn shell_tool_runs_only_allowlisted_pipes() {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
     );
     assert!(receive(&mut output)["result"].is_object());
-    send(&mut input, json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    send(
+        &mut input,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    );
     // An empty allowlist denies everything.
     call(2, "echo hello", &mut input);
     assert_eq!(receive(&mut output)["result"]["isError"], true);
@@ -207,7 +210,8 @@ fn shell_tool_runs_only_allowlisted_pipes() {
     assert_eq!(value["exit_code"], 0);
     assert_eq!(value["stdout"], "hello\n");
     call(4, "echo hello | grep ell", &mut input);
-    let piped: Value = serde_json::from_str(receive(&mut output)["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let piped: Value =
+        serde_json::from_str(receive(&mut output)["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(piped["stdout"], "hello\n");
     // Unallowlisted segment, separators and other shell syntax stay denied.
     call(5, "echo hello | tr a-z A-Z", &mut input);

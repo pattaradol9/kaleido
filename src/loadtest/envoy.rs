@@ -299,16 +299,14 @@ fn route_matches(matcher: &Value, target: &HttpTarget) -> Option<bool> {
     {
         path.strip_prefix(&normalize(prefix))
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    } else if let Some(regex) = matcher
-        .pointer("/safe_regex/regex")
-        .or_else(|| matcher.pointer("/safeRegex/regex"))
-        .and_then(Value::as_str)
-    {
+    } else {
+        let regex = matcher
+            .pointer("/safe_regex/regex")
+            .or_else(|| matcher.pointer("/safeRegex/regex"))
+            .and_then(Value::as_str)?;
         regex::Regex::new(&format!("^(?:{regex})$"))
             .ok()?
             .is_match(&target.path)
-    } else {
-        return None;
     };
     if !matches {
         return Some(false);

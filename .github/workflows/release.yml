@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
+          - { os: [self-hosted, Linux, X64, kaleido], target: x86_64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb,appimage,pacman" }
           - { os: macos-latest, target: aarch64-apple-darwin, formats: "app,dmg" }
           - { os: macos-15-intel, target: x86_64-apple-darwin, formats: "app,dmg" }
@@ -96,7 +96,7 @@ jobs:
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, kaleido]
     steps:
       - uses: actions/download-artifact@v4
         with:

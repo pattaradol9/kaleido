@@ -44,19 +44,33 @@ fn usual_dirs() -> Vec<String> {
         .iter()
         .map(|rel| format!("{home}/{rel}"))
         .collect();
-    dirs.extend(["/snap/bin", "/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin", "/opt/homebrew/sbin"].map(String::from));
+    dirs.extend(
+        [
+            "/snap/bin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+        ]
+        .map(String::from),
+    );
     dirs.retain(|dir| std::path::Path::new(dir).is_dir());
     dirs
 }
 
 /// The `PATH` line from `env` output, which every shell (bash, zsh, fish, sh) prints the same way.
 fn path_from_env(env_output: &str) -> Option<String> {
-    env_output.lines().find_map(|line| line.strip_prefix("PATH=")).map(str::to_string)
+    env_output
+        .lines()
+        .find_map(|line| line.strip_prefix("PATH="))
+        .map(str::to_string)
 }
 
 fn login_shell_path() -> Option<String> {
     // The user's shell, else a POSIX shell that every system has.
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty() && std::path::Path::new(s).exists());
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty() && std::path::Path::new(s).exists());
     let shell = shell.unwrap_or_else(|| "/bin/sh".into());
     // `env` rather than `$PATH`: fish keeps PATH as a list, which `$PATH` would print space-separated.
     let mut child = login_shell_command(&shell, &format!("printf '{MARK}'; env; printf '{MARK}'"))

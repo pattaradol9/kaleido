@@ -1,7 +1,9 @@
 //! The app icon styles offered in Preferences, and putting the chosen one on the window, the Dock
 //! or taskbar and the in-app logo (the tray takes it from [`crate::tray`]).
 //!
-//! The installed bundle and the executable always carry Classic, so a closed app shows that one.
+//! The installed bundle and the executable always carry Classic, so a closed app shows that one. On
+//! Linux the launcher icon in the user's icon theme follows the choice instead (see
+//! [`install_launcher_icon`]).
 //! The pictures are rendered from `assets/icon*.svg` by `assets/build-icons.sh`.
 
 use std::sync::Arc;
@@ -14,7 +16,8 @@ pub struct AppIcon {
     pub name: &'static str,
     /// The tile at 128 px with no margin around it, for drawing inside the app.
     pub logo: &'static [u8],
-    /// The tile at 256 px, for the window and the Dock.
+    /// The tile at 256 px, for the window and the Dock. Linux draws its own tile from `logo`.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     window: &'static [u8],
     /// The tray picture. On Linux the panel shows it as a bare picture, with no tile around it, so
     /// there it is the mark alone.
@@ -55,6 +58,21 @@ pub fn app_icon(id: &str) -> &'static AppIcon {
 impl AppIcon {
     /// The picture the window system is given.
     pub fn window_icon(&self) -> egui::IconData {
+        #[cfg(target_os = "linux")]
+        {
+            // The Dock draws this picture for the running app, so it gets the same tile as the
+            // launcher icon: without the margin the tile would look small beside the other apps.
+            let logo = image::load_from_memory_with_format(self.logo, image::ImageFormat::Png)
+                .expect("the bundled app logo is a valid PNG")
+                .to_rgba8();
+            let tile = image::imageops::resize(&opaque_part(&logo), 256, 256, image::imageops::FilterType::Lanczos3);
+            egui::IconData {
+                rgba: tile.into_raw(),
+                width: 256,
+                height: 256,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         eframe::icon_data::from_png_bytes(self.window).expect("the bundled app icon is a valid PNG")
     }
 }
@@ -80,6 +98,8 @@ pub fn selected(ctx: &egui::Context) -> &'static AppIcon {
 /// Switches the running app to `icon`.
 pub fn apply(ctx: &egui::Context, icon: &AppIcon) {
     select(ctx, icon);
+    #[cfg(target_os = "linux")]
+    install_launcher_icon(icon);
     let image = icon.window_icon();
     // winit has no window icon on macOS: the Dock tile is the application's to set.
     #[cfg(target_os = "macos")]
@@ -140,6 +160,193 @@ fn premultiplied(rgba: &[u8]) -> Vec<u8> {
             [scale(pixel[0]), scale(pixel[1]), scale(pixel[2]), pixel[3]]
         })
         .collect()
+}
+
+/// The sizes of the launcher icon the Linux icon theme gets. The logo is the largest picture with no
+/// margin around the tile, so it is the largest size written; the theme scales it up beyond that.
+#[cfg(target_os = "linux")]
+const LAUNCHER_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 128];
+
+/// On Linux the launcher and the Dock draw the icon named by the desktop entry (`Icon=`), looked up
+/// in the user's icon theme, and Wayland ignores the window icon. So the chosen style is written
+/// there, and the entry is pointed at it. The shell keeps the icon of a name it has already loaded,
+/// which is why each style other than Classic gets a name of its own.
+#[cfg(target_os = "linux")]
+pub fn install_launcher_icon(icon: &AppIcon) {
+    let Some(data) = dirs::data_dir() else {
+        return;
+    };
+    let theme = data.join("icons").join("hicolor");
+    let name = launcher_name(icon);
+    match write_launcher_icon(&theme, &name, icon) {
+        Ok(true) => refresh_icon_cache(&theme),
+        Ok(false) => {}
+        Err(err) => tracing::warn!("updating the launcher icon: {err:#}"),
+    }
+    if let Err(err) = point_desktop_entry(&data.join("applications").join("kaleido.desktop"), &name) {
+        tracing::warn!("updating the desktop entry: {err:#}");
+    }
+}
+
+/// The icon name for `icon`: Classic keeps the installer's `kaleido`.
+#[cfg(target_os = "linux")]
+fn launcher_name(icon: &AppIcon) -> String {
+    if icon.id == APP_ICONS[0].id {
+        "kaleido".into()
+    } else {
+        format!("kaleido-{}", icon.id)
+    }
+}
+
+/// Sets the `Icon=` line of the user's Kaleido desktop entry to `name`. An entry that does not exist
+/// is left alone: Kaleido does not create one.
+#[cfg(target_os = "linux")]
+fn point_desktop_entry(path: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let wanted = format!("Icon={name}");
+    if !text.lines().any(|line| line.starts_with("Icon=") && line != wanted) {
+        return Ok(());
+    }
+    let mut updated = String::new();
+    for line in text.lines() {
+        updated.push_str(if line.starts_with("Icon=") { &wanted } else { line });
+        updated.push('\n');
+    }
+    Ok(std::fs::write(path, updated)?)
+}
+
+/// Writes `icon` into the icon `theme` under `name`, returning whether anything changed.
+#[cfg(target_os = "linux")]
+fn write_launcher_icon(theme: &std::path::Path, name: &str, icon: &AppIcon) -> anyhow::Result<bool> {
+    use anyhow::Context as _;
+    let file = |size: u32| {
+        theme
+            .join(format!("{size}x{size}"))
+            .join("apps")
+            .join(format!("{name}.png"))
+    };
+    let source = image::load_from_memory_with_format(icon.logo, image::ImageFormat::Png)
+        .context("reading the app logo")?
+        .to_rgba8();
+    let tile = opaque_part(&source);
+    let mut changed = false;
+    for size in LAUNCHER_SIZES {
+        let scaled = image::imageops::resize(&tile, size, size, image::imageops::FilterType::Lanczos3);
+        let mut png = std::io::Cursor::new(Vec::new());
+        scaled.write_to(&mut png, image::ImageFormat::Png)?;
+        let bytes = png.into_inner();
+        let path = file(size);
+        if std::fs::read(&path).ok().as_deref() == Some(bytes.as_slice()) {
+            continue;
+        }
+        std::fs::create_dir_all(path.parent().context("icon path has no folder")?)?;
+        std::fs::write(&path, &bytes)?;
+        changed = true;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    // Copies at sizes not written here, from an earlier install, would still be picked for large
+    // requests, so they go.
+    for stale in [256, 512] {
+        match std::fs::remove_file(file(stale)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(true)
+}
+
+/// The part of `image` that is not transparent, stretched to a square. The logos keep a margin of
+/// transparent pixels around the tile, which would make the tile smaller than the icons beside it.
+#[cfg(target_os = "linux")]
+fn opaque_part(image: &image::RgbaImage) -> image::RgbaImage {
+    let (mut x0, mut y0, mut x1, mut y1) = (image.width(), image.height(), 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] > 0 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        return image.clone();
+    }
+    let part = image::imageops::crop_imm(image, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image();
+    let side = part.width().max(part.height());
+    image::imageops::resize(&part, side, side, image::imageops::FilterType::Lanczos3)
+}
+
+/// GTK reads the theme's cache in preference to the PNGs, so the cache is rebuilt for the change to
+/// show.
+#[cfg(target_os = "linux")]
+fn refresh_icon_cache(theme: &std::path::Path) {
+    let rebuilt = std::process::Command::new("gtk-update-icon-cache")
+        // `-t`: the user's theme folder has no index.theme, which the tool would otherwise require.
+        .args(["-q", "-f", "-t"])
+        .arg(theme)
+        .status();
+    if !matches!(rebuilt, Ok(status) if status.success()) {
+        tracing::warn!("gtk-update-icon-cache did not run; the launcher may keep the old icon");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn launcher_icon_is_written_at_every_size_and_stale_copies_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, size: u32| dir.path().join(format!("{size}x{size}/apps/{name}.png"));
+        let stale = file("kaleido", 512);
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"old").unwrap();
+
+        let classic = launcher_name(app_icon("classic"));
+        assert_eq!(classic, "kaleido");
+        assert!(write_launcher_icon(dir.path(), &classic, app_icon("classic")).unwrap());
+        assert!(!stale.exists());
+
+        let midnight = launcher_name(app_icon("midnight"));
+        assert_eq!(midnight, "kaleido-midnight");
+        assert!(write_launcher_icon(dir.path(), &midnight, app_icon("midnight")).unwrap());
+        for size in LAUNCHER_SIZES {
+            let (w, h) = image::image_dimensions(file(&midnight, size)).unwrap();
+            assert_eq!((w, h), (size, size));
+        }
+        // The tile fills the picture: its opaque part is the whole 128 px image edge to edge.
+        let corner = image::open(file(&classic, 128)).unwrap().to_rgba8();
+        assert!(
+            corner
+                .enumerate_pixels()
+                .filter(|(x, y, _)| *x == 0 || *y == 0)
+                .any(|(_, _, p)| p[3] > 0)
+        );
+        // The same style again changes nothing.
+        assert!(!write_launcher_icon(dir.path(), &midnight, app_icon("midnight")).unwrap());
+    }
+
+    #[test]
+    fn desktop_entry_points_at_the_chosen_icon_and_nothing_else_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kaleido.desktop");
+        std::fs::write(&path, "[Desktop Entry]\nName=Kaleido\nIcon=kaleido\nExec=kaleido\n").unwrap();
+
+        point_desktop_entry(&path, "kaleido-midnight").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[Desktop Entry]\nName=Kaleido\nIcon=kaleido-midnight\nExec=kaleido\n"
+        );
+        // A missing entry is not created.
+        let missing = dir.path().join("none.desktop");
+        point_desktop_entry(&missing, "kaleido").unwrap();
+        assert!(!missing.exists());
+    }
 }
 
 #[cfg(test)]

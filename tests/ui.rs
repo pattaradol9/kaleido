@@ -1726,7 +1726,11 @@ fn titlebar_names_the_cluster_on_screen() {
             .count()
     };
 
-    assert_eq!(in_bar(&h, "demo-cluster"), 1, "the bar should name the cluster on screen");
+    assert_eq!(
+        in_bar(&h, "demo-cluster"),
+        1,
+        "the bar should name the cluster on screen"
+    );
     assert_eq!(in_bar(&h, kaleido::app::APP_NAME), 0);
 
     // A cluster the user renamed shows that name, exactly as the catalog does.
@@ -2021,10 +2025,7 @@ fn a_double_click_on_a_border_restores_the_default_widths() {
         (moved[1] - moved[0]) <= (original[1] - original[0]) - 22.0,
         "the column keeps its dragged width: {original:?} -> {moved:?}"
     );
-    assert!(
-        moved[0] >= original[0],
-        "Name gives way: {original:?} -> {moved:?}"
-    );
+    assert!(moved[0] >= original[0], "Name gives way: {original:?} -> {moved:?}");
     let at = egui::pos2(moved[1], HEADER_Y);
     h.event(egui::Event::PointerMoved(at));
     h.step();

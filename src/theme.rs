@@ -1450,7 +1450,10 @@ mod tests {
     fn the_cjk_candidate_resolves_from_an_fc_list_listing() {
         let listing = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc: Noto Sans CJK:style=Regular\n\
                        /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf: DejaVu Sans Mono:style=Book\n";
-        let script = SCRIPT_FALLBACKS.iter().find(|script| script.name == CJK_FONT_ID).unwrap();
+        let script = SCRIPT_FALLBACKS
+            .iter()
+            .find(|script| script.name == CJK_FONT_ID)
+            .unwrap();
         assert_eq!(
             script_candidate(script, listing, &[]).as_deref(),
             Some("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")

@@ -104,7 +104,10 @@ pub fn validate_mutation(tool: &str, args: &Value, conn: &crate::k8s::conn::Conn
             if let Some(script) = args["script"].as_str() {
                 // A script is one JSON string, so the confirmation dialog shows it whole; real
                 // newlines are fine for sh, carriage returns would hide a second line.
-                anyhow::ensure!(args["command"].as_array().is_none_or(Vec::is_empty), "specify either command or script");
+                anyhow::ensure!(
+                    args["command"].as_array().is_none_or(Vec::is_empty),
+                    "specify either command or script"
+                );
                 anyhow::ensure!(
                     !script.is_empty()
                         && script.len() <= 8192

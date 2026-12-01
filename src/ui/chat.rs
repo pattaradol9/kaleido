@@ -3953,7 +3953,11 @@ fn image_texture(
     // The display copy stays under [`TEXTURE_MAX_EDGE`]: no chat card draws an image larger
     // than that, and the staged data the model reads is already capped on its own.
     let decoded = if decoded.width().max(decoded.height()) > TEXTURE_MAX_EDGE {
-        decoded.resize(TEXTURE_MAX_EDGE, TEXTURE_MAX_EDGE, image::imageops::FilterType::Triangle)
+        decoded.resize(
+            TEXTURE_MAX_EDGE,
+            TEXTURE_MAX_EDGE,
+            image::imageops::FilterType::Triangle,
+        )
     } else {
         decoded
     };

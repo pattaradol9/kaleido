@@ -134,11 +134,7 @@ fn route_matches(findings: &mut Vec<Finding>, target: &str, route: &serde_json::
 
 fn authorization_policies(findings: &mut Vec<Finding>, data: &Data) {
     for policy in &data.authz_policies {
-        let target = format!(
-            "AuthorizationPolicy {}/{}",
-            util::namespace(policy),
-            util::name(policy)
-        );
+        let target = format!("AuthorizationPolicy {}/{}", util::namespace(policy), util::name(policy));
         // An AuthorizationPolicy without an action is an ALLOW policy, and breadth in an allow rule
         // is exposure. Deny and audit rules are left alone: breadth is the point of a deny.
         let action = util::str_at(policy, "/spec/action");
@@ -277,9 +273,7 @@ fn operations(findings: &mut Vec<Finding>, rule_target: &str, to: &[serde_json::
                         "The rule allows paths by the prefix \"{}\", which matches every path under it — one rule now guards a whole subtree, and a path added under it later joins the rule without a review.",
                         path
                     ),
-                    format!(
-                        "Prefer exact path entries for what the callers really use; if a subtree is meant to be open under the same rule, say so in the rule's comment or a review note."
-                    ),
+                    "Prefer exact path entries for what the callers really use; if a subtree is meant to be open under the same rule, say so in the rule's comment or a review note.".to_string(),
                 ));
             }
         }
@@ -320,7 +314,10 @@ mod tests {
             ]}
         }))];
         let findings = scan(&data);
-        let catch_all = findings.iter().find(|f| f.check == "MESH-VS-CATCH-ALL").expect("catch-all");
+        let catch_all = findings
+            .iter()
+            .find(|f| f.check == "MESH-VS-CATCH-ALL")
+            .expect("catch-all");
         assert_eq!(catch_all.severity, Severity::High);
         // The catch-all as the only route is normal; nothing else fires on it.
         let mut data2 = empty_data("v1.31.0");
@@ -347,8 +344,14 @@ mod tests {
             ]}
         }))];
         let findings = scan(&data);
-        assert!(findings.iter().any(|f| f.check == "MESH-VS-PREFIX-UNSEGMENTED"), "/api swallows /apiv2");
-        assert!(findings.iter().any(|f| f.check == "MESH-VS-PREFIX-STAR"), "/api/* is a literal prefix");
+        assert!(
+            findings.iter().any(|f| f.check == "MESH-VS-PREFIX-UNSEGMENTED"),
+            "/api swallows /apiv2"
+        );
+        assert!(
+            findings.iter().any(|f| f.check == "MESH-VS-PREFIX-STAR"),
+            "/api/* is a literal prefix"
+        );
         assert!(!findings.iter().any(|f| f.why.contains("/ok/")), "/ok/ is segment-safe");
     }
 
@@ -388,12 +391,25 @@ mod tests {
             ]}
         }))];
         let findings = scan(&data);
-        let no_from = findings.iter().find(|f| f.check == "MESH-AUTHZ-ALLOW-NO-FROM").expect("no from");
+        let no_from = findings
+            .iter()
+            .find(|f| f.check == "MESH-AUTHZ-ALLOW-NO-FROM")
+            .expect("no from");
         assert_eq!(no_from.severity, Severity::High);
-        assert!(no_from.why.contains("/api/xxx/*"), "the paths are named: {}", no_from.why);
+        assert!(
+            no_from.why.contains("/api/xxx/*"),
+            "the paths are named: {}",
+            no_from.why
+        );
         // The wildcard path is its own finding on top.
         assert!(findings.iter().any(|f| f.check == "MESH-AUTHZ-PATH-WILDCARD"));
-        assert_eq!(findings.iter().filter(|f| f.check == "MESH-AUTHZ-PATH-WILDCARD").count(), 1);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.check == "MESH-AUTHZ-PATH-WILDCARD")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -405,7 +421,10 @@ mod tests {
             "spec": {"selector": {"matchLabels": {"app": "api"}}, "rules": [{}]}
         }))];
         let findings = scan(&data);
-        let allow_all = findings.iter().find(|f| f.check == "MESH-AUTHZ-ALLOW-ALL").expect("allow all");
+        let allow_all = findings
+            .iter()
+            .find(|f| f.check == "MESH-AUTHZ-ALLOW-ALL")
+            .expect("allow all");
         assert_eq!(allow_all.severity, Severity::Critical);
     }
 
@@ -423,8 +442,14 @@ mod tests {
             ]}
         }))];
         let findings = scan(&data);
-        assert!(findings.iter().any(|f| f.check == "MESH-AUTHZ-SOURCE-WILDCARD"), "principals star");
-        let open = findings.iter().find(|f| f.check == "MESH-AUTHZ-ALLOW-ALL").expect("ip allow all");
+        assert!(
+            findings.iter().any(|f| f.check == "MESH-AUTHZ-SOURCE-WILDCARD"),
+            "principals star"
+        );
+        let open = findings
+            .iter()
+            .find(|f| f.check == "MESH-AUTHZ-ALLOW-ALL")
+            .expect("ip allow all");
         assert_eq!(open.severity, Severity::Critical);
     }
 
@@ -446,8 +471,9 @@ mod tests {
                 ]}
             })),
         ];
-        assert!(scan(&data).is_empty(), "a deny's breadth is the point, and the clean allow raises nothing");
+        assert!(
+            scan(&data).is_empty(),
+            "a deny's breadth is the point, and the clean allow raises nothing"
+        );
     }
-
-
 }

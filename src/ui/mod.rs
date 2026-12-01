@@ -414,8 +414,10 @@ pub fn remove_chip(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(job);
-    let (rect, response) =
-        ui.allocate_exact_size(galley.size() + egui::vec2(7.0 + CLOSE_ZONE + 6.0, 6.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        galley.size() + egui::vec2(7.0 + CLOSE_ZONE + 6.0, 6.0),
+        egui::Sense::click(),
+    );
     // One remove button, not a copy chip with a close box bolted on.
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {text}")));
     let fill = if response.hovered() {
@@ -423,7 +425,13 @@ pub fn remove_chip(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
     } else {
         color.gamma_multiply(0.14)
     };
-    ui.painter().rect(rect, radius::S, fill, Stroke::new(1.0, color.gamma_multiply(0.4)), egui::StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        radius::S,
+        fill,
+        Stroke::new(1.0, color.gamma_multiply(0.4)),
+        egui::StrokeKind::Inside,
+    );
     ui.painter().galley(rect.min + egui::vec2(7.0, 3.0), galley, color);
     Icon::Close.paint(
         ui.painter(),
@@ -432,7 +440,11 @@ pub fn remove_chip(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
         color,
     );
     pointer(response)
-        .on_hover_text(if long { text.to_owned() } else { format!("Click to remove {text}") })
+        .on_hover_text(if long {
+            text.to_owned()
+        } else {
+            format!("Click to remove {text}")
+        })
         .clicked()
 }
 

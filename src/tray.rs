@@ -71,9 +71,22 @@ thread_local! {
     static ICON: std::cell::RefCell<Option<TrayIcon>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The picture for `style`. On Linux the panel shows the app's tile, with no margin around it, at 64
+/// px; elsewhere the tray's own picture.
 fn picture(style: &AppIcon) -> Result<Icon> {
-    let image = eframe::icon_data::from_png_bytes(style.tray)?;
-    Ok(Icon::from_rgba(image.rgba, image.width, image.height)?)
+    #[cfg(target_os = "linux")]
+    {
+        let logo = eframe::icon_data::from_png_bytes(style.logo)?;
+        let tile = image::RgbaImage::from_raw(logo.width, logo.height, logo.rgba)
+            .context("the app logo has the wrong size")?;
+        let small = image::imageops::resize(&tile, 64, 64, image::imageops::FilterType::Lanczos3);
+        Ok(Icon::from_rgba(small.into_raw(), 64, 64)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let image = eframe::icon_data::from_png_bytes(style.tray)?;
+        Ok(Icon::from_rgba(image.rgba, image.width, image.height)?)
+    }
 }
 
 /// The menu items of the tray, by the id their events carry.
@@ -82,6 +95,18 @@ struct Ids {
     updates: MenuId,
     resources: MenuId,
     quit: MenuId,
+}
+
+impl Ids {
+    /// The same ids for every icon built, so an icon rebuilt for a new style keeps its menu events.
+    fn fixed() -> Self {
+        Self {
+            show: MenuId::new("kaleido.show"),
+            updates: MenuId::new("kaleido.updates"),
+            resources: MenuId::new("kaleido.resources"),
+            quit: MenuId::new("kaleido.quit"),
+        }
+    }
 }
 
 impl Tray {
@@ -122,14 +147,17 @@ impl Tray {
         Ok(Self { ids })
     }
 
-    /// Redraws the icon in another style, on the GTK thread; a failure there is only logged.
+    /// Shows the icon in another style, on the GTK thread; a failure there is only logged. The panel
+    /// keeps the picture of an indicator it already shows, so the indicator is built again: the old
+    /// one is dropped first, and the new one appears with the new picture.
     #[cfg(target_os = "linux")]
     pub fn set_icon(&self, style: &'static AppIcon) -> Result<()> {
         gtk::glib::idle_add_once(move || {
-            ICON.with_borrow(|icon| {
-                let Some(icon) = icon else { return };
-                if let Err(err) = picture(style).and_then(|picture| Ok(icon.set_icon(Some(picture))?)) {
-                    tracing::warn!("changing the tray icon: {err}");
+            ICON.with_borrow_mut(|icon| {
+                *icon = None;
+                match Self::build(style) {
+                    Ok((tray, _)) => *icon = Some(tray),
+                    Err(err) => tracing::warn!("changing the tray icon: {err}"),
                 }
             });
         });
@@ -137,10 +165,11 @@ impl Tray {
     }
 
     fn build(style: &AppIcon) -> Result<(TrayIcon, Ids)> {
-        let show = MenuItem::new("Open Kaleido", true, None);
-        let updates = MenuItem::new("Check for updates", true, None);
-        let resources = MenuItem::new("Resource usage", true, None);
-        let quit = MenuItem::new("Quit Kaleido", true, None);
+        let ids = Ids::fixed();
+        let show = MenuItem::with_id(ids.show.clone(), "Open Kaleido", true, None);
+        let updates = MenuItem::with_id(ids.updates.clone(), "Check for updates", true, None);
+        let resources = MenuItem::with_id(ids.resources.clone(), "Resource usage", true, None);
+        let quit = MenuItem::with_id(ids.quit.clone(), "Quit Kaleido", true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &show,
@@ -158,12 +187,6 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(true)
             .build()?;
-        let ids = Ids {
-            show: show.id().clone(),
-            updates: updates.id().clone(),
-            resources: resources.id().clone(),
-            quit: quit.id().clone(),
-        };
         Ok((tray, ids))
     }
 

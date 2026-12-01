@@ -52,19 +52,19 @@ impl Benchmark {
     /// What this benchmark judges, said under the picker.
     pub fn detail(self) -> &'static str {
         match self {
- Benchmark::Kubernetes => {
- "For a cluster this computer controls. The control plane's and etcd's flags are read from their pods in kube-system."
- }
- Benchmark::Gke => {
- "For Google Kubernetes Engine. The control plane is Google's, so its controls are verified with gcloud; workload and policy checks run against the cluster's objects."
- }
- Benchmark::Eks => {
- "For Amazon EKS. The control plane is AWS's, so its controls are verified with the AWS CLI; workload and policy checks run against the cluster's objects."
- }
- Benchmark::Aks => {
- "For Azure Kubernetes Service. The control plane is Azure's, so its controls are verified with az; workload and policy checks run against the cluster's objects."
- }
- }
+            Benchmark::Kubernetes => {
+                "For a cluster this computer controls. The control plane's and etcd's flags are read from their pods in kube-system."
+            }
+            Benchmark::Gke => {
+                "For Google Kubernetes Engine. The control plane is Google's, so its controls are verified with gcloud; workload and policy checks run against the cluster's objects."
+            }
+            Benchmark::Eks => {
+                "For Amazon EKS. The control plane is AWS's, so its controls are verified with the AWS CLI; workload and policy checks run against the cluster's objects."
+            }
+            Benchmark::Aks => {
+                "For Azure Kubernetes Service. The control plane is Azure's, so its controls are verified with az; workload and policy checks run against the cluster's objects."
+            }
+        }
     }
 }
 

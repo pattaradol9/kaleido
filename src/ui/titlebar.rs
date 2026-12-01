@@ -208,15 +208,16 @@ pub fn show(
                 }
             } else {
                 ui.painter().galley(
-                    egui::pos2(bar.center().x - galley.size().x / 2.0, bar.center().y - galley.size().y / 2.0),
+                    egui::pos2(
+                        bar.center().x - galley.size().x / 2.0,
+                        bar.center().y - galley.size().y / 2.0,
+                    ),
                     galley,
                     p.muted,
                 );
             }
             // Announced, so the window's name can be read and picked out by tests.
-            drag.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), title)
-            });
+            drag.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), title));
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;

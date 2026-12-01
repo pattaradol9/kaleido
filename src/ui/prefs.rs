@@ -628,9 +628,9 @@ fn helm_install(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
     }
     setup.releases.poll();
     if setup.releases.idle() {
-        setup
-            .releases
-            .start(&ctx, async { tokio::task::spawn_blocking(helminstall::releases).await? });
+        setup.releases.start(&ctx, async {
+            tokio::task::spawn_blocking(helminstall::releases).await?
+        });
     }
     if setup.remove.poll() {
         setup.found = super::helm::Loadable::default();
@@ -2546,7 +2546,14 @@ fn namespace_menu_row(ui: &mut egui::Ui, name: &str, checked: bool, p: &Palette)
         if response.hovered() {
             painter.rect_filled(rect, radius::M, p.hover());
         }
-        let check = super::paint_check_box(painter, rect.left() + space::S, rect.center().y, checked, response.hovered(), p);
+        let check = super::paint_check_box(
+            painter,
+            rect.left() + space::S,
+            rect.center().y,
+            checked,
+            response.hovered(),
+            p,
+        );
         let left = check.right() + space::S + space::XXS;
         let right = rect.right() - space::S;
         let font = if checked {
@@ -2559,11 +2566,13 @@ fn namespace_menu_row(ui: &mut egui::Ui, name: &str, checked: bool, p: &Palette)
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         let galley = painter.layout_job(job);
-        painter.galley(egui::pos2(left, rect.center().y - galley.size().y / 2.0), galley, p.text);
+        painter.galley(
+            egui::pos2(left, rect.center().y - galley.size().y / 2.0),
+            galley,
+            p.text,
+        );
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn mcp_permissions(
@@ -2741,7 +2750,9 @@ fn mcp_permissions(
                 } else if fetching {
                     "Loading the cluster's namespaces…".to_owned()
                 } else if let Some(error) = &error {
-                    format!("Separate names with commas. An empty list denies all namespaces. Listing namespaces failed: {error}")
+                    format!(
+                        "Separate names with commas. An empty list denies all namespaces. Listing namespaces failed: {error}"
+                    )
                 } else {
                     "Separate names with commas. An empty list denies all namespaces.".to_owned()
                 };
@@ -2754,9 +2765,7 @@ fn mcp_permissions(
                             // A multi-select menu with a filter, like the cluster page's
                             // namespace menu: rows toggle in place and the menu stays open.
                             let id = ui.id().with(("namespace-filter", &cluster.id));
-                            let mut filter = ui
-                                .data_mut(|data| data.get_temp::<String>(id))
-                                .unwrap_or_default();
+                            let mut filter = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
                             let response =
                                 super::select_field(ui, "Add namespace…", FIELD_WIDTH, !namespaces.is_empty(), p);
                             let opening = response.clicked();
@@ -2965,10 +2974,7 @@ fn mcp_capabilities(ui: &mut egui::Ui, p: &Palette, policy: &mut crate::mcp::pol
                 ("kaleido_delete_resource", "Delete resources"),
             ],
         ),
-        (
-            "Local machine",
-            &[("kaleido_run_shell", "Run local shell commands")],
-        ),
+        ("Local machine", &[("kaleido_run_shell", "Run local shell commands")]),
     ];
     ui.label(RichText::new("Disabled capabilities are hidden from clients. Changes also require the appropriate access mode and your approval.").color(p.muted));
     ui.add_space(space::L);

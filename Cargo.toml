@@ -1,10 +1,10 @@
 [package]
 name = "kaleido"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
+license = "Apache-2.0"
 repository = "https://github.com/pattaradol9/kaleido"
-homepage = "https://github.com/pattaradol9/kaleido"
 
 # The in-cluster traffic agent and the wire format shared with the app. A plain `cargo build` at
 # the root still builds only the app; the agent ships as a container image (see crates/agent).

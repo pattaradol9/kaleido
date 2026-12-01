@@ -76,8 +76,10 @@ impl LoadTestState {
     pub fn upload_path(&mut self, ctx: &egui::Context, path: PathBuf, cluster_id: &str) {
         let library = self.library.clone().unwrap_or_else(Library::standard);
         let cluster_id = cluster_id.to_string();
-        self.upload =
-            Some(Task::spawn(ctx, async move { library.upload(&path, &cluster_id).map(Some) }));
+        self.upload = Some(Task::spawn(
+            ctx,
+            async move { library.upload(&path, &cluster_id).map(Some) },
+        ));
     }
 
     /// Types a value for the open script.

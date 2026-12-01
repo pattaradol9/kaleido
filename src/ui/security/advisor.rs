@@ -289,7 +289,7 @@ fn target_row(
 fn target_ref(conn: &Connection, target: &str) -> Option<ObjRef> {
     let (kind, namespace, name, _) = target_parts(target)?;
     let key = conn.resolve_kind(kind).ok()?;
-    Some(ObjRef::new(&key, &namespace, &name))
+    Some(ObjRef::new(&key, namespace, name))
 }
 
 /// The parts of a target string: the kind as people write it, its namespace (empty for

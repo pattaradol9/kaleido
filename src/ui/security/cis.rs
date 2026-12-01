@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, RichText};
 
-use super::{status_color, titled, SecurityState};
+use super::{SecurityState, status_color, titled};
 use crate::security::{Benchmark, CisCheck, CisSection, CisStatus, ScanReport};
 use crate::theme::{Palette, Weight as _};
 use crate::ui as kit;
@@ -233,9 +233,14 @@ fn detail(ui: &mut egui::Ui, check: &CisCheck, close: &mut bool, p: &Palette) {
     ui.add(egui::Label::new(RichText::new(check.title).size(text::XXL).semibold().color(p.text)).wrap());
     ui.add_space(space::XS);
     ui.label(
-        RichText::new(format!("{} · Level {} · {}", check.id, check.level, check.section.title()))
-            .size(text::S)
-            .color(p.muted),
+        RichText::new(format!(
+            "{} · Level {} · {}",
+            check.id,
+            check.level,
+            check.section.title()
+        ))
+        .size(text::S)
+        .color(p.muted),
     );
     ui.add_space(space::M);
     kit::scroll_to_edge(ui, space::XL, |ui| {

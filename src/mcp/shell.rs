@@ -21,9 +21,13 @@ const MAX_STREAM_BYTES: usize = 100_000;
 /// `sh` run more than these plain words: separators, redirection, expansion, unterminated
 /// quotes, control characters. Quoted text stays one argument, so `echo 'a|b'` is one segment.
 pub fn segments(line: &str) -> Result<Vec<Vec<String>>> {
-    anyhow::ensure!(line.len() <= MAX_COMMAND_BYTES, "command exceeds {MAX_COMMAND_BYTES} bytes");
     anyhow::ensure!(
-        line.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80),
+        line.len() <= MAX_COMMAND_BYTES,
+        "command exceeds {MAX_COMMAND_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        line.bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80),
         "control characters are not allowed in a shell command"
     );
     // The scanner only finds unquoted pipe boundaries and forbidden characters; it keeps every
@@ -75,7 +79,10 @@ pub fn segments(line: &str) -> Result<Vec<Vec<String>>> {
     }
     anyhow::ensure!(quote.is_none(), "unterminated quote");
     raw.push(current);
-    anyhow::ensure!(raw.len() <= MAX_SEGMENTS, "at most {MAX_SEGMENTS} pipe segments are allowed");
+    anyhow::ensure!(
+        raw.len() <= MAX_SEGMENTS,
+        "at most {MAX_SEGMENTS} pipe segments are allowed"
+    );
     let mut parts = Vec::new();
     for part in raw {
         let words = crate::ai::tools::shell_split(part.trim());
@@ -123,7 +130,10 @@ pub async fn run(line: &str, cwd: Option<&str>, timeout: Duration) -> Result<Val
         Ok((_, _, status)) => status,
         Err(_) => {
             kill_group(&mut child).await;
-            bail!("shell command timed out after {}s; its processes were killed", timeout.as_secs());
+            bail!(
+                "shell command timed out after {}s; its processes were killed",
+                timeout.as_secs()
+            );
         }
     };
     let status = status.context("shell exited without a status")?;
@@ -218,7 +228,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_captures_exit_code_and_streams() {
-        let value = run("echo hello | tr a-z A-Z", None, Duration::from_secs(10)).await.unwrap();
+        let value = run("echo hello | tr a-z A-Z", None, Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(value["exit_code"], 0);
         assert_eq!(value["stdout"], "HELLO\n");
         assert_eq!(value["stderr"], "");
@@ -227,7 +239,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_reports_failure_and_stderr() {
-        let value = run("sh -c 'echo boom >&2'; exit 3", None, Duration::from_secs(10)).await.unwrap();
+        let value = run("sh -c 'echo boom >&2'; exit 3", None, Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(value["exit_code"], 3);
         assert_eq!(value["stderr"], "boom\n");
     }
@@ -235,20 +249,28 @@ mod tests {
     #[tokio::test]
     async fn run_kills_the_whole_group_on_timeout() {
         let started = Instant::now();
-        let error = run("sleep 10 | sleep 10", None, Duration::from_millis(500)).await.unwrap_err();
+        let error = run("sleep 10 | sleep 10", None, Duration::from_millis(500))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn run_discards_output_beyond_the_cap() {
-        let value = run("head -c 150000 /dev/zero", None, Duration::from_secs(10)).await.unwrap();
+        let value = run("head -c 150000 /dev/zero", None, Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(value["truncated"], true);
         assert_eq!(value["stdout"].as_str().unwrap().len(), MAX_STREAM_BYTES);
     }
 
     #[tokio::test]
     async fn run_rejects_a_missing_working_directory() {
-        assert!(run("echo hi", Some("/no/such/dir"), Duration::from_secs(5)).await.is_err());
+        assert!(
+            run("echo hi", Some("/no/such/dir"), Duration::from_secs(5))
+                .await
+                .is_err()
+        );
     }
 }

@@ -251,7 +251,7 @@ fn add_observations<'a>(
                 let stop = row.hops[..hops]
                     .iter()
                     .position(|hop| hop.problem.is_some())
-                    .map_or(hops, |i| i);
+                    .unwrap_or(hops);
                 row.burst(age, stop, activity.responses, false);
                 row.burst(age, 0, failed, true);
                 row.burst(
@@ -570,6 +570,7 @@ fn draw_endpoint(ui: &mut egui::Ui, row: &Row<'_>, rect: Rect, p: &Palette) {
     endpoint.on_hover_text(tooltip.join("\n"));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_hop(
     ui: &mut egui::Ui,
     index: usize,
@@ -767,11 +768,7 @@ struct Node<'a> {
 
 fn node(ui: &mut egui::Ui, index: usize, rect: Rect, node: Node<'_>, p: &Palette) -> egui::Response {
     let dim = |color: Color32| {
-        if node.dim {
-            p.tint(color, p.panel, 0.55)
-        } else {
-            color
-        }
+        if node.dim { p.tint(color, p.panel, 0.55) } else { color }
     };
     let accent = dim(node.accent);
     let stroke = if node.emphasized {
@@ -979,7 +976,6 @@ mod tests {
         assert!(!arrival_pulses(diagram, &rows).1.is_empty());
     }
 
-
     #[test]
     fn only_fresh_k6_samples_send_particles_and_only_along_shared_hops() {
         let chains = ["main", "other"].map(|name| TrafficChain {
@@ -1026,5 +1022,3 @@ mod tests {
         assert!(rows.iter().all(|r| r.requests == 0 && r.bursts.is_empty()));
     }
 }
-
-

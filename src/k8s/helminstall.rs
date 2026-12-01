@@ -418,7 +418,10 @@ mod tests {
         assert_eq!(checksum_in(text, "helm-v4.3.2-windows-amd64.zip"), None);
         // A hash that isn't SHA-256 is not trusted.
         assert_eq!(
-            checksum_in("short  helm-v4.3.2-linux-amd64.tar.gz", "helm-v4.3.2-linux-amd64.tar.gz"),
+            checksum_in(
+                "short  helm-v4.3.2-linux-amd64.tar.gz",
+                "helm-v4.3.2-linux-amd64.tar.gz"
+            ),
             None
         );
     }

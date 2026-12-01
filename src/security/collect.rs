@@ -301,13 +301,22 @@ mod tests {
     #[test]
     fn a_cluster_without_istio_gets_one_note_not_two_failures() {
         let unavailable = vec![
-            ("virtual services".to_string(), "the cluster does not serve it".to_string()),
-            ("authorization policies".to_string(), "the cluster does not serve it".to_string()),
+            (
+                "virtual services".to_string(),
+                "the cluster does not serve it".to_string(),
+            ),
+            (
+                "authorization policies".to_string(),
+                "the cluster does not serve it".to_string(),
+            ),
             ("nodes".to_string(), "access denied".to_string()),
         ];
         assert!(mesh_note(&unavailable).is_some());
         // One kind served, one missing is a partial install, which stays in the failure list.
-        let partial = vec![("virtual services".to_string(), "the cluster does not serve it".to_string())];
+        let partial = vec![(
+            "virtual services".to_string(),
+            "the cluster does not serve it".to_string(),
+        )];
         assert!(mesh_note(&partial).is_none());
     }
 

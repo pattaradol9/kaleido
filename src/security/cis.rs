@@ -65,12 +65,12 @@ pub fn scan(data: &Data, notes: &mut Vec<String>, benchmark: Benchmark) -> Vec<C
             let apiserver = data
                 .pods
                 .iter()
-                .find(|p| component_of(*p) == "kube-apiserver")
+                .find(|p| component_of(p) == "kube-apiserver")
                 .map(std::sync::Arc::as_ref);
             let etcd = data
                 .pods
                 .iter()
-                .find(|p| component_of(*p) == "etcd")
+                .find(|p| component_of(p) == "etcd")
                 .map(std::sync::Arc::as_ref);
             if apiserver.is_none() {
                 notes.push(
@@ -647,10 +647,8 @@ fn control_plane(data: &Data, apiserver: Option<&kube::api::DynamicObject>) -> V
         1,
         "Ensure that the admission-control plugin includes NodeRestriction",
         if flag_value(&args, "--enable-admission-plugins")
-            .is_some_and(|p| p.split(',').any(|m| m.trim() == "NodeRestriction"))
+            .is_none_or(|p| p.split(',').any(|m| m.trim() == "NodeRestriction"))
         {
-            CisStatus::Pass
-        } else if flag_value(&args, "--enable-admission-plugins").is_none() {
             CisStatus::Pass
         } else {
             CisStatus::Fail
@@ -828,7 +826,7 @@ fn control_plane(data: &Data, apiserver: Option<&kube::api::DynamicObject>) -> V
 
 /// The control-plane component checks read from the controller-manager and scheduler pods.
 fn component_checks(data: &Data, checks: &mut Vec<CisCheck>) {
-    let component_pod = |component: &str| data.pods.iter().find(|p| component_of(*p) == component);
+    let component_pod = |component: &str| data.pods.iter().find(|p| component_of(p) == component);
     let Some(manager) = component_pod("kube-controller-manager") else {
         checks.push(check(
             "CP-17",
@@ -1059,11 +1057,7 @@ fn etcd_checks(etcd: Option<&kube::api::DynamicObject>) -> Vec<CisCheck> {
 }
 
 fn present(args: &[String], flag: &str) -> &'static str {
-    if has_flag(args, flag) {
-        "set"
-    } else {
-        "not set"
-    }
+    if has_flag(args, flag) { "set" } else { "not set" }
 }
 
 /// The kubelet checks, which the API cannot judge; each says how to verify it by hand.
@@ -1771,7 +1765,7 @@ mod tests {
                 "{benchmark:?}: a managed control plane is judged with the cloud's CLI"
             );
             assert!(
-                checks.iter().filter(|c| c.section == CisSection::Etcd).next().is_none(),
+                !checks.iter().any(|c| c.section == CisSection::Etcd),
                 "{benchmark:?}: there is no etcd section for a managed control plane"
             );
             assert!(

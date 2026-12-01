@@ -194,9 +194,9 @@ mod tests {
     fn shell_allowlist_gates_every_pipe_segment() {
         let mut policy = Policy::default();
         let get_pods = vec!["kubectl".into(), "get".into(), "pods".into()];
-        assert!(!policy.permits_shell("kaleido_run_shell", &[get_pods.clone()]));
+        assert!(!policy.permits_shell("kaleido_run_shell", std::slice::from_ref(&get_pods)));
         policy.shell_allowlist.insert("kubectl get".into());
-        assert!(policy.permits_shell("kaleido_run_shell", &[get_pods.clone()]));
+        assert!(policy.permits_shell("kaleido_run_shell", std::slice::from_ref(&get_pods)));
         assert!(!policy.permits_shell(
             "kaleido_run_shell",
             &[vec!["kubectl".into(), "delete".into(), "pod".into()]]
@@ -223,10 +223,12 @@ mod tests {
         blank.shell_allowlist.insert("   ".into());
         assert!(!blank.permits_shell("kaleido_run_shell", &[vec!["echo".into()]]));
         // A saved policy with an empty allowlist omits the key again.
-        assert!(!serde_json::to_value(&policy)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .contains_key("shell_allowlist"));
+        assert!(
+            !serde_json::to_value(&policy)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("shell_allowlist")
+        );
     }
 }

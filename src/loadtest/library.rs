@@ -541,7 +541,9 @@ mod tests {
     #[test]
     fn an_upload_brings_the_files_the_script_asks_for() {
         let (dir, library) = project();
-        let script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
+        let script = library
+            .upload(&dir.path().join("project/tests/main.js"), "one")
+            .unwrap();
         assert_eq!(
             (script.name.as_str(), script.entry.as_str()),
             ("main.js", "tests/main.js")
@@ -603,7 +605,9 @@ mod tests {
     #[test]
     fn nothing_can_be_written_outside_the_scripts_folder() {
         let (dir, library) = project();
-        let mut script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
+        let mut script = library
+            .upload(&dir.path().join("project/tests/main.js"), "one")
+            .unwrap();
         for path in ["../x.js", "/tmp/x.js", "tests/../../x.js", ""] {
             let change = BTreeMap::from([(path.to_string(), "x".to_string())]);
             assert!(library.change(&mut script, &change, Author::Ai, "").is_err(), "{path}");
@@ -622,7 +626,9 @@ mod tests {
     #[test]
     fn a_missing_file_can_be_added_and_secret_values_are_not_saved() {
         let (dir, library) = project();
-        let mut script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
+        let mut script = library
+            .upload(&dir.path().join("project/tests/main.js"), "one")
+            .unwrap();
         library
             .add_file(
                 &mut script,
@@ -647,7 +653,9 @@ mod tests {
     #[test]
     fn scripts_are_listed_per_cluster_and_untagged_ones_belong_to_every_cluster() {
         let (dir, library) = project();
-        let script = library.upload(&dir.path().join("project/tests/main.js"), "one").unwrap();
+        let script = library
+            .upload(&dir.path().join("project/tests/main.js"), "one")
+            .unwrap();
         assert_eq!(library.list_in("one"), std::slice::from_ref(&script));
         assert!(library.list_in("two").is_empty());
         // A script saved before scripts were tagged has no cluster and is listed everywhere.

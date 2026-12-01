@@ -826,19 +826,19 @@ fn facts_grid(ui: &mut egui::Ui, items: &[Stat], p: &Palette, actions: &mut Vec<
             let cell = (ui.available_width() - space::M * (row.len() - 1) as f32) / row.len() as f32;
             ui.horizontal_top(|ui| {
                 for stat in row {
-                ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(cell);
-                    ui.spacing_mut().item_spacing.y = space::XS;
-                    super::caption(ui, stat.label, p);
-                    stat_value(
-                        ui,
-                        stat,
-                        RichText::new(stat.value_or_dash()).size(super::text::M),
-                        true,
-                        p,
-                        actions,
-                    );
-                });
+                    ui.allocate_ui_with_layout(egui::vec2(cell, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(cell);
+                        ui.spacing_mut().item_spacing.y = space::XS;
+                        super::caption(ui, stat.label, p);
+                        stat_value(
+                            ui,
+                            stat,
+                            RichText::new(stat.value_or_dash()).size(super::text::M),
+                            true,
+                            p,
+                            actions,
+                        );
+                    });
                 }
             });
         }

@@ -19,9 +19,11 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Traffic | Network > Traffic installs a small agent on every node, from the app, and shows the HTTP, gRPC, database (Redis, PostgreSQL, MySQL) and DNS traffic between pods live: who called whom (pods and services by name), status, latency, headers and bodies, with a query language, a service map, per-pod capture and pcap export. Ask AI can translate a natural-language request into a validated query using 18 provider presets or a custom OpenAI-compatible endpoint; captured traffic stays local. OpenAI, Anthropic and Gemini use their native APIs. Preferences > AI tests the API key and endpoint, loads the available models, and keeps each provider's key in the OS credential store. Uninstalling deletes one namespace. See [Traffic capture](#traffic-capture). |
 | Helm | Releases: values (edit and upgrade), history and rollback, notes, manifest, uninstall. Charts: repo add and remove, search, README, versions, install. Works with Helm 3 and 4. |
 | Istio upgrade | Istio > Upgrade shows the control planes (revision, version, tags), the namespaces they inject and which proxies still run an older version. The wizard walks an **in-place** or **canary** upgrade one step at a time, for a mesh installed with Helm or with `istioctl` (it detects which): each step shows the command it runs, asks before anything destructive, and waits for the one before it. A canary installs the new revision next to the old one, can bind namespaces to a **revision tag**, relabels and restarts them, moves Helm gateways to it by upgrading their release with the new revision (same name and Service, so routes keep working), and only offers to remove the old control plane once no namespace, tag or proxy uses it. Making the new revision the default comes after that. **Promote a tag** moves a tag to another revision; **Abort a canary** returns the namespaces and removes the canary. It follows [Istio's upgrade guide](https://istio.io/latest/docs/setup/upgrade/); ambient mode is not covered. |
+| Security | Security > Advisor and Security > CIS Benchmarks scan workloads, RBAC, network policies and Istio configuration, show findings and remediation details in a drawer, and offer auto-fix patches where supported. |
+| AI Assistant | Conversational AI chat with cluster read/write tools (writes require confirmation in the app) and **Ask AI** from any object's drawer. Supports OpenAI, Anthropic and Gemini native APIs, 18 provider presets, or a custom OpenAI-compatible endpoint, with API keys stored in the OS credential store. |
 | Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events, with links into the relevant resources and clearer empty, loading and access-denied states. |
 | Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Font size (9 to 20 pt, 12 by default) scales text and controls together: pick it in Preferences or press Ctrl/Cmd and + or -, and 0 to reset. Pick one from the gallery in Preferences (its Resource usage page graphs the app's own memory and CPU and counts what it holds for your clusters), or type "theme" in the command palette, which previews each theme as you move through the list. |
-| App icons | Preferences > Appearance > App icons offers Classic, Midnight, Hologram, Prism, Snow, Neon and Sunset. The choice applies at once to the in-app logo, the window, the Dock or taskbar and the tray, and is kept between runs. A closed app, its installer and the Windows executable keep Classic. Wayland ignores window icons, and the Windows taskbar picks up a new style fully after a restart. |
+| App icons | Preferences > Appearance > App icons offers Classic, Midnight, Hologram, Prism, Snow, Neon and Sunset. The choice applies at once to the in-app logo, the window, the Dock or taskbar and the tray, and is kept between runs. A closed app, its installer and the Windows executable keep Classic. On Linux the choice is also written to the user's icon theme (`~/.local/share/icons/hicolor`, as `kaleido`), so the launcher and the Dock show it too, once the app has run with that style; Wayland ignores window icons. The Windows taskbar picks up a new style fully after a restart. |
 | Navigation | Sidebar groups start collapsed and open automatically for their current page unless manually collapsed. Live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
 
 Empty and unavailable views show a message explaining the state where possible. For resource
@@ -36,6 +38,25 @@ shows "Copied" without covering other controls.
 MCP clients can use Kaleido's cluster access and the running app's traffic capture. See [MCP access](docs/mcp.md) for configuration, permissions and confirmation behavior.
 
 Kaleido also runs an MCP server for AI clients (`kaleido mcp`), with stdio and loopback HTTP transports. Preferences can install client configuration, limit cluster and namespace access, disable individual tools, choose read-only or approved write permissions, and review recent calls. Changes requested through MCP are confirmed in the app; traffic tools read an existing capture and do not start one. See [MCP access](docs/mcp.md) for the full permission model and setup details.
+
+## Install
+
+Download a prebuilt package or archive for your platform from [GitHub Releases](https://github.com/pattaradol9/kaleido/releases/latest) (x86_64 and arm64):
+
+| OS | Formats |
+| --- | --- |
+| Linux | `.deb`, `.AppImage`, pacman (`PKGBUILD`), plain `.tar.gz` |
+| macOS (Apple Silicon, Intel) | `.dmg`, `.app` |
+| Windows | NSIS `-setup.exe`, `.msi` (x64), plain `.zip` |
+
+Builds are not code-signed, so macOS Gatekeeper and Windows SmartScreen warn on first launch.
+
+### Updates
+
+Kaleido checks GitHub for a newer release at launch, and on demand from **About**, **Preferences > About**, or the tray menu (**Check for updates**).
+
+- **Linux (plain binary install):** if Kaleido is not running from an AppImage and its folder is writable, **Download and install** downloads the `.tar.gz`, verifies its SHA-256 checksum against GitHub's asset digest, replaces the binary in place, and lets you **Restart now** into the new version.
+- **macOS, Windows, AppImage, and package-manager installs:** **Download** saves the installer or archive to your Downloads folder (verifying its SHA-256 checksum when provided) and opens the installer or folder so you can update manually. On Apple Silicon Macs running the Intel build under Rosetta, Kaleido picks the native Apple Silicon `.dmg` automatically.
 
 ## Build and run
 
@@ -148,7 +169,7 @@ Which platforms and clusters it works on, the privileges each option needs, and 
   `SYS_PTRACE`. It covers HTTP, gRPC and the database protocols in IPv4; an outgoing non-HTTP call
   shows what the application dialled only once a reply has been seen. Linkerd and Istio ambient mode
   are not covered.
-- **Not yet:** other database protocols, and TLS from programs that don't use OpenSSL and aren't behind
+- **Not covered:** other database protocols, and TLS from programs that don't use OpenSSL and aren't behind
   an Istio sidecar (Go, Java). Connections already
   open when the capture started are picked up at their next new connection; for HTTP/2, PostgreSQL and
   MySQL that means one seen from its first bytes, because header compression, framing and login can't be
@@ -217,7 +238,10 @@ executables. A new style also needs an entry in `src/app_icon.rs`.
   Traffic page, and the service map (graph building, layout and drawing).
 - `src/k8s/traffic_query.rs`: the Traffic page's query language (parser, matching, suggestions).
   `crates/agent` is the agent itself and `crates/proto` the wire format it shares with the app.
-- `src/loadtest/` and `src/ui/loadtest.rs`: the Load Test page (checks, running k6, recording, reports).
+- `src/loadtest/` and `src/ui/loadtest/`: the Load Test page (checks, running k6, recording, reports).
+- `src/security/` and `src/ui/security/`: Security Advisor and CIS Benchmarks (scanning, findings, auto-fix patches).
+- `src/ai/` and `src/ui/chat.rs`: AI Assistant (provider clients, tool calling, chat UI).
+- `src/update.rs`: GitHub release checker, checksum verification, and Linux in-place updater.
 - `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
 - `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
   command palette and preferences. `src/ui/mod.rs` holds the shared widgets and the spacing,
@@ -228,7 +252,6 @@ executables. A new style also needs an entry in `src/app_icon.rs`.
   titlebar differs from the other platforms', so elsewhere the image comparisons report differences
   (the clicks, typing and other checks still hold); CI leaves the UI tests out for that reason.
 
-## Not implemented yet
+## License
 
-Lens' Prometheus charts, node shell (privileged pod), attach to a running process, the extension API,
-Lens ID and team features, and a full conversational AI assistant.
+Kaleido is open-source software licensed under the [Apache License 2.0](LICENSE). Bundled fonts in `assets/fonts` are licensed under the SIL Open Font License.

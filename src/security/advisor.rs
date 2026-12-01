@@ -214,12 +214,12 @@ fn workload(findings: &mut Vec<Finding>, subject: &Subject<'_>) {
     for container in containers(subject.spec) {
         let name = util::vstr(container, "/name");
         let security = security(subject.spec, container);
-        privileged(findings, subject, &name, security);
-        capabilities(findings, subject, &name, security);
-        image(findings, subject, &name, container);
-        escalations(findings, subject, &name, container, security);
-        probes_and_resources(findings, subject, &name, container, subject.bare);
-        host_port(findings, subject, &name, container);
+        privileged(findings, subject, name, security);
+        capabilities(findings, subject, name, security);
+        image(findings, subject, name, container);
+        escalations(findings, subject, name, container, security);
+        probes_and_resources(findings, subject, name, container, subject.bare);
+        host_port(findings, subject, name, container);
     }
     run_as_root(findings, subject, subject.spec);
     seccomp(findings, subject, subject.spec);
@@ -316,7 +316,7 @@ fn image(findings: &mut Vec<Finding>, subject: &Subject<'_>, container: &str, co
     if image.is_empty() {
         return;
     }
-    let reference = image.rsplit('/').next().unwrap_or(&image);
+    let reference = image.rsplit('/').next().unwrap_or(image);
     let pinned = reference.contains('@');
     let tag = reference.split_once(':').map(|(_, t)| t).unwrap_or("");
     if !pinned && (tag.is_empty() || tag == "latest") {
@@ -459,7 +459,7 @@ fn run_as_root(findings: &mut Vec<Finding>, subject: &Subject<'_>, spec: &serde_
         });
         if root {
             let name = util::vstr(container, "/name");
-            says_root.push((name.to_string(), subject.target(&name)));
+            says_root.push((name.to_string(), subject.target(name)));
         }
     }
     for (_, target) in &says_root {
@@ -537,7 +537,7 @@ fn volumes(findings: &mut Vec<Finding>, subject: &Subject<'_>, spec: &serde_json
             if dangerous { "POD-HOSTPATH-NODE" } else { "POD-HOSTPATH" },
             Category::Workloads,
             if dangerous { Severity::Critical } else { Severity::High },
-            subject.target(&name),
+            subject.target(name),
             format!("The volume mounts {shown} from the node,{extra} which links the pod to one node and can expose host files or the container runtime."),
             "Use a PersistentVolumeClaim, an emptyDir or an object store instead of node paths; if the host path is unavoidable, mount the narrowest subdirectory read-only.",
         ));
@@ -924,11 +924,7 @@ pub fn is_fixable(check: &str) -> bool {
 /// The patch is built from the live object so complete arrays survive the JSON merge patch — a
 /// partial `containers` array would replace the whole list. `containers` names the containers a
 /// per-container check fixes. `None` when the check needs judgement rather than a patch.
-pub fn auto_fix(
-    check: &str,
-    obj: &DynamicObject,
-    containers: &[&str],
-) -> Option<(serde_json::Value, &'static str)> {
+pub fn auto_fix(check: &str, obj: &DynamicObject, containers: &[&str]) -> Option<(serde_json::Value, &'static str)> {
     let kind = obj.types.as_ref().map(|t| t.kind.as_str()).unwrap_or("");
     let spec_pointer = match kind {
         "Pod" => "/spec",
@@ -989,7 +985,7 @@ pub fn auto_fix(
 /// A merge patch body with `leaf` placed at `pointer`'s depth, so one value lands inside the object.
 fn nested(pointer: &str, leaf: serde_json::Value) -> serde_json::Value {
     let mut value = leaf;
-    for part in pointer.trim_start_matches('/').split('/').into_iter().rev() {
+    for part in pointer.trim_start_matches('/').split('/').rev() {
         value = serde_json::json!({ part: value });
     }
     value
@@ -1425,8 +1421,7 @@ mod platform_tests {
         ];
         let findings = scan(&data);
         for finding in &findings {
-            let expected = finding.target.contains("kube-system")
-                || finding.target.contains("gke-managed-system");
+            let expected = finding.target.contains("kube-system") || finding.target.contains("gke-managed-system");
             assert_eq!(
                 finding.platform, expected,
                 "{:?} on {} should be platform={expected}",

@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
-use super::{pad, space, text, Button, Icon};
+use super::{Button, Icon, pad, space, text};
 use crate::app::{Action, ClusterView};
 use crate::k8s::conn::Connection;
 use crate::security::{self, Benchmark, CisCheck, Finding, ScanProgress, ScanReport, Severity};
-use crate::task::{poll, Task};
+use crate::task::{Task, poll};
 use crate::theme::{Palette, Weight as _};
 use crate::ui as kit;
 
@@ -181,7 +181,7 @@ fn export_requested(ctx: &egui::Context, state: &mut SecurityState, report: &Sca
     let name = format!(
         "kaleido-security-{}-{}.md",
         context.trim().to_lowercase().replace([' ', '/'], "-"),
-        report.when.strftime("%Y%m%d-%H%M").to_string()
+        report.when.strftime("%Y%m%d-%H%M")
     );
     state.export = Some(Task::spawn(ctx, async move {
         let Some(file) = rfd::AsyncFileDialog::new()
@@ -400,7 +400,7 @@ pub(super) fn markdown(report: &ScanReport, context: &str, benchmark: Benchmark)
     out
 }
 
-/// Shared pieces of the two pages.
+// Shared pieces of the two pages.
 
 /// A card as wide as the page, with a title and an optional note at its right end.
 pub(super) fn titled<R>(

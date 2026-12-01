@@ -5,8 +5,8 @@ pub mod history;
 mod http;
 pub mod install;
 pub mod policy;
-mod shell;
 mod server;
+mod shell;
 
 use anyhow::{Result, bail};
 use rmcp::{ServiceExt, transport::stdio};
