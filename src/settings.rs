@@ -28,6 +28,8 @@ pub struct Settings {
     pub catalog_layout: CatalogLayout,
     /// Colour theme id from [`crate::theme::THEMES`].
     pub theme: String,
+    /// App icon style id from [`crate::app_icon::APP_ICONS`].
+    pub app_icon: String,
     /// Size in points of the interface's body text. The whole interface scales with it.
     pub font_size: f32,
     /// Fonts for chat messages, VS Code style (see [`crate::theme::font_list`]); absent, the
@@ -222,6 +224,7 @@ impl Default for Settings {
             forward_groups: BTreeMap::new(),
             catalog_layout: CatalogLayout::default(),
             theme: "kaleido-dark".into(),
+            app_icon: crate::app_icon::APP_ICONS[0].id.into(),
             font_size: DEFAULT_FONT_SIZE,
             ai_chat_font_family: None,
             cjk_fallback: false,

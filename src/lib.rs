@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod app;
+pub mod app_icon;
 pub mod app_menu;
 pub mod catalog;
 pub mod demo;

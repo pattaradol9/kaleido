@@ -116,6 +116,10 @@ pub mod size {
     pub const TABLE_ROW: f32 = 30.0;
     /// A menu row, and a row in a select's list.
     pub const MENU_ROW: f32 = 30.0;
+    /// An app icon in the picker.
+    pub const APP_ICON: f32 = 52.0;
+    /// A picture in the hotbar: the logo and each cluster's avatar.
+    pub const HOTBAR_ICON: f32 = 36.0;
 }
 
 /// Widths shared by the same kind of thing wherever it appears.
@@ -203,23 +207,68 @@ pub fn margin_xy(x: f32, y: f32) -> Margin {
     Margin::symmetric(x as i8, y as i8)
 }
 
-/// The app logo as a texture, decoded once and kept in egui's memory.
+/// The app logo, in the icon style chosen in Preferences.
 pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
-    let id = egui::Id::new("kaleido-logo");
+    app_icon_texture(ctx, crate::app_icon::selected(ctx))
+}
+
+/// An app icon style as a texture, decoded once and kept in egui's memory.
+fn app_icon_texture(ctx: &egui::Context, style: &crate::app_icon::AppIcon) -> egui::TextureHandle {
+    let id = egui::Id::new(("kaleido-app-icon-texture", style.id));
     if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return texture;
     }
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icons/128x128.png"))
-        .expect("the bundled logo is a valid PNG");
+    let icon = eframe::icon_data::from_png_bytes(style.logo).expect("the bundled logo is a valid PNG");
     let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     // Mipmaps keep the logo smooth when drawn far below its 128px size.
     let options = egui::TextureOptions {
         mipmap_mode: Some(egui::TextureFilter::Linear),
         ..egui::TextureOptions::LINEAR
     };
-    let texture = ctx.load_texture("kaleido-logo", image, options);
+    let texture = ctx.load_texture(format!("kaleido-app-icon-{}", style.id), image, options);
     ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
     texture
+}
+
+/// One app icon style in the picker: its tile over its name, ringed in the accent when chosen.
+pub fn app_icon_choice(
+    ui: &mut egui::Ui,
+    style: &crate::app_icon::AppIcon,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let label_height = text::S + space::L;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(size::APP_ICON + space::L, size::APP_ICON + label_height),
+        egui::Sense::click(),
+    );
+    let name = format!("{} app icon", style.name);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, &name));
+    // Clear of the ring above, which reaches 5 points out.
+    let tile = egui::Rect::from_min_size(
+        egui::pos2(rect.center().x - size::APP_ICON / 2.0, rect.top() + space::XS),
+        egui::Vec2::splat(size::APP_ICON),
+    );
+    egui::Image::new(&app_icon_texture(ui.ctx(), style)).paint_at(ui, tile);
+    let stroke = if selected {
+        Some(Stroke::new(2.0, p.accent))
+    } else if response.hovered() || response.has_focus() {
+        Some(Stroke::new(1.0, p.text.gamma_multiply(0.6)))
+    } else {
+        None
+    };
+    if let Some(stroke) = stroke {
+        ui.painter()
+            .rect_stroke(tile.expand(3.0), radius::L, stroke, egui::StrokeKind::Outside);
+    }
+    ui.painter().text(
+        egui::pos2(rect.center().x, tile.bottom() + space::S),
+        egui::Align2::CENTER_TOP,
+        style.name,
+        egui::FontId::proportional(text::S),
+        if selected { p.text } else { p.muted },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn copied_id() -> egui::Id {

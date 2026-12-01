@@ -9,6 +9,8 @@ use anyhow::Result;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::app_icon::AppIcon;
+
 /// What the user asked for from the tray.
 pub enum Command {
     Show,
@@ -59,8 +61,19 @@ pub fn menu_events() -> Vec<MenuId> {
 pub struct Tray {
     /// On Linux the icon lives on the GTK thread instead; see [`Tray::new`].
     #[cfg(not(target_os = "linux"))]
-    _icon: TrayIcon,
+    icon: TrayIcon,
     ids: Ids,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The icon, on the GTK thread that made it.
+    static ICON: std::cell::RefCell<Option<TrayIcon>> = const { std::cell::RefCell::new(None) };
+}
+
+fn picture(style: &AppIcon) -> Result<Icon> {
+    let image = eframe::icon_data::from_png_bytes(style.tray)?;
+    Ok(Icon::from_rgba(image.rgba, image.width, image.height)?)
 }
 
 /// The menu items of the tray, by the id their events carry.
@@ -74,20 +87,30 @@ struct Ids {
 impl Tray {
     /// Creates the icon on the calling thread, which must be the UI thread.
     #[cfg(not(target_os = "linux"))]
-    pub fn new() -> Result<Self> {
-        let (icon, ids) = Self::build()?;
-        Ok(Self { _icon: icon, ids })
+    pub fn new(style: &'static AppIcon) -> Result<Self> {
+        let (icon, ids) = Self::build(style)?;
+        Ok(Self { icon, ids })
+    }
+
+    /// Redraws the icon in another style.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_icon(&self, style: &'static AppIcon) -> Result<()> {
+        Ok(self.icon.set_icon(Some(picture(style)?))?)
     }
 
     /// Creates the icon. On Linux the tray menu is a GTK widget, and winit does not run GTK: a
     /// thread of its own does, so a click is delivered at once and an idle app draws no frames
     /// just to look for one.
     #[cfg(target_os = "linux")]
-    pub fn new() -> Result<Self> {
+    pub fn new(style: &'static AppIcon) -> Result<Self> {
         let (sender, built) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("kaleido-tray".into()).spawn(move || {
-            match gtk::init().map_err(anyhow::Error::from).and_then(|()| Self::build()) {
-                Ok((_icon, ids)) => {
+            match gtk::init()
+                .map_err(anyhow::Error::from)
+                .and_then(|()| Self::build(style))
+            {
+                Ok((icon, ids)) => {
+                    ICON.set(Some(icon));
                     if sender.send(Ok(ids)).is_ok() {
                         gtk::main();
                     }
@@ -99,7 +122,21 @@ impl Tray {
         Ok(Self { ids })
     }
 
-    fn build() -> Result<(TrayIcon, Ids)> {
+    /// Redraws the icon in another style, on the GTK thread; a failure there is only logged.
+    #[cfg(target_os = "linux")]
+    pub fn set_icon(&self, style: &'static AppIcon) -> Result<()> {
+        gtk::glib::idle_add_once(move || {
+            ICON.with_borrow(|icon| {
+                let Some(icon) = icon else { return };
+                if let Err(err) = picture(style).and_then(|picture| Ok(icon.set_icon(Some(picture))?)) {
+                    tracing::warn!("changing the tray icon: {err}");
+                }
+            });
+        });
+        Ok(())
+    }
+
+    fn build(style: &AppIcon) -> Result<(TrayIcon, Ids)> {
         let show = MenuItem::new("Open Kaleido", true, None);
         let updates = MenuItem::new("Check for updates", true, None);
         let resources = MenuItem::new("Resource usage", true, None);
@@ -114,14 +151,7 @@ impl Tray {
             &quit,
         ])?;
 
-        // On Linux the panel shows the icon as a bare picture, with no tile around it: the app tile
-        // of the 32 px icon turns into a small blob there, so the Linux icon is the flower alone.
-        #[cfg(target_os = "linux")]
-        let png: &[u8] = include_bytes!("../assets/icons/tray-64x64.png");
-        #[cfg(not(target_os = "linux"))]
-        let png: &[u8] = include_bytes!("../assets/icons/32x32.png");
-        let image = eframe::icon_data::from_png_bytes(png)?;
-        let icon = Icon::from_rgba(image.rgba, image.width, image.height)?;
+        let icon = picture(style)?;
         let tray = TrayIconBuilder::new()
             .with_tooltip("Kaleido")
             .with_icon(icon)

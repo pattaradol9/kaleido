@@ -21,6 +21,7 @@ everything here is new Rust code. No Lens source code, assets or branding are re
 | Istio upgrade | Istio > Upgrade shows the control planes (revision, version, tags), the namespaces they inject and which proxies still run an older version. The wizard walks an **in-place** or **canary** upgrade one step at a time, for a mesh installed with Helm or with `istioctl` (it detects which): each step shows the command it runs, asks before anything destructive, and waits for the one before it. A canary installs the new revision next to the old one, can bind namespaces to a **revision tag**, relabels and restarts them, moves Helm gateways to it by upgrading their release with the new revision (same name and Service, so routes keep working), and only offers to remove the old control plane once no namespace, tag or proxy uses it. Making the new revision the default comes after that. **Promote a tag** moves a tag to another revision; **Abort a canary** returns the namespaces and removes the canary. It follows [Istio's upgrade guide](https://istio.io/latest/docs/setup/upgrade/); ambient mode is not covered. |
 | Overviews | Cluster CPU and memory usage, requests and limits (metrics-server), node readiness, warnings. Workloads status cards and recent events, with links into the relevant resources and clearer empty, loading and access-denied states. |
 | Themes | 15 colour themes in the spirit of VS Code: Kaleido Dark and Light, One Dark Pro, Dracula, Nord, Tokyo Night, Catppuccin Mocha and Latte, Gruvbox Dark, Solarized Dark and Light, GitHub Dark and Light, Monokai and Rosé Pine. Each theme also sets the 16 ANSI terminal colours. Font size (9 to 20 pt, 12 by default) scales text and controls together: pick it in Preferences or press Ctrl/Cmd and + or -, and 0 to reset. Pick one from the gallery in Preferences (its Resource usage page graphs the app's own memory and CPU and counts what it holds for your clusters), or type "theme" in the command palette, which previews each theme as you move through the list. |
+| App icons | Preferences > Appearance > App icons offers Classic, Midnight, Hologram, Prism, Snow, Neon and Sunset. The choice applies at once to the in-app logo, the window, the Dock or taskbar and the tray, and is kept between runs. A closed app, its installer and the Windows executable keep Classic. Wayland ignores window icons, and the Windows taskbar picks up a new style fully after a restart. |
 | Navigation | Sidebar groups start collapsed and open automatically for their current page unless manually collapsed. Live counts and a "Find a resource" field (type, then Enter). Command palette (Ctrl+K or Ctrl+Shift+P), back and forward (Alt+Left and Alt+Right), Esc closes the drawer. |
 
 Empty and unavailable views show a message explaining the state where possible. For resource
@@ -202,9 +203,11 @@ Packages land in `target/release/` (or `target/<triple>/release/` with `--target
 live in `[package.metadata.packager]` in `Cargo.toml`. Builds are not code-signed, so macOS
 Gatekeeper and Windows SmartScreen warn on first launch.
 
-The logo is `assets/icon.svg`. `assets/build-icons.sh` renders it to the PNG, `.ico` and `.icns`
-files in `assets/icons/` (needs `resvg` and Python with Pillow). `build.rs` embeds the `.ico` in
-Windows executables.
+The logo is `assets/icon.svg`, the Classic style. The other styles offered in Preferences are
+`assets/icon-<style>.svg`, and `assets/tray*.svg` are the marks without their tile, for the Linux
+panel. `assets/build-icons.sh` renders them to the PNG, `.ico` and `.icns` files in `assets/icons/`
+(needs `resvg` and Python with Pillow). `build.rs` embeds the Classic `.ico` in Windows
+executables. A new style also needs an entry in `src/app_icon.rs`.
 
 ## Layout
 

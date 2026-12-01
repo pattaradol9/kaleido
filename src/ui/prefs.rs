@@ -87,7 +87,7 @@ impl Section {
     fn about(self) -> &'static str {
         match self {
             Section::Appearance => {
-                "The colour theme for the whole window. The command palette (Ctrl+K) also switches themes."
+                "Text size, the app icon and the colour theme. The command palette (Ctrl+K) also switches themes."
             }
             Section::Terminal => "The shell that opens in the dock, and how large its text is.",
             Section::Logs => "How much of a pod's log loads at first, and whether lines show their time.",
@@ -434,6 +434,7 @@ fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
             },
         );
     });
+    app_icons(ui, app, actions, p);
     super::caption(ui, "Theme", p);
     ui.add_space(space::S);
     let current = theme::theme(&app.settings.theme).id;
@@ -452,6 +453,30 @@ fn appearance(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
         });
     }
     changed
+}
+
+/// The app icon styles, side by side.
+fn app_icons(ui: &mut egui::Ui, app: &App, actions: &mut Vec<Action>, p: &Palette) {
+    group(ui, p, "App icons", |ui| {
+        ui.add_space(space::S);
+        ui.label(
+            RichText::new(
+                "Shown in Kaleido, the Dock or taskbar and the tray while it runs. A closed app keeps Classic.",
+            )
+            .size(super::text::S)
+            .color(p.muted),
+        );
+        ui.add_space(space::S);
+        let current = crate::app_icon::app_icon(&app.settings.app_icon).id;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::M, space::M);
+            for style in crate::app_icon::APP_ICONS {
+                if super::app_icon_choice(ui, style, style.id == current, p).clicked() {
+                    actions.push(Action::SetAppIcon(style.id.to_string()));
+                }
+            }
+        });
+    });
 }
 
 fn terminal(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
@@ -3053,7 +3078,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::L;
-            ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(56.0, 56.0)));
+            ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(48.0, 48.0)));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = space::XXS;
                 ui.label(RichText::new("Kaleido").size(super::text::XXL).semibold());

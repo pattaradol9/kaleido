@@ -659,6 +659,27 @@ fn resource_usage_lists_what_the_app_holds() {
 }
 
 #[test]
+fn preferences_appearance_switches_the_app_icon() {
+    let mut h = harness(1280.0, 800.0);
+    // Appearance is the section Preferences opens on.
+    h.state_mut().screen = Screen::Preferences;
+    settle(&mut h);
+    assert_eq!(h.state().settings.app_icon, "classic");
+    for style in kaleido::app_icon::APP_ICONS {
+        assert!(
+            h.query_by_label(&format!("{} app icon", style.name)).is_some(),
+            "the picker lacks {}",
+            style.name
+        );
+    }
+
+    h.get_by_label("Neon app icon").click();
+    settle(&mut h);
+    assert_eq!(h.state().settings.app_icon, "neon");
+    assert_eq!(kaleido::app_icon::selected(&h.ctx).id, "neon");
+}
+
+#[test]
 fn terminal_and_chat_fonts_are_typed_like_vs_code() {
     use kaleido::theme;
 

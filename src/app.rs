@@ -248,6 +248,8 @@ pub enum Action {
     ReloadCatalog,
     CommandPalette,
     SetTheme(String),
+    /// Switches the app icon to a style of [`crate::app_icon::APP_ICONS`].
+    SetAppIcon(String),
     Toast(String, bool),
     /// Hides the window; the app keeps running from the tray.
     HideWindow,
@@ -648,6 +650,7 @@ impl App {
             settings.ui_scale() * settings.display_scale.unwrap_or(display_factor).clamp(0.5, 4.0),
         );
         theme::install_selected_fonts(&cc.egui_ctx, &settings);
+        crate::app_icon::select(&cc.egui_ctx, crate::app_icon::app_icon(&settings.app_icon));
         let catalog = catalog::load(&settings.kubeconfigs);
         let fitted = settings.window_fitted;
         Self {
@@ -1612,6 +1615,15 @@ impl App {
                 theme::apply(ctx, t);
                 self.palette = t.palette;
                 self.settings.theme = t.id.to_string();
+                self.settings.save();
+            }
+            Action::SetAppIcon(id) => {
+                let icon = crate::app_icon::app_icon(&id);
+                crate::app_icon::apply(ctx, icon);
+                if let Some(Err(err)) = self.tray.as_ref().map(|tray| tray.set_icon(icon)) {
+                    tracing::warn!("changing the tray icon: {err}");
+                }
+                self.settings.app_icon = icon.id.to_string();
                 self.settings.save();
             }
             Action::Toast(text, error) => self.toast(text, error),

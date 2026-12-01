@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use eframe::egui;
-use kaleido::{app, shell_env, tray};
+use kaleido::{app, app_icon, settings, shell_env, tray};
 
 // The whole process — UI, watch tasks and the MCP subprocess — allocates through mimalloc, which
 // releases freed heap back to the OS instead of parking it in arena high-water marks like glibc.
@@ -91,14 +91,19 @@ fn main() -> Result<()> {
     // Keep the runtime entered on the UI thread so UI code can `tokio::spawn`.
     let _guard = runtime.enter();
 
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/256x256.png"))?;
     // `--demo` opens a made-up cluster: no kubeconfig, no network, and settings stay untouched.
     let demo = std::env::args().any(|arg| arg == "--demo");
+    // The style chosen in Preferences, known before the window opens so it never shows another.
+    let icon = app_icon::app_icon(&if demo {
+        String::new()
+    } else {
+        settings::Settings::load().app_icon
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kaleido")
             .with_app_id("kaleido")
-            .with_icon(icon)
+            .with_icon(icon.window_icon())
             .with_inner_size(kaleido::display::FALLBACK_WINDOW)
             .with_min_inner_size([960.0, 600.0])
             // macOS keeps its own frame — the rounded corners, the shadow, the resize edges and the
@@ -139,7 +144,7 @@ fn main() -> Result<()> {
             tray::wake_on_events(&cc.egui_ctx);
             let mut app = app::App::new(cc);
             app.set_replacement_request(replacement_request);
-            match tray::Tray::new() {
+            match tray::Tray::new(icon) {
                 Ok(tray) => app.set_tray(tray),
                 Err(err) => tracing::warn!("no tray icon; closing the window will quit: {err}"),
             }

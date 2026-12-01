@@ -14,7 +14,7 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, state: &mut State, actions: &mut Vec
     state.poll();
     let mut next = None;
     ui.vertical_centered(|ui| {
-        ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(72.0, 72.0)));
+        ui.add(egui::Image::new(&super::logo(ui.ctx())).fit_to_exact_size(egui::vec2(64.0, 64.0)));
         ui.add_space(space::M);
         ui.label(RichText::new("Kaleido").size(super::text::XXL).semibold().color(p.text));
         ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(p.muted));

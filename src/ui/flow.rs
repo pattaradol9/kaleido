@@ -58,9 +58,10 @@ pub fn body(ui: &mut egui::Ui, id: &str, extra: f32, add: impl FnOnce(&mut egui:
 pub fn footer(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
     let line = ui.separator().rect.center().y;
     // The items are centred between the line and the bottom edge of the panel: the panel's own
-    // margin below the content counts as part of the bar, not as extra room under it.
+    // margin below the content counts as part of the bar, not as extra room under it. A drawer body
+    // and a page body both pad their bottom by `pad::PANEL`.
     let content = ui.max_rect();
-    let bottom = content.bottom() + space::M;
+    let bottom = content.bottom() + super::pad::PANEL;
     let bar = egui::Rect::from_min_max(
         egui::pos2(content.left(), line),
         egui::pos2(content.right(), bottom.max(line + super::size::CONTROL)),
@@ -170,4 +171,48 @@ pub fn step_row(
         return response.on_hover_text(name).clicked();
     }
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    #[test]
+    fn footer_sits_midway_between_its_line_and_the_panel_edge() {
+        let bottom = std::rc::Rc::new(std::cell::Cell::new(0.0));
+        let seen = bottom.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(480.0, 360.0))
+            .build_ui(move |ui| {
+                seen.set(ui.max_rect().bottom());
+                // The padding of a drawer body and of a page body.
+                egui::Frame::new()
+                    .inner_margin(crate::ui::margin(crate::ui::pad::PANEL))
+                    .show(ui, |ui| {
+                        body(ui, "body", 0.0, |_| {});
+                        footer(
+                            ui,
+                            |_| {},
+                            |ui| {
+                                let _ = ui.add_sized([80.0, crate::ui::size::CONTROL], egui::Button::new("Continue"));
+                            },
+                        );
+                    });
+            });
+        harness.run();
+        let line = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, .. } if points[0].y == points[1].y => Some(points[0].y),
+                _ => None,
+            })
+            .expect("the footer's line");
+        let button = harness.get_by_label("Continue").rect();
+        let (above, below) = (button.top() - line, bottom.get() - button.bottom());
+        assert!((above - below).abs() <= 1.0, "{above} above the button, {below} below");
+    }
 }

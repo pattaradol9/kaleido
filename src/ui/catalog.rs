@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
 
-use super::{margin_xy, radius, space};
+use super::{margin_xy, radius, size, space};
 
 use crate::app::{Action, App, ConnState, Screen};
 use crate::k8s::kinds::Page;
@@ -240,8 +240,10 @@ pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     ui.painter()
                         .rect_filled(rect, radius::L, p.tint(p.text, p.hotbar, amount));
                 }
-                egui::Image::new(&super::logo(ui.ctx()))
-                    .paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(30.0, 30.0)));
+                egui::Image::new(&super::logo(ui.ctx())).paint_at(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size::HOTBAR_ICON)),
+                );
                 logo.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Catalog"));
                 if logo
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -340,7 +342,7 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
         };
         let name = display_name(app, entry);
         let active = matches!(&app.screen, Screen::Cluster(a) if *a == id);
-        let r = cluster_avatar(ui, app, &id, &name, 36.0);
+        let r = cluster_avatar(ui, app, &id, &name, size::HOTBAR_ICON);
         if let Some(index) = pinned.iter().position(|h| *h == id) {
             slots.push((index, r.rect));
             if drag.is_none()

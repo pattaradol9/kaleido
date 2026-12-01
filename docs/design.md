@@ -21,6 +21,7 @@ page.
 | Search | `search_box`, `search_field` |
 | Table | `data_table`, or `data_table_with_selection` when rows can be checked |
 | Segmented choice | `segmented` |
+| App icon style | `app_icon_choice` |
 | Tabs | `tab` |
 | Card | `card` / `card_frame`, `card_rows` for hairline rows inside one |
 | Chip, tag, pill | `chip`, `tag`, `pill` |
@@ -87,6 +88,8 @@ The chat is a reading surface and runs a step larger, with its own scale and lin
 | `size::CONTROL_S` | 22 | Small buttons inside rows and cards |
 | `size::NAV_ROW` | 28 | A sidebar or nav row |
 | `size::MENU_ROW` | 30 | A menu row, a select's list row |
+| `size::APP_ICON` | 52 | An app icon in the picker |
+| `size::HOTBAR_ICON` | 36 | The logo and each cluster's avatar in the hotbar |
 | `size::TABLE_HEADER` | 28 | A table's header row |
 | `size::TABLE_ROW` | 30 | A table's body row |
 | `size::TOP_BAR` | 48 | The cluster top bar |
