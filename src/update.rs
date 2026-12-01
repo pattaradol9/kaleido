@@ -440,7 +440,8 @@ mod tests {
     #[test]
     fn only_newer_versions_count_as_updates() {
         assert!(parse(&release_json("v99.0.0")).unwrap().version > current());
-        assert!(parse(&release_json("v0.0.1")).unwrap().version <= current());
+        assert!(parse(&release_json("v0.0.0")).unwrap().version <= current());
+        assert!(parse(&release_json(&format!("v{}", current()))).unwrap().version <= current());
     }
 
     #[test]
