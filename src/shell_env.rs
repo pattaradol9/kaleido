@@ -59,11 +59,7 @@ fn login_shell_path() -> Option<String> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty() && std::path::Path::new(s).exists());
     let shell = shell.unwrap_or_else(|| "/bin/sh".into());
     // `env` rather than `$PATH`: fish keeps PATH as a list, which `$PATH` would print space-separated.
-    let mut child = Command::new(shell)
-        .args(["-ilc", &format!("printf '{MARK}'; env; printf '{MARK}'")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+    let mut child = login_shell_command(&shell, &format!("printf '{MARK}'; env; printf '{MARK}'"))
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
@@ -74,6 +70,31 @@ fn login_shell_path() -> Option<String> {
     let _ = child.kill();
     let _ = child.wait();
     path_from_env(marked(&out?)?)
+}
+
+/// An interactive login shell running `script`, with only its stdout connected. On Unix it gets a
+/// session of its own, so it has no controlling terminal: an interactive shell otherwise takes the
+/// terminal's foreground for job control, and a program that started `kaleido mcp` from that
+/// terminal is then suspended with `SIGTTIN` on its next read.
+fn login_shell_command(shell: &str, script: &str) -> Command {
+    let mut command = Command::new(shell);
+    command
+        .args(["-ilc", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only the async-signal-safe `setsid` runs between fork and exec.
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+    }
+    command
 }
 
 /// Reads `source` on a thread until it holds the `PATH` between two marks, ends, or `timeout`
@@ -152,6 +173,20 @@ mod tests {
         let path = std::env::var("PATH").unwrap();
         assert!(path.starts_with('/') && path.contains("/usr/bin"), "{path}");
         assert!(path.split(':').count() > 2, "login PATH was not imported: {path}");
+    }
+
+    #[test]
+    fn the_login_shell_cannot_take_the_terminal_from_the_program_that_started_kaleido() {
+        let mut child = super::login_shell_command("/bin/sh", "sleep 5").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: getsid only reads the process table.
+        let session = unsafe { libc::getsid(pid) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            session, pid,
+            "the shell shares our session, so it can reach our controlling terminal"
+        );
     }
 
     #[test]
