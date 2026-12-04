@@ -2165,7 +2165,7 @@ fn kubeconfig(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &P
                 ui.label(RichText::new("Add another kubeconfig file to read clusters from.").color(p.muted));
             },
             |ui| {
-                if super::tool_button(ui, "Add kubeconfig…", p).clicked() {
+                if super::tool_button(ui, "Add kubeconfig", p).clicked() {
                     actions.push(Action::AddKubeconfig);
                 }
                 false
@@ -2377,7 +2377,7 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
                         let busy = app.mcp_install.is_some();
                         let install = row.add_enabled(
                             !busy && !app.settings.read_only,
-                            super::Button::new(if busy { "Installing…" } else { "Install" }, p),
+                            super::Button::new(if busy { "Installing" } else { "Install" }, p),
                         );
                         install.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -2767,7 +2767,7 @@ fn mcp_permissions(
                             let id = ui.id().with(("namespace-filter", &cluster.id));
                             let mut filter = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
                             let response =
-                                super::select_field(ui, "Add namespace…", FIELD_WIDTH, !namespaces.is_empty(), p);
+                                super::select_field(ui, "Add namespace", FIELD_WIDTH, !namespaces.is_empty(), p);
                             let opening = response.clicked();
                             let menu_width = response.rect.width();
                             let mut picked = false;

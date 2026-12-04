@@ -9,7 +9,7 @@ use kube::api::DynamicObject;
 use crate::app::{Action, ClusterView, ObjRef};
 use crate::catalog::{self, ClusterEntry};
 use crate::k8s::conn::Connection;
-use crate::k8s::logs::{LogQuery, LogStream};
+use crate::k8s::logs::{LogBuffer, LogQuery, LogStream, LogTarget};
 use crate::k8s::{ops, util};
 use crate::settings::Settings;
 use crate::task::{self, Task};
@@ -31,10 +31,70 @@ pub struct LogsTab {
     pub query: LogQuery,
     pub containers: Vec<String>,
     stream: LogStream,
-    search: String,
+    selected_pod: Option<String>,
+    search: LogSearch,
     wrap: bool,
     /// The query the current stream was started with; a change restarts the stream.
     started: LogQuery,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum LogSearchMode {
+    #[default]
+    Filter,
+    Search,
+}
+
+#[derive(Default)]
+struct LogSearch {
+    text: String,
+    pattern: Option<regex::Regex>,
+    error: Option<String>,
+    mode: LogSearchMode,
+    active: Option<(usize, usize)>,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    paused_follow: bool,
+}
+
+struct LogRow<'a> {
+    id: usize,
+    text: &'a str,
+    matches: usize,
+}
+
+struct LogSearchResults<'a> {
+    rows: Vec<LogRow<'a>>,
+    jump: Option<usize>,
+    cleared: bool,
+}
+
+impl LogSearch {
+    fn update_pattern(&mut self) {
+        self.active = None;
+        self.pattern = None;
+        self.error = None;
+        if self.text.is_empty() {
+            return;
+        }
+        let advanced = self.mode == LogSearchMode::Search;
+        let mut pattern = if advanced && self.regex {
+            self.text.clone()
+        } else {
+            regex::escape(&self.text)
+        };
+        if advanced && self.whole_word {
+            pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
+        }
+        match regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!(advanced && self.case_sensitive))
+            .build()
+        {
+            Ok(pattern) => self.pattern = Some(pattern),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
 }
 
 pub struct EditTab {
@@ -93,7 +153,7 @@ impl Dock {
     pub fn open_tab(&mut self, kind: DockKind) {
         let title = match &kind {
             DockKind::Terminal(t) => t.label.clone(),
-            DockKind::Logs(l) => format!("Logs: {}", l.query.pod),
+            DockKind::Logs(l) => format!("Logs: {}", l.query.target.name()),
             DockKind::Edit(e) => format!("Edit: {}", e.obj.name),
             DockKind::Create(_) => "Create resource".into(),
         };
@@ -182,7 +242,8 @@ impl DockKind {
             query,
             containers,
             stream,
-            search: String::new(),
+            selected_pod: None,
+            search: LogSearch::default(),
             wrap: false,
         }))
     }
@@ -536,145 +597,494 @@ fn logs_tab(
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    // Row 1: what is being read (left) and what to do with it (right). Row 2: how it streams.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::M;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if super::tool_button(ui, "Save…", p)
-                .on_hover_text("Save the loaded lines to ~/Downloads")
-                .clicked()
-            {
-                let mut text: String = {
-                    let buffer = l.stream.buffer.lock().unwrap();
-                    buffer.lines.iter().map(|line| format!("{line}\n")).collect()
-                };
-                if text.is_empty() {
-                    text.push('\n');
-                }
-                let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-                let stem = if l.query.container.is_empty() {
-                    l.query.pod.clone()
-                } else {
-                    format!("{}-{}", l.query.pod, l.query.container)
-                };
-                let path = unused_path(&dir, &stem, "log");
-                match std::fs::write(&path, text) {
-                    Ok(()) => {
-                        actions.push(Action::Toast(format!("Saved the logs to {}", path.display()), false));
-                        let _ = open::that_detached(&dir);
+    let back_to_bottom = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(super::Button::new("", p).icon(super::Icon::Save).square().name("Save"))
+                    .on_hover_text("Save the loaded lines to ~/Downloads")
+                    .clicked()
+                {
+                    let mut text: String = {
+                        let buffer = l.stream.buffer.lock().unwrap();
+                        buffer.lines.iter().map(|line| format!("{}\n", line.text)).collect()
+                    };
+                    if text.is_empty() {
+                        text.push('\n');
                     }
-                    Err(e) => actions.push(Action::Toast(
-                        format!("Couldn't save the logs to {}: {e}", path.display()),
-                        true,
-                    )),
-                }
-            }
-            super::search_field(ui, &mut l.search, "Search logs", 240.0, p);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = space::M;
-                if l.containers.len() > 1 {
-                    let current = l.query.container.clone();
-                    super::select(ui, &current, 160.0, p, |ui| {
-                        for c in &l.containers {
-                            ui.selectable_value(&mut l.query.container, c.clone(), c);
+                    let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+                    let stem = match &l.query.target {
+                        LogTarget::Pod { name, container } if !container.is_empty() => format!("{name}-{container}"),
+                        target => target.name().to_owned(),
+                    };
+                    let path = unused_path(&dir, &stem, "log");
+                    match std::fs::write(&path, text) {
+                        Ok(()) => {
+                            actions.push(Action::Toast(format!("Saved the logs to {}", path.display()), false));
+                            let _ = open::that_detached(&dir);
                         }
-                    });
-                } else {
-                    ui.label(RichText::new(&l.query.container).color(p.muted));
+                        Err(e) => actions.push(Action::Toast(
+                            format!("Couldn't save the logs to {}: {e}", path.display()),
+                            true,
+                        )),
+                    }
                 }
-                let mut path = egui::text::LayoutJob::default();
-                let body = egui::TextStyle::Body.resolve(ui.style());
-                path.append(
-                    &format!("{}/", l.query.namespace),
-                    0.0,
-                    egui::TextFormat::simple(body.clone(), p.muted),
-                );
-                path.append(&l.query.pod, 0.0, egui::TextFormat::simple(body, p.text));
-                ui.add(egui::Label::new(path).truncate());
-            });
-        });
-    });
-    ui.add_space(space::XS);
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = super::size::CONTROL;
-        ui.spacing_mut().item_spacing = egui::vec2(space::L, space::XS);
-        ui.horizontal_wrapped(|ui| {
-            super::checkbox(ui, &mut l.query.follow, "Follow", p);
-            super::checkbox(ui, &mut l.query.timestamps, "Timestamps", p);
-            super::checkbox(ui, &mut l.query.previous, "Previous container", p);
-            super::checkbox(ui, &mut l.wrap, "Wrap", p);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S;
-                ui.label(RichText::new("Tail").color(p.muted));
+                let back_to_bottom = ui
+                    .add(
+                        super::Button::new("", p)
+                            .icon(super::Icon::ArrowDownToLine)
+                            .square()
+                            .name("Back to bottom"),
+                    )
+                    .on_hover_text("Jump to the latest logs and resume Follow")
+                    .clicked();
+                log_toggle(ui, super::Icon::Restore, "Previous container", &mut l.query.previous, p);
+                log_toggle(ui, super::Icon::History, "Timestamps", &mut l.query.timestamps, p);
+                log_toggle(ui, super::Icon::Wrap, "Wrap", &mut l.wrap, p);
+                log_toggle(ui, super::Icon::Play, "Follow", &mut l.query.follow, p);
                 super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
-            });
-        });
-    });
-    if l.query != l.started {
-        l.stream = LogStream::start(conn, l.query.clone(), ui.ctx().clone());
-        l.started = l.query.clone();
-    }
-
+                ui.label(RichText::new("Tail lines").color(p.muted));
+                let source_width = (ui.available_width() * 0.5).min(super::width::LOG_SOURCE_PICKER);
+                ui.scope(|ui| {
+                    ui.set_max_width(source_width);
+                    match &mut l.query.target {
+                        LogTarget::Pod { container, .. } => {
+                            if l.containers.len() > 1 {
+                                let current = container.clone();
+                                log_source_menu(ui, &current, source_width, p, |ui| {
+                                    for name in &l.containers {
+                                        if ui.selectable_label(name == &current, name).clicked() {
+                                            container.clone_from(name);
+                                        }
+                                    }
+                                });
+                            } else {
+                                ui.add(egui::Label::new(RichText::new(container.as_str()).color(p.muted)).truncate())
+                                    .on_hover_text(container.as_str());
+                            }
+                        }
+                        LogTarget::Deployment { .. } => {
+                            let buffer = l.stream.buffer.lock().unwrap();
+                            if log_pod_select(ui, &mut l.selected_pod, &buffer, source_width, p) {
+                                l.search.active = None;
+                            }
+                        }
+                    }
+                });
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let source = format!("{}/{}", l.query.namespace, l.query.target.name());
+                    let mut path = egui::text::LayoutJob::default();
+                    let body = egui::TextStyle::Body.resolve(ui.style());
+                    path.append(
+                        &format!("{}/", l.query.namespace),
+                        0.0,
+                        egui::TextFormat::simple(body.clone(), p.muted),
+                    );
+                    path.append(
+                        l.query.target.name(),
+                        0.0,
+                        egui::TextFormat::simple(egui::FontId::new(body.size, crate::theme::semibold()), p.text),
+                    );
+                    ui.add(egui::Label::new(path).truncate()).on_hover_text(source);
+                });
+                back_to_bottom
+            })
+            .inner
+        })
+        .inner;
+    ui.add_space(space::XS);
+    ui.separator();
+    ui.add_space(space::XS);
     let buffer = l.stream.buffer.lock().unwrap();
     if let Some(err) = &buffer.error {
         ui.colored_label(p.error, err);
     }
-    let needle = l.search.to_lowercase();
-    let lines: Vec<&String> = if needle.is_empty() {
-        buffer.lines.iter().collect()
-    } else {
-        buffer
+    let results = log_search(ui, &mut l.search, &buffer, l.selected_pod.as_deref(), p);
+    let resume = back_to_bottom || results.cleared;
+    if resume {
+        l.query.follow = true;
+        l.query.previous = false;
+        l.search.paused_follow = false;
+    }
+    log_rows(
+        ui,
+        &results.rows,
+        LogRowsOptions {
+            jump: if resume { None } else { results.jump },
+            bottom: resume,
+            active: l.search.active,
+            pattern: l.search.pattern.as_ref(),
+            follow: l.query.follow && !l.query.previous && !l.search.paused_follow,
+            wrap: l.wrap,
+            font_size,
+            empty: buffer.finished && buffer.error.is_none() && l.search.text.is_empty(),
+        },
+        p,
+    );
+    drop(buffer);
+    if l.query != l.started {
+        l.stream = LogStream::start(conn, l.query.clone(), ui.ctx().clone());
+        l.started = l.query.clone();
+        l.search.active = None;
+        ui.ctx().request_repaint();
+    }
+}
+
+fn log_source_menu(ui: &mut egui::Ui, label: &str, width: f32, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    super::select(ui, label, width, p, |ui| {
+        ui.set_max_width(ui.min_rect().width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, add);
+    });
+}
+
+fn log_pod_select(
+    ui: &mut egui::Ui,
+    selection: &mut Option<String>,
+    buffer: &LogBuffer,
+    width: f32,
+    p: &Palette,
+) -> bool {
+    let pods = buffer.pods.as_deref().unwrap_or_default();
+    let mut changed = false;
+    if buffer.pods.is_some() && selection.as_ref().is_some_and(|name| pods.binary_search(name).is_err()) {
+        *selection = None;
+        changed = true;
+    }
+    let current = selection.as_deref();
+    let mut picked = current;
+    log_source_menu(ui, current.unwrap_or("All pods"), width, p, |ui| {
+        ui.selectable_value(&mut picked, None, "All pods");
+        for name in pods {
+            ui.selectable_value(&mut picked, Some(name.as_str()), name);
+        }
+    });
+    if picked != current {
+        *selection = picked.map(str::to_owned);
+        changed = true;
+    }
+    changed
+}
+
+fn log_search<'a>(
+    ui: &mut egui::Ui,
+    search: &mut LogSearch,
+    buffer: &'a LogBuffer,
+    selected_pod: Option<&str>,
+    p: &Palette,
+) -> LogSearchResults<'a> {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::M, space::XS);
+        ui.set_row_height(size::CONTROL);
+        ui.spacing_mut().interact_size.y = size::CONTROL;
+        let field_width = (ui.available_width() * 0.30).clamp(super::width::SEARCH * 0.65, super::width::LOG_SEARCH);
+        let previous_mode = search.mode;
+        let previous = search.text.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::XS;
+            for (mode, icon, label) in [
+                (LogSearchMode::Filter, super::Icon::Filter, "Filter"),
+                (LogSearchMode::Search, super::Icon::Search, "Search"),
+            ] {
+                let selected = search.mode == mode;
+                let response = log_option(ui, icon, label, selected, p);
+                response
+                    .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label));
+                if response.clicked() {
+                    search.mode = mode;
+                }
+            }
+        });
+        let field = super::search_field(ui, &mut search.text, "Search logs", field_width, p);
+        let advanced = search.mode == LogSearchMode::Search;
+        let options_changed = advanced
+            && ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::XS;
+                    let case = log_toggle(ui, super::Icon::MatchCase, "Match case", &mut search.case_sensitive, p);
+                    let word = log_toggle(ui, super::Icon::WholeWord, "Whole word", &mut search.whole_word, p);
+                    let regex = log_toggle(ui, super::Icon::Regex, "Regex", &mut search.regex, p);
+                    case || word || regex
+                })
+                .inner;
+        let has_query = !search.text.is_empty();
+        let cleared = !previous.is_empty() && !has_query;
+        if previous != search.text || options_changed || search.mode != previous_mode {
+            search.update_pattern();
+            search.paused_follow = has_query;
+        }
+        if let Some(error) = &search.error {
+            ui.colored_label(p.error, "Invalid search pattern").on_hover_text(error);
+        }
+        let searching = advanced && has_query;
+        let rows: Vec<_> = buffer
             .lines
             .iter()
-            .filter(|line| line.to_lowercase().contains(&needle))
-            .collect()
-    };
-    if !needle.is_empty() {
-        ui.label(
-            RichText::new(format!("{} matching lines", lines.len()))
-                .color(p.muted)
-                .size(12.0),
-        );
+            .enumerate()
+            .filter_map(|(offset, line)| {
+                if selected_pod.is_some_and(|pod| line.pod.as_deref() != Some(pod)) {
+                    return None;
+                }
+                let matches = search.pattern.as_ref().map_or(0, |pattern| {
+                    if searching {
+                        pattern.find_iter(&line.text).count()
+                    } else {
+                        usize::from(pattern.is_match(&line.text))
+                    }
+                });
+                (!has_query || searching || matches > 0).then_some(LogRow {
+                    id: buffer.first_line + offset,
+                    text: &line.text,
+                    matches: if searching { matches } else { 0 },
+                })
+            })
+            .collect();
+        if !advanced {
+            if has_query {
+                ui.label(RichText::new(format!("{} matching lines", rows.len())).color(p.muted));
+            }
+            return LogSearchResults {
+                rows,
+                jump: None,
+                cleared,
+            };
+        }
+        let jump = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::XS;
+                log_find_navigation(ui, search, &rows, field, p)
+            })
+            .inner;
+        LogSearchResults { rows, jump, cleared }
+    })
+    .inner
+}
+
+fn log_option(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p: &Palette) -> egui::Response {
+    let button = super::Button::new("", p).icon(icon).square().name(label);
+    ui.add(if selected { button.primary() } else { button })
+        .on_hover_text(label)
+}
+
+fn log_toggle(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: &mut bool, p: &Palette) -> bool {
+    let response = log_option(ui, icon, label, *selected, p);
+    let clicked = response.clicked();
+    *selected ^= clicked;
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *selected, label));
+    clicked
+}
+
+fn log_find_navigation(
+    ui: &mut egui::Ui,
+    search: &mut LogSearch,
+    rows: &[LogRow<'_>],
+    field: egui::Response,
+    p: &Palette,
+) -> Option<usize> {
+    let total: usize = rows.iter().map(|row| row.matches).sum();
+    let mut current = search.active.and_then(|(id, occurrence)| {
+        let row = rows.binary_search_by_key(&id, |row| row.id).ok()?;
+        (occurrence < rows[row].matches).then(|| rows[..row].iter().map(|row| row.matches).sum::<usize>() + occurrence)
+    });
+    let enter = (field.has_focus() || field.lost_focus())
+        .then(|| {
+            ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some(modifiers.shift),
+                    _ => None,
+                })
+            })
+        })
+        .flatten();
+    if enter.is_some() {
+        field.request_focus();
     }
-    ui.add_space(space::XS);
+    let arrow = |ui: &mut egui::Ui, icon, name, hint| {
+        ui.add_enabled(total > 0, super::Button::new("", p).icon(icon).square().name(name))
+            .on_hover_text(hint)
+            .clicked()
+    };
+    let previous = arrow(
+        ui,
+        super::Icon::ChevronLeft,
+        "Previous match",
+        "Previous match (Shift+Enter)",
+    ) || enter == Some(true);
+    let next = arrow(ui, super::Icon::ChevronRight, "Next match", "Next match (Enter)") || enter == Some(false);
+    if total == 0 {
+        search.active = None;
+        ui.label(RichText::new("0 matches").color(p.muted));
+        return None;
+    }
+    if previous {
+        current = Some(current.map_or(total - 1, |i| (i + total - 1) % total));
+    } else if next {
+        current = Some(current.map_or(0, |i| (i + 1) % total));
+    }
+    let position = current.unwrap_or_default();
+    ui.label(RichText::new(format!("{} of {total}", position + 1)).color(p.muted));
+    let mut occurrence = position;
+    let (row, item) = rows.iter().enumerate().find(|(_, row)| {
+        if occurrence < row.matches {
+            return true;
+        }
+        occurrence -= row.matches;
+        false
+    })?;
+    let active = Some((item.id, occurrence));
+    let jump = previous || next || (search.paused_follow && active != search.active);
+    search.active = active;
+    if jump {
+        search.paused_follow = true;
+    }
+    jump.then_some(row)
+}
+
+struct LogRowsOptions<'a> {
+    jump: Option<usize>,
+    bottom: bool,
+    active: Option<(usize, usize)>,
+    pattern: Option<&'a regex::Regex>,
+    follow: bool,
+    wrap: bool,
+    font_size: f32,
+    empty: bool,
+}
+
+fn log_match_job(
+    text: &str,
+    pattern: &regex::Regex,
+    base: egui::TextFormat,
+    fill: egui::Color32,
+    active: Option<(usize, egui::Color32)>,
+) -> egui::text::LayoutJob {
+    let highlight = egui::TextFormat {
+        background: fill,
+        ..base.clone()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut start = 0;
+    for (index, matched) in pattern.find_iter(text).enumerate() {
+        if start < matched.start() {
+            job.append(&text[start..matched.start()], 0.0, base.clone());
+        }
+        let mut format = highlight.clone();
+        if let Some((_, color)) = active.filter(|(current, _)| *current == index) {
+            format.background = color;
+        }
+        job.append(matched.as_str(), 0.0, format);
+        start = matched.end();
+    }
+    if start < text.len() {
+        job.append(&text[start..], 0.0, base);
+    }
+    job
+}
+
+fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>, p: &Palette) {
+    ui.add_space(space::S);
     egui::Frame::new()
         .fill(p.terminal_bg)
-        .corner_radius(6)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::M)
         .inner_margin(margin_xy(space::M, space::S))
         .show(ui, |ui| {
-            if lines.is_empty() && buffer.finished && buffer.error.is_none() {
+            if rows.is_empty() && options.empty {
                 ui.set_min_size(ui.available_size());
                 ui.label(RichText::new("No logs").color(p.muted));
                 return;
             }
-            let font = egui::FontId::monospace(font_size);
+            let font = egui::FontId::monospace(options.font_size);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));
-            // The box has the dock's margin on its right, so the bar sits in from the box's edge by that.
-            let follow = l.query.follow && needle.is_empty();
-            if l.wrap {
-                let area = egui::ScrollArea::vertical().stick_to_bottom(follow);
+            let draw = |ui: &mut egui::Ui, index, row: &LogRow<'_>| {
+                let wrap_mode = if options.wrap {
+                    egui::TextWrapMode::Wrap
+                } else {
+                    egui::TextWrapMode::Extend
+                };
+                if let Some(pattern) = options.pattern.filter(|_| row.matches > 0) {
+                    let active = options
+                        .active
+                        .filter(|(id, _)| *id == row.id)
+                        .map(|(_, occurrence)| occurrence);
+                    let base = egui::TextFormat::simple(font.clone(), p.terminal_fg);
+                    let job = log_match_job(
+                        row.text,
+                        pattern,
+                        base,
+                        p.tint(p.warning, p.terminal_bg, 0.22),
+                        active.map(|index| (index, p.tint(p.accent, p.terminal_bg, 0.38))),
+                    );
+                    let target = active
+                        .filter(|_| options.jump == Some(index))
+                        .and_then(|occurrence| pattern.find_iter(row.text).nth(occurrence));
+                    if let Some(target) = target {
+                        let galley = egui::WidgetText::from(job).into_galley(
+                            ui,
+                            Some(wrap_mode),
+                            ui.available_width(),
+                            font.clone(),
+                        );
+                        let start = row.text[..target.start()].chars().count();
+                        let end = start + target.as_str().chars().count();
+                        let start = galley.pos_from_cursor(egui::text::CCursor {
+                            index: start.into(),
+                            prefer_next_row: true,
+                        });
+                        let end = galley.pos_from_cursor(egui::text::CCursor::new(end));
+                        let rect = start.union(end);
+                        let response = ui.add(egui::Label::new(galley));
+                        ui.scroll_to_rect_animation(
+                            rect.translate(response.rect.min.to_vec2()),
+                            Some(Align::Center),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                    } else {
+                        ui.add(egui::Label::new(job).wrap_mode(wrap_mode));
+                    }
+                } else {
+                    let text = RichText::new(row.text).font(font.clone()).color(p.terminal_fg);
+                    ui.add(egui::Label::new(text).wrap_mode(wrap_mode));
+                }
+            };
+            if options.wrap {
+                let area = egui::ScrollArea::vertical()
+                    .id_salt("wrapped")
+                    .stick_to_bottom(options.follow);
                 super::scroll_within(ui, space::M, area, |area, ui| {
                     area.show(ui, |ui| {
-                        for line in &lines {
-                            ui.add(egui::Label::new(RichText::new(line.as_str()).font(font.clone())).wrap());
+                        for (index, row) in rows.iter().enumerate() {
+                            draw(ui, index, row);
+                        }
+                        if options.bottom {
+                            ui.scroll_to_cursor_animation(Some(Align::BOTTOM), egui::style::ScrollAnimation::none());
                         }
                     })
                 });
             } else {
-                let mut area = egui::ScrollArea::both();
-                if follow {
-                    area = area.stick_to_bottom(true);
+                let mut area = egui::ScrollArea::both()
+                    .id_salt("unwrapped")
+                    .stick_to_bottom(options.follow);
+                if options.bottom {
+                    let end = rows.len().saturating_sub(1) as f32 * (row_h + ui.spacing().item_spacing.y);
+                    area = area.vertical_scroll_offset(end).horizontal_scroll_offset(0.0);
+                } else if let Some(index) = options.jump {
+                    let row_y = index as f32 * (row_h + ui.spacing().item_spacing.y);
+                    area = area.vertical_scroll_offset((row_y - ui.available_height() * 0.5).max(0.0));
                 }
                 super::scroll_within(ui, space::M, area, |area, ui| {
-                    area.show_rows(ui, row_h, lines.len(), |ui, range| {
-                        for line in &lines[range] {
-                            let text = RichText::new(line.as_str()).font(font.clone());
-                            let text = if !needle.is_empty() {
-                                text.color(p.text)
-                            } else {
-                                text.color(p.terminal_fg)
-                            };
-                            ui.add(egui::Label::new(text).extend());
+                    area.show_rows(ui, row_h, rows.len(), |ui, range| {
+                        for index in range {
+                            draw(ui, index, &rows[index]);
                         }
                     })
                 });
@@ -765,7 +1175,7 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
 fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label("Template");
-        super::select(ui, "Choose…", 180.0, p, |ui| {
+        super::select(ui, "Choose", 180.0, p, |ui| {
             for (name, body) in TEMPLATES {
                 if ui.selectable_label(false, *name).clicked() {
                     c.text = body.replace("{ns}", &c.namespace);
@@ -826,6 +1236,274 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::k8s::logs::LogLine;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    #[test]
+    fn log_highlight_covers_only_literal_matches_and_keeps_original_text() {
+        let text = "starting: Érror.1, érrorX1, érror.1; done";
+        let pattern = regex::RegexBuilder::new(&regex::escape("érror.1"))
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let fill = egui::Color32::YELLOW;
+        let active = egui::Color32::BLUE;
+        let job = log_match_job(text, &pattern, egui::TextFormat::default(), fill, Some((1, active)));
+        let highlights: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|section| section.format.background == fill)
+            .map(|section| {
+                let range = &section.byte_range;
+                &job.text[range.start.0..range.end.0]
+            })
+            .collect();
+        assert_eq!(job.text, text);
+        assert_eq!(highlights, ["Érror.1"]);
+        let section = job
+            .sections
+            .iter()
+            .find(|section| section.format.background == active)
+            .unwrap();
+        assert_eq!(
+            &job.text[section.byte_range.start.0..section.byte_range.end.0],
+            "érror.1"
+        );
+    }
+
+    #[test]
+    fn log_navigation_centers_the_selected_text_inside_the_scroll_view() {
+        let prefix = "log content ".repeat(70);
+        let target = format!("{prefix}selected match{}", " more log content".repeat(70));
+        let pattern = regex::Regex::new("selected match").unwrap();
+        let rows: Vec<_> = (0..100)
+            .map(|id| LogRow {
+                id,
+                text: if id == 50 { &target } else { "context" },
+                matches: usize::from(id == 50),
+            })
+            .collect();
+
+        for wrap in [false, true] {
+            let mut h = Harness::builder().with_size(egui::vec2(720.0, 360.0)).build_ui_state(
+                |ui, next: &mut Option<usize>| {
+                    log_rows(
+                        ui,
+                        &rows,
+                        LogRowsOptions {
+                            jump: next.take(),
+                            bottom: false,
+                            active: Some((50, 0)),
+                            pattern: Some(&pattern),
+                            follow: false,
+                            wrap,
+                            font_size: 12.0,
+                            empty: false,
+                        },
+                        &crate::theme::THEMES[0].palette,
+                    );
+                },
+                None,
+            );
+            h.run();
+            *h.state_mut() = Some(50);
+            h.run();
+
+            let (text, viewport) = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == target => Some((text, shape.clip_rect)),
+                    _ => None,
+                })
+                .expect("selected row should be painted");
+            let start = prefix.chars().count();
+            let caret = |index| {
+                text.galley.pos_from_cursor(egui::text::CCursor {
+                    index: egui::text::CharIndex(index),
+                    prefer_next_row: true,
+                })
+            };
+            let hit = caret(start).union(caret(start + "selected match".len()));
+            let center = text.pos + hit.center().to_vec2();
+            assert!(
+                (center.y - viewport.center().y).abs() < 6.0,
+                "wrap={wrap}: {center:?}, {viewport:?}"
+            );
+            if !wrap {
+                assert!((center.x - viewport.center().x).abs() < 6.0, "{center:?}, {viewport:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn log_search_keeps_context_and_moves_between_matches_in_the_selected_pod() {
+        let pod_a: Arc<str> = "pod-a".into();
+        let pod_b: Arc<str> = "pod-b".into();
+        let mut buffer = LogBuffer {
+            pods: Some(vec![pod_a.to_string(), pod_b.to_string()]),
+            ..Default::default()
+        };
+        for (pod, text) in [
+            (&pod_a, "context at the beginning"),
+            (&pod_a, "first ERROR, error and errors"),
+            (&pod_b, "other pod error"),
+        ] {
+            buffer.lines.push_back(LogLine {
+                text: text.into(),
+                pod: Some(pod.clone()),
+            });
+        }
+        buffer.lines.extend((0..100).map(|i| LogLine {
+            text: format!("intervening line {i}"),
+            pod: Some(pod_a.clone()),
+        }));
+        buffer.lines.push_back(LogLine {
+            text: "last error".into(),
+            pod: Some(pod_a),
+        });
+
+        for wrap in [false, true] {
+            let mut load_fonts = true;
+            let mut h = Harness::builder().with_size(egui::vec2(760.0, 360.0)).build_ui_state(
+                |ui, (search, pod): &mut (LogSearch, Option<String>)| {
+                    if std::mem::take(&mut load_fonts) {
+                        crate::theme::install_fonts(ui.ctx());
+                        return;
+                    }
+                    let p = &crate::theme::THEMES[0].palette;
+                    if log_pod_select(ui, pod, &buffer, super::super::width::LOG_SOURCE_PICKER, p) {
+                        search.active = None;
+                    }
+                    let results = log_search(ui, search, &buffer, pod.as_deref(), p);
+                    log_rows(
+                        ui,
+                        &results.rows,
+                        LogRowsOptions {
+                            jump: results.jump,
+                            bottom: results.cleared,
+                            active: search.active,
+                            pattern: search.pattern.as_ref(),
+                            follow: false,
+                            wrap,
+                            font_size: 12.0,
+                            empty: false,
+                        },
+                        p,
+                    );
+                },
+                (LogSearch::default(), None),
+            );
+            h.run();
+            h.get_by_label("All pods").click();
+            h.run();
+            h.get_by_label("pod-a").click();
+            h.run();
+            let input = h.get_by(|node| node.placeholder() == Some("Search logs"));
+            input.focus();
+            input.type_text("error");
+            h.run();
+            assert!(h.query_by_label("2 matching lines").is_some());
+            assert!(h.query_by_label("context at the beginning").is_none());
+            assert!(h.query_by_label("other pod error").is_none());
+            assert!(h.query_by_label("first ERROR, error and errors").is_some());
+
+            h.get_by_label("Search").click();
+            h.run();
+            assert!(h.query_by_label("1 of 4").is_some());
+            h.get_by_label("Whole word").click();
+            h.run();
+            assert!(h.query_by_label("1 of 3").is_some());
+            assert!(h.query_by_label("context at the beginning").is_some());
+            h.get_by_label("Next match").click();
+            h.run();
+            assert!(h.query_by_label("2 of 3").is_some());
+            assert_eq!(h.state().0.active, Some((1, 1)));
+            h.get_by_label("Match case").click();
+            h.run();
+            assert!(h.query_by_label("1 of 2").is_some());
+            assert_eq!(h.state().0.active, Some((1, 0)));
+            h.get_by_label("Match case").click();
+            h.run();
+            assert!(h.query_by_label("1 of 3").is_some());
+            h.get_by_label("Match case").click();
+            h.run();
+            h.get_by_label("Previous match").click();
+            h.run();
+            assert!(h.query_by_label("2 of 2").is_some());
+            let y = h.get_by_label("last error").rect().center().y;
+            assert!((0.0..360.0).contains(&y), "wrap={wrap}, y={y}");
+            h.get_by(|node| {
+                node.role() == egui::accesskit::Role::TextInput && node.value().as_deref() == Some("error")
+            })
+            .focus();
+            h.run();
+            h.key_press(egui::Key::Enter);
+            h.run();
+            assert!(h.query_by_label("1 of 2").is_some());
+            let y = h.get_by_label("first ERROR, error and errors").rect().center().y;
+            assert!((0.0..360.0).contains(&y), "wrap={wrap}, y={y}");
+            h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+            h.run();
+            assert!(h.query_by_label("2 of 2").is_some());
+            h.get_by_label("pod-a").click();
+            h.run();
+            h.get_by_label("All pods").click();
+            h.run();
+            assert!(h.query_by_label("1 of 3").is_some());
+            h.get_by_label("Clear").click();
+            h.run();
+            let y = h.get_by_label("last error").rect().center().y;
+            assert!((0.0..360.0).contains(&y), "clear with wrap={wrap}, y={y}");
+        }
+    }
+
+    #[test]
+    fn log_search_reports_invalid_regex_and_filter_keeps_literal_matching() {
+        let mut search = LogSearch {
+            text: "[".into(),
+            mode: LogSearchMode::Search,
+            regex: true,
+            ..Default::default()
+        };
+        search.update_pattern();
+        assert!(search.error.is_some());
+        assert!(search.pattern.is_none());
+        search.mode = LogSearchMode::Filter;
+        search.update_pattern();
+        assert!(search.error.is_none());
+        assert!(search.pattern.as_ref().unwrap().is_match("["));
+        search.mode = LogSearchMode::Search;
+        search.text = "request-[0-9]+".into();
+        search.update_pattern();
+        assert!(search.pattern.as_ref().unwrap().is_match("request-1024"));
+    }
+
+    #[test]
+    fn log_whole_word_search_respects_punctuation_and_case() {
+        let mut search = LogSearch {
+            text: "\"Ready\"".into(),
+            mode: LogSearchMode::Search,
+            whole_word: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let text = r#"{"method":"Ready","other":"ready","larger":"ReadyCheck","adjacent":x"Ready"}"#;
+        search.update_pattern();
+        let hits: Vec<_> = search
+            .pattern
+            .as_ref()
+            .unwrap()
+            .find_iter(text)
+            .map(|found| found.as_str())
+            .collect();
+        assert_eq!(hits, ["\"Ready\""]);
+        search.case_sensitive = false;
+        search.update_pattern();
+        assert_eq!(search.pattern.as_ref().unwrap().find_iter(text).count(), 2);
+    }
 
     fn dock(titles: &[&str], active: usize) -> Dock {
         let mut dock = Dock::default();

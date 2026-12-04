@@ -102,6 +102,11 @@ The chat is a reading surface and runs a step larger, with its own scale and lin
 | `width::DIALOG` | 460 | A dialog holding a message or a short form |
 | `width::DIALOG_WIDE` | 680 | A dialog showing a form beside a preview |
 | `width::SEARCH` | 240 | A search field in a top bar |
+| `width::SEARCH_NARROW_MIN` | 100 | Minimum search width beside the namespace picker in a narrow top bar |
+| `width::LOG_SEARCH` | 340 | Maximum width of the log search field |
+| `width::NAMESPACE_PICKER` | 280 | Namespace picker and its menu in the cluster top bar |
+| `width::NAMESPACE_PICKER_NARROW` | 220 | Namespace picker and its menu in the narrow cluster top bar |
+| `width::LOG_SOURCE_PICKER` | 240 | Maximum width of the pod or container picker in a log tab |
 
 The cluster sidebar is resizable within `width::SIDE_PANEL_MIN` and `width::SIDE_PANEL_SHARE` of the
 window; Preferences' nav mirrors its width so the two panels stay the same size as each other.

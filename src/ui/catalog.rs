@@ -393,11 +393,11 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
                 actions.push(Action::Pin(id.clone()));
                 ui.close();
             }
-            if ui.button("Change icon…").clicked() {
+            if ui.button("Change icon").clicked() {
                 actions.push(Action::EditIcon(id.clone()));
                 ui.close();
             }
-            if ui.button("Edit kubeconfig…").clicked() {
+            if ui.button("Edit kubeconfig").clicked() {
                 actions.push(Action::EditKubeconfig(entry.kubeconfig.clone()));
                 ui.close();
             }
@@ -514,7 +514,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     if reloading {
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                     }
-                    let label = if reloading { "Reloading…" } else { "Reload" };
+                    let label = if reloading { "Reloading" } else { "Reload" };
                     if ui
                         .add_enabled(!reloading, super::Button::new(label, &p).icon(super::Icon::Reload))
                         .clicked()
@@ -524,7 +524,13 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                 });
             });
             ui.add_space(space::L);
-            super::search_box(ui, &mut app.catalog_view.search, "Filter clusters", &p);
+            super::search_field(
+                ui,
+                &mut app.catalog_view.search,
+                "Filter clusters",
+                super::width::PAGE_SEARCH,
+                &p,
+            );
             ui.add_space(space::M);
             for (path, err) in &app.catalog.errors {
                 ui.colored_label(p.error, format!("{}: {err}", path.display()));
@@ -703,11 +709,11 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
 
 /// Right-click menu on a catalog card.
 fn card_menu(ui: &mut egui::Ui, c: &ClusterEntry, connected: bool, pinned: bool, actions: &mut Vec<Action>) {
-    if ui.button("Change icon…").clicked() {
+    if ui.button("Change icon").clicked() {
         actions.push(Action::EditIcon(c.id.clone()));
         ui.close();
     }
-    if ui.button("Edit kubeconfig…").clicked() {
+    if ui.button("Edit kubeconfig").clicked() {
         actions.push(Action::EditKubeconfig(c.kubeconfig.clone()));
         ui.close();
     }
@@ -879,7 +885,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
                             ui.label(RichText::new("PNG or JPEG, scaled to fit.").size(12.0).color(p.muted));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if super::tool_button(ui, "Upload…", &p).clicked() {
+                            if super::tool_button(ui, "Upload", &p).clicked() {
                                 actions.push(Action::PickClusterImage(id.clone()));
                             }
                             if current.image.is_some() && ui.add(super::Button::new("Remove", &p)).clicked() {

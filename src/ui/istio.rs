@@ -513,7 +513,7 @@ pub fn show(
         if ui
             .add_enabled(
                 !refreshing,
-                super::Button::new(if refreshing { "Refreshing…" } else { "Refresh" }, p).icon(super::Icon::Reload),
+                super::Button::new(if refreshing { "Refreshing" } else { "Refresh" }, p).icon(super::Icon::Reload),
             )
             .clicked()
         {
@@ -2195,7 +2195,7 @@ fn set_mode(cfg: &mut Config, mesh: &Mesh, mode: Mode) {
 /// A drop-down over the control planes' revisions; returns whether the choice changed.
 fn revision_select(ui: &mut egui::Ui, value: &mut String, mesh: &Mesh, skip: Option<&str>, p: &Palette) -> bool {
     let mut changed = false;
-    let label = if value.is_empty() { "Choose…" } else { value.as_str() }.to_string();
+    let label = if value.is_empty() { "Choose" } else { value.as_str() }.to_string();
     super::select(ui, &label, 200.0, p, |ui| {
         for plane in mesh.planes.iter().filter(|pl| Some(pl.revision.as_str()) != skip) {
             let text = if plane.version.is_empty() {

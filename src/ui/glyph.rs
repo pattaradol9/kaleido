@@ -19,6 +19,9 @@ pub enum Icon {
     Plus,
     Minus,
     ArrowUp,
+    ArrowDownToLine,
+    Save,
+    Wrap,
     /// A small filled square, for stopping the assistant's turn.
     Stop,
     Maximize,
@@ -28,6 +31,10 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     Search,
+    Filter,
+    MatchCase,
+    WholeWord,
+    Regex,
     Reload,
     Copy,
     Star,
@@ -73,6 +80,8 @@ pub enum Icon {
     K6,
     // Dashboard Icons logo, turned into a one-colour silhouette like the others.
     CertManager,
+    /// The GitHub mark, for links to the project's page.
+    GitHub,
     // Symbols a cluster avatar can carry instead of its initials.
     Cloud,
     Globe,
@@ -172,6 +181,22 @@ impl Icon {
                 line(&[(0.0, 6.0), (0.0, -5.0)]);
                 line(&[(-3.5, -1.5), (0.0, -5.0), (3.5, -1.5)]);
             }
+            Icon::ArrowDownToLine => {
+                line(&[(0.0, -6.0), (0.0, 2.0)]);
+                line(&[(-3.5, -1.5), (0.0, 2.0), (3.5, -1.5)]);
+                line(&[(-5.0, 6.0), (5.0, 6.0)]);
+            }
+            Icon::Save => {
+                closed(&[(-6.0, -6.0), (3.0, -6.0), (6.0, -3.0), (6.0, 6.0), (-6.0, 6.0)]);
+                line(&[(-3.0, -6.0), (-3.0, -1.5), (2.5, -1.5), (2.5, -6.0)]);
+                line(&[(-3.5, 6.0), (-3.5, 2.0), (3.5, 2.0), (3.5, 6.0)]);
+            }
+            Icon::Wrap => {
+                line(&[(-6.0, -5.0), (6.0, -5.0)]);
+                line(&[(-6.0, 0.0), (4.0, 0.0), (6.0, 1.5), (6.0, 3.5), (4.0, 5.0), (-1.0, 5.0)]);
+                line(&[(1.0, 3.0), (-1.0, 5.0), (1.0, 7.0)]);
+                line(&[(-6.0, 5.0), (-4.0, 5.0)]);
+            }
             Icon::Stop => {
                 painter.rect_filled(
                     egui::Rect::from_center_size(p(0.0, 0.0), vec2(8.0, 8.0) * k),
@@ -191,6 +216,33 @@ impl Icon {
             Icon::Search => {
                 circle(-1.5, -1.5, 5.0);
                 line(&[(2.2, 2.2), (6.0, 6.0)]);
+            }
+            Icon::Filter => closed(&[
+                (-6.0, -5.0),
+                (6.0, -5.0),
+                (1.5, 0.0),
+                (1.5, 4.0),
+                (-1.5, 6.0),
+                (-1.5, 0.0),
+            ]),
+            Icon::MatchCase => {
+                line(&[(-7.0, 4.0), (-4.0, -5.0), (-1.0, 4.0)]);
+                line(&[(-6.0, 1.0), (-2.0, 1.0)]);
+                line(&oval(3.5, 1.0, 2.5, 3.0));
+                line(&[(6.0, -2.0), (6.0, 4.0)]);
+            }
+            Icon::WholeWord => {
+                line(&oval(-4.0, 0.5, 2.5, 2.5));
+                line(&[(-1.5, -2.0), (-1.5, 3.0)]);
+                line(&[(1.5, -5.0), (1.5, 3.0)]);
+                line(&oval(4.0, 0.5, 2.5, 2.5));
+                line(&[(-7.0, 6.0), (7.0, 6.0)]);
+            }
+            Icon::Regex => {
+                dot(-5.0, 4.0);
+                line(&[(2.5, -5.5), (2.5, 3.5)]);
+                line(&[(-1.5, -3.3), (6.5, 1.3)]);
+                line(&[(-1.5, 1.3), (6.5, -3.3)]);
             }
             Icon::Copy => {
                 // A sheet in front of another.
@@ -379,7 +431,7 @@ impl Icon {
                 (3.5, 0.0),
                 (7.0, 0.0),
             ]),
-            Icon::Kubernetes | Icon::Helm | Icon::Istio | Icon::CertManager | Icon::K6 => {
+            Icon::Kubernetes | Icon::Helm | Icon::Istio | Icon::CertManager | Icon::K6 | Icon::GitHub => {
                 brand(painter, self, center, size, color)
             }
             Icon::Shield => closed(&[
@@ -665,6 +717,7 @@ fn brand(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Co
         Icon::Helm => ("helm", include_str!("../../assets/brands/helm.svg")),
         Icon::CertManager => ("cert-manager", include_str!("../../assets/brands/cert-manager.svg")),
         Icon::K6 => ("k6", include_str!("../../assets/brands/k6.svg")),
+        Icon::GitHub => ("github", include_str!("../../assets/brands/ai/github.svg")),
         _ => ("istio", include_str!("../../assets/brands/istio.svg")),
     };
     let ctx = painter.ctx();
@@ -676,7 +729,13 @@ fn brand(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Co
             let svg = if icon == Icon::CertManager {
                 svg.to_string()
             } else {
-                svg.replacen("<svg ", "<svg fill=\"#fff\" ", 1)
+                // A logo that already sets its fill (the GitHub mark uses currentColor) is recoloured
+                // in place: a second `fill` attribute would make the SVG unreadable.
+                if svg.contains(" fill=") {
+                    svg.replace("currentColor", "#fff")
+                } else {
+                    svg.replacen("<svg ", "<svg fill=\"#fff\" ", 1)
+                }
             };
             let Ok(mut image) = egui_extras::image::load_svg_bytes_with_size(
                 svg.as_bytes(),

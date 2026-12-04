@@ -1685,7 +1685,7 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
             } else {
                 let starting = state.starting.is_some();
                 let label = if starting {
-                    "Starting…"
+                    "Starting"
                 } else if state.feed.is_some() {
                     "Resume capture"
                 } else {

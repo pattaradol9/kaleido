@@ -1,25 +1,46 @@
-//! Streams pod container logs into a bounded buffer the log view renders.
+//! Streams pod and deployment logs into a bounded buffer the log view renders.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use anyhow::Context as _;
 use eframe::egui;
-use futures::{AsyncBufRead, AsyncBufReadExt, Stream, StreamExt};
+use futures::{AsyncBufRead, AsyncBufReadExt, Stream, StreamExt, stream::FuturesUnordered};
+use k8s_openapi::api::apps::v1::ReplicaSet;
 use k8s_openapi::api::core::v1::Pod;
-use kube::Api;
-use kube::api::LogParams;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::{ListParams, LogParams};
+use kube::{Api, Client};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use super::conn::Connection;
 
 /// Lines kept in memory per log tab.
 const MAX_LINES: usize = 50_000;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const CONCURRENT_LOG_REQUESTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogTarget {
+    Pod { name: String, container: String },
+    Deployment { name: String, uid: String },
+}
+
+impl LogTarget {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Pod { name, .. } | Self::Deployment { name, .. } => name,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogQuery {
     pub namespace: String,
-    pub pod: String,
-    pub container: String,
+    pub target: LogTarget,
     pub tail_lines: i64,
     pub timestamps: bool,
     pub previous: bool,
@@ -28,10 +49,20 @@ pub struct LogQuery {
 
 #[derive(Default)]
 pub struct LogBuffer {
-    pub lines: VecDeque<String>,
+    pub lines: VecDeque<LogLine>,
+    /// The ID of the first retained row, incremented as old lines are dropped.
+    pub first_line: usize,
+    /// The pods discovered for a deployment, including pods that haven't produced a log yet.
+    pub pods: Option<Vec<String>>,
     pub error: Option<String>,
     pub finished: bool,
     pub revision: u64,
+}
+
+#[derive(Debug)]
+pub struct LogLine {
+    pub text: String,
+    pub pod: Option<Arc<str>>,
 }
 
 pub struct LogStream {
@@ -49,31 +80,156 @@ impl LogStream {
     pub fn start(conn: &Connection, query: LogQuery, ctx: egui::Context) -> Self {
         let buffer = Arc::new(Mutex::new(LogBuffer::default()));
         let out = buffer.clone();
-        let api: Api<Pod> = Api::namespaced(conn.client.clone(), &query.namespace);
-        let params = LogParams {
-            container: Some(query.container.clone()).filter(|c| !c.is_empty()),
-            follow: query.follow && !query.previous,
-            tail_lines: Some(query.tail_lines).filter(|n| *n > 0),
-            timestamps: query.timestamps,
-            previous: query.previous,
-            ..Default::default()
-        };
+        let client = conn.client.clone();
         let task = tokio::spawn(async move {
-            let result = async {
-                let stream = api.log_stream(&query.pod, &params).await?;
-                pump(lossy_lines(Box::pin(stream)), &out, || ctx.request_repaint()).await
-            }
-            .await;
+            let result = read_logs(client, &query, &out, &ctx).await;
             let mut buf = out.lock().unwrap();
             buf.finished = true;
             if let Err(err) = result {
-                buf.error = Some(err.to_string());
+                buf.error = Some(format!("{err:#}"));
             }
             buf.revision += 1;
             ctx.request_repaint();
         });
         Self { buffer, task }
     }
+}
+
+async fn read_logs(
+    client: Client,
+    query: &LogQuery,
+    out: &Mutex<LogBuffer>,
+    ctx: &egui::Context,
+) -> anyhow::Result<()> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), &query.namespace);
+    let mut params = LogParams {
+        follow: query.follow && !query.previous,
+        tail_lines: Some(query.tail_lines).filter(|n| *n > 0),
+        timestamps: query.timestamps,
+        previous: query.previous,
+        ..Default::default()
+    };
+    match &query.target {
+        LogTarget::Pod { name, container } => {
+            params.container = Some(container.clone()).filter(|c| !c.is_empty());
+            let stream = api.log_stream(name, &params).await?;
+            pump(lossy_lines(Box::pin(stream)), out, None, || ctx.request_repaint()).await
+        }
+        LogTarget::Deployment { uid, .. } => {
+            let sources = deployment_sources(client, &api, &query.namespace, uid).await?;
+            out.lock().unwrap().pods = Some(
+                sources
+                    .iter()
+                    .map(|(pod, _)| pod.to_owned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            );
+            ctx.request_repaint();
+            // Bound connection setup. Once opened, every stream can be followed concurrently.
+            let requests = Semaphore::new(CONCURRENT_LOG_REQUESTS);
+            let mut streams: FuturesUnordered<_> = sources
+                .into_iter()
+                .map(|(pod, container)| {
+                    let mut params = params.clone();
+                    params.container = Some(container.clone());
+                    let (api, requests) = (&api, &requests);
+                    async move {
+                        let pod: Arc<str> = pod.into();
+                        let source = format!("[{pod}/{container}]");
+                        let result = async {
+                            let permit = requests.acquire().await?;
+                            let stream = timeout(REQUEST_TIMEOUT, api.log_stream(&pod, &params))
+                                .await
+                                .context("timed out opening the log stream")??;
+                            drop(permit);
+                            let lines =
+                                lossy_lines(Box::pin(stream)).map(|line| line.map(|line| format!("{source} {line}")));
+                            pump(lines, out, Some(&pod), || ctx.request_repaint()).await
+                        }
+                        .await;
+                        if let Err(err) = result {
+                            publish(out, [format!("{source} Couldn't read logs: {err:#}")], Some(&pod));
+                            ctx.request_repaint();
+                        }
+                    }
+                })
+                .collect();
+            while streams.next().await.is_some() {}
+            Ok(())
+        }
+    }
+}
+
+async fn deployment_sources(
+    client: Client,
+    pods: &Api<Pod>,
+    namespace: &str,
+    deployment_uid: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let replica_sets: Api<ReplicaSet> = Api::namespaced(client, namespace);
+    let list = ListParams::default();
+    let owned: HashSet<String> = timeout(REQUEST_TIMEOUT, replica_sets.list(&list))
+        .await
+        .context("timed out listing ReplicaSets")?
+        .context("listing ReplicaSets")?
+        .items
+        .into_iter()
+        .filter(|rs| controller_uid(&rs.metadata, "Deployment") == Some(deployment_uid))
+        .filter_map(|rs| rs.metadata.uid)
+        .collect();
+    if owned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pods = timeout(REQUEST_TIMEOUT, pods.list(&list))
+        .await
+        .context("timed out listing Pods")?
+        .context("listing Pods")?;
+    let mut sources = Vec::new();
+    for pod in pods.items {
+        let Some(owner) = controller_uid(&pod.metadata, "ReplicaSet") else {
+            continue;
+        };
+        if !owned.contains(owner) {
+            continue;
+        }
+        if let (Some(name), Some(spec)) = (pod.metadata.name, pod.spec) {
+            sources.extend(spec.containers.into_iter().map(|c| (name.clone(), c.name)));
+            sources.extend(
+                spec.init_containers
+                    .into_iter()
+                    .flatten()
+                    .map(|c| (name.clone(), c.name)),
+            );
+            sources.extend(
+                spec.ephemeral_containers
+                    .into_iter()
+                    .flatten()
+                    .map(|c| (name.clone(), c.name)),
+            );
+        }
+    }
+    Ok(sources)
+}
+
+fn controller_uid<'a>(meta: &'a ObjectMeta, kind: &str) -> Option<&'a str> {
+    meta.owner_references
+        .as_ref()?
+        .iter()
+        .find(|owner| owner.controller == Some(true) && owner.kind == kind)
+        .map(|owner| owner.uid.as_str())
+}
+
+fn publish(out: &Mutex<LogBuffer>, lines: impl IntoIterator<Item = String>, pod: Option<&Arc<str>>) {
+    let mut buf = out.lock().unwrap();
+    buf.lines.extend(lines.into_iter().map(|text| LogLine {
+        text,
+        pod: pod.cloned(),
+    }));
+    let excess = buf.lines.len().saturating_sub(MAX_LINES);
+    buf.lines.drain(..excess);
+    buf.first_line += excess;
+    buf.revision += 1;
 }
 
 /// Moves the lines of a log into `out` until the log ends or fails, publishing whatever has
@@ -85,6 +241,7 @@ impl LogStream {
 async fn pump(
     mut lines: impl Stream<Item = std::io::Result<String>> + Unpin,
     out: &Mutex<LogBuffer>,
+    pod: Option<&Arc<str>>,
     repaint: impl Fn(),
 ) -> anyhow::Result<()> {
     let mut batch = Vec::new();
@@ -106,17 +263,12 @@ async fn pump(
                 None => break,
             }
         }
-        {
-            let mut buf = out.lock().unwrap();
-            buf.lines.extend(batch.drain(..));
-            let excess = buf.lines.len().saturating_sub(MAX_LINES);
-            buf.lines.drain(..excess);
-            buf.revision += 1;
-        }
+        publish(out, batch.drain(..), pod);
         repaint();
         if let Some(result) = ended {
             return result.map_err(Into::into);
         }
+        tokio::task::yield_now().await;
     }
 }
 
@@ -147,6 +299,116 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn deployment_logs_cover_both_rollout_replicasets_and_keep_other_streams_on_error() {
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let owner = |kind: &str, name: &str, uid: &str| json!([{"apiVersion": "apps/v1", "kind": kind, "name": name, "uid": uid, "controller": true}]);
+        let replica_set = |name: &str, deployment_uid: &str| json!({"metadata": {"name": name, "uid": name, "ownerReferences": owner("Deployment", "web", deployment_uid)}});
+        let pod = |name: &str, replica_set: &str, containers, init_containers| {
+            json!({
+                "metadata": {"name": name, "ownerReferences": owner("ReplicaSet", replica_set, replica_set)},
+                "spec": {"containers": containers, "initContainers": init_containers}
+            })
+        };
+        let replica_sets = json!({"metadata": {}, "items": [
+            replica_set("old-rs", "web-uid"),
+            replica_set("new-rs", "web-uid"),
+            replica_set("other-rs", "different-uid")
+        ]});
+        let pods = json!({"metadata": {}, "items": [
+            pod("old-pod", "old-rs", json!([{"name": "app"}]), json!([{"name": "setup"}])),
+            pod("new-pod", "new-rs", json!([{"name": "app"}, {"name": "sidecar"}]), json!([])),
+            pod("other-pod", "other-rs", json!([{"name": "app"}]), json!([]))
+        ]});
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut bytes).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                let request = std::str::from_utf8(&request).unwrap();
+                let uri = request.split_whitespace().nth(1).unwrap();
+                let (path, params) = uri.split_once('?').unwrap_or((uri, ""));
+                let (status, body) = match path {
+                    "/apis/apps/v1/namespaces/shop/replicasets" => ("200 OK", replica_sets.to_string()),
+                    "/api/v1/namespaces/shop/pods" => ("200 OK", pods.to_string()),
+                    "/api/v1/namespaces/shop/pods/old-pod/log" if params.contains("container=setup") => {
+                        ("200 OK", "setup complete\n".into())
+                    }
+                    "/api/v1/namespaces/shop/pods/old-pod/log" => ("200 OK", "old replica\n".into()),
+                    "/api/v1/namespaces/shop/pods/new-pod/log" if params.contains("container=sidecar") => (
+                        "400 Bad Request",
+                        json!({"kind": "Status", "status": "Failure", "code": 400, "message": "container is waiting"})
+                            .to_string(),
+                    ),
+                    "/api/v1/namespaces/shop/pods/new-pod/log" => ("200 OK", "new replica\n".into()),
+                    _ => panic!("unexpected request: {uri}"),
+                };
+                if path.ends_with("/log") {
+                    assert!(params.contains("tailLines=5"), "{uri}");
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let query = LogQuery {
+            namespace: "shop".into(),
+            target: LogTarget::Deployment {
+                name: "web".into(),
+                uid: "web-uid".into(),
+            },
+            tail_lines: 5,
+            timestamps: false,
+            previous: false,
+            follow: false,
+        };
+        let out = Mutex::new(LogBuffer::default());
+        let ctx = egui::Context::default();
+        let (result, served) = timeout(Duration::from_secs(5), async {
+            tokio::join!(read_logs(client, &query, &out, &ctx), server)
+        })
+        .await
+        .expect("all owned containers should be requested");
+        result.unwrap();
+        served.unwrap();
+
+        let buf = out.lock().unwrap();
+        assert_eq!(buf.pods.as_deref().unwrap(), ["new-pod", "old-pod"]);
+        assert_eq!(buf.lines.len(), 4, "{:?}", buf.lines);
+        for (pod, expected) in [
+            ("old-pod", "[old-pod/app] old replica"),
+            ("old-pod", "[old-pod/setup] setup complete"),
+            ("new-pod", "[new-pod/app] new replica"),
+        ] {
+            assert!(
+                buf.lines
+                    .iter()
+                    .any(|line| line.pod.as_deref() == Some(pod) && line.text == expected),
+                "{:?}",
+                buf.lines
+            );
+        }
+        assert!(
+            buf.lines
+                .iter()
+                .any(|line| line.text.starts_with("[new-pod/sidecar]") && line.text.contains("container is waiting"))
+        );
+    }
+
+    #[tokio::test]
     async fn bytes_that_are_not_utf8_do_not_end_the_log() {
         let reader = futures::io::Cursor::new(b"first\r\nbad \xff\xfe byte\nlast".to_vec());
         let lines: Vec<String> = lossy_lines(reader).map(Result::unwrap).collect().await;
@@ -158,11 +420,18 @@ mod tests {
         // Lines and end are all there at once, so the end is met while draining.
         let reader = futures::io::Cursor::new(b"one\ntwo\nthree\n".to_vec());
         let out = Mutex::new(LogBuffer::default());
-        pump(lossy_lines(reader), &out, || {}).await.unwrap();
-        assert_eq!(out.lock().unwrap().lines, ["one", "two", "three"]);
+        pump(lossy_lines(reader), &out, None, || {}).await.unwrap();
+        assert!(
+            out.lock()
+                .unwrap()
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .eq(["one", "two", "three"])
+        );
 
         let empty = futures::io::Cursor::new(Vec::new());
-        pump(lossy_lines(empty), &out, || {}).await.unwrap();
+        pump(lossy_lines(empty), &out, None, || {}).await.unwrap();
         assert_eq!(out.lock().unwrap().lines.len(), 3);
     }
 
@@ -174,18 +443,26 @@ mod tests {
             Err(std::io::Error::other("connection reset")),
         ]);
         let out = Mutex::new(LogBuffer::default());
-        let err = pump(lines, &out, || {}).await.unwrap_err();
+        let err = pump(lines, &out, None, || {}).await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "{err}");
-        assert_eq!(out.lock().unwrap().lines, ["one", "two"]);
+        assert!(
+            out.lock()
+                .unwrap()
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .eq(["one", "two"])
+        );
     }
 
     #[tokio::test]
     async fn only_the_newest_lines_are_kept() {
         let lines = futures::stream::iter((0..MAX_LINES + 5).map(|n| Ok(n.to_string())));
         let out = Mutex::new(LogBuffer::default());
-        pump(lines, &out, || {}).await.unwrap();
+        pump(lines, &out, None, || {}).await.unwrap();
         let buf = out.lock().unwrap();
         assert_eq!(buf.lines.len(), MAX_LINES);
-        assert_eq!(buf.lines.front().map(String::as_str), Some("5"));
+        assert_eq!(buf.lines.front().map(|line| line.text.as_str()), Some("5"));
+        assert_eq!(buf.first_line, 5);
     }
 }

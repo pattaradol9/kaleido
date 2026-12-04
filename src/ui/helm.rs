@@ -238,10 +238,10 @@ pub fn releases(
         }
     }
 
-    // One busy indicator: the button says "Refreshing…" while a reload runs, and the "Loading…"
+    // One busy indicator: the button says "Refreshing" while a reload runs, and the "Loading…"
     // line below only shows before the first list has arrived.
     let busy = state.releases.loading();
-    let label = if busy { "Refreshing…" } else { "Refresh" };
+    let label = if busy { "Refreshing" } else { "Refresh" };
     let refresh = super::toolbar(ui, |ui| {
         ui.add_enabled(!busy, super::Button::new(label, p).icon(super::Icon::Reload))
             .clicked()
@@ -773,7 +773,7 @@ pub fn charts(
                     super::text_field(ui, &mut state.new_repo.1, "https://charts.example.com", url_width);
                     let ok = !state.new_repo.0.trim().is_empty() && !state.new_repo.1.trim().is_empty();
                     let label = if state.repo_op.loading() {
-                        "Adding…"
+                        "Adding"
                     } else {
                         "Add repository"
                     };

@@ -1507,7 +1507,7 @@ fn footer(
             ui.spacing_mut().item_spacing.x = space::S;
             let busy = w.creating.is_some();
             if last {
-                let label = if busy { "Creating…" } else { "Create" };
+                let label = if busy { "Creating" } else { "Create" };
                 let create = ui
                     .add_enabled(problems.is_empty() && !busy, super::Button::new(label, p).primary())
                     .on_disabled_hover_text(problems.first().cloned().unwrap_or_default());

@@ -13,7 +13,7 @@ use kaleido::catalog;
 use kaleido::k8s::columns::{self, Ctx};
 use kaleido::k8s::conn::Connection;
 use kaleido::k8s::helm::Helm;
-use kaleido::k8s::logs::{LogQuery, LogStream};
+use kaleido::k8s::logs::{LogQuery, LogStream, LogTarget};
 use kaleido::k8s::portforward::{Forward, Target};
 use kaleido::k8s::store::StoreState;
 use kaleido::k8s::{ops, util};
@@ -123,24 +123,25 @@ async fn main() -> Result<()> {
         .into_iter()
         .find(|p| util::pod_status(p) == "Running");
     if let Some(pod) = running {
-        let container = util::vstr(&util::arr_at(&pod, "/spec/containers")[0], "/name").to_string();
+        let namespace = util::namespace(&pod);
+        let name = util::name(&pod);
+        let container = util::vstr(&util::arr_at(&pod, "/spec/containers")[0], "/name");
         let query = LogQuery {
-            namespace: util::namespace(&pod).into(),
-            pod: util::name(&pod).into(),
-            container,
+            namespace: namespace.into(),
+            target: LogTarget::Pod {
+                name: name.into(),
+                container: container.into(),
+            },
             tail_lines: 5,
             timestamps: true,
             previous: false,
             follow: false,
         };
-        let stream = LogStream::start(&conn, query.clone(), ctx.clone());
+        let stream = LogStream::start(&conn, query, ctx.clone());
         wait_for("log stream", || stream.buffer.lock().unwrap().finished).await?;
         let buf = stream.buffer.lock().unwrap();
         println!(
-            "logs {}/{} [{}]: {} lines, error={:?}",
-            query.namespace,
-            query.pod,
-            query.container,
+            "logs {namespace}/{name} [{container}]: {} lines, error={:?}",
             buf.lines.len(),
             buf.error
         );

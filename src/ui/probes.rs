@@ -943,7 +943,7 @@ fn body(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = if running {
-                "Analysing…"
+                "Analysing"
             } else if advice.is_some() {
                 "Ask again"
             } else {

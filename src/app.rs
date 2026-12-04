@@ -11,7 +11,7 @@ use eframe::egui::{self, RichText};
 use crate::catalog::{self, Catalog, ClusterEntry};
 use crate::k8s::conn::Connection;
 use crate::k8s::kinds::{self, Page};
-use crate::k8s::logs::LogQuery;
+use crate::k8s::logs::{LogQuery, LogTarget};
 use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::{ops, util};
 use crate::settings::Settings;
@@ -178,6 +178,11 @@ pub enum Action {
         pod: String,
         container: Option<String>,
     },
+    OpenDeploymentLogs {
+        namespace: String,
+        name: String,
+        uid: String,
+    },
     OpenShell {
         namespace: String,
         pod: String,
@@ -236,6 +241,8 @@ pub enum Action {
     AskAiAbout(ObjRef),
     /// Opens the About dialog.
     ShowAbout,
+    /// Opens the change log dialog.
+    ShowChangelog,
     /// Starts the Kaleido binary at this path and closes this copy.
     Restart(std::path::PathBuf),
     Pin(String),
@@ -477,6 +484,7 @@ pub enum Dialog {
         error: Option<String>,
     },
     About,
+    Changelog,
 }
 
 pub struct Toast {
@@ -1304,14 +1312,29 @@ impl App {
                     let container = container.or_else(|| containers.first().cloned()).unwrap_or_default();
                     let query = LogQuery {
                         namespace,
-                        pod,
-                        container,
+                        target: LogTarget::Pod { name: pod, container },
                         tail_lines: tail,
                         timestamps,
                         previous: false,
                         follow: true,
                     };
                     view.dock.open_tab(DockKind::logs(&conn, query, containers, ctx));
+                }
+            }
+            Action::OpenDeploymentLogs { namespace, name, uid } => {
+                let (tail, timestamps) = (self.settings.log_tail_lines, self.settings.log_timestamps);
+                if let Some(view) = self.active_view()
+                    && let Some(conn) = view.conn().cloned()
+                {
+                    let query = LogQuery {
+                        namespace,
+                        target: LogTarget::Deployment { name, uid },
+                        tail_lines: tail,
+                        timestamps,
+                        previous: false,
+                        follow: true,
+                    };
+                    view.dock.open_tab(DockKind::logs(&conn, query, Vec::new(), ctx));
                 }
             }
             Action::OpenShell {
@@ -1574,6 +1597,7 @@ impl App {
             }
             Action::AskAiAbout(target) => self.ask_ai_about(target),
             Action::ShowAbout => self.dialog = Some(Dialog::About),
+            Action::ShowChangelog => self.dialog = Some(Dialog::Changelog),
             Action::Restart(path) => match std::process::Command::new(&path).spawn() {
                 Ok(_) => self.quit(ctx),
                 Err(err) => self.toast(format!("Couldn't start the new Kaleido: {err}"), true),
@@ -2185,7 +2209,7 @@ impl App {
                         );
                         ui.label(RichText::new("Group").color(p.muted));
                         ui.add_space(space::XS);
-                        let label = selected_group.as_deref().unwrap_or("Choose a group…").to_string();
+                        let label = selected_group.as_deref().unwrap_or("Choose a group").to_string();
                         let width = ui.available_width();
                         ui::select(ui, &label, width, &p, |ui| {
                             let menu_width = ui.available_width();
@@ -2707,6 +2731,7 @@ impl App {
                         });
                     }
                     Dialog::About => close |= ui::about::show(ui, &p, &mut self.update, actions),
+                    Dialog::Changelog => close |= ui::changelog::show(ui, &p),
                     Dialog::AddKubeconfig { path, pasted, error } => {
                         ui::dialog_title(
                             ui,
@@ -3429,6 +3454,7 @@ impl App {
             title_cluster,
             can_back,
             can_forward,
+            &self.update,
             &self.palette,
             &mut actions,
         );
@@ -3463,11 +3489,9 @@ impl App {
             Screen::Cluster(id) => {
                 let id = id.clone();
                 let (settings, palette, forwards) = (&mut self.settings, self.palette, &self.forwards);
-                let (textures, update) = (&self.icon_textures, &self.update);
+                let textures = &self.icon_textures;
                 match self.clusters.get_mut(&id) {
-                    Some(view) => {
-                        ui::cluster::show(root, view, settings, textures, &palette, forwards, update, &mut actions)
-                    }
+                    Some(view) => ui::cluster::show(root, view, settings, textures, &palette, forwards, &mut actions),
                     None => self.screen = Screen::Catalog,
                 }
             }

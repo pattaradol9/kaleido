@@ -31,7 +31,7 @@ impl AppMenu {
             &[
                 &item("About Kaleido", None, Action::ShowAbout),
                 &sep(),
-                &item("Preferences…", cmd(Code::Comma), Action::ShowPreferences),
+                &item("Preferences", cmd(Code::Comma), Action::ShowPreferences),
                 &sep(),
                 &PredefinedMenuItem::hide(None),
                 &PredefinedMenuItem::hide_others(None),
@@ -44,7 +44,7 @@ impl AppMenu {
             "File",
             true,
             &[
-                &item("Add kubeconfig…", None, Action::AddKubeconfig),
+                &item("Add kubeconfig", None, Action::AddKubeconfig),
                 &sep(),
                 &item("Hide to tray", cmd(Code::KeyW), Action::HideWindow),
             ],

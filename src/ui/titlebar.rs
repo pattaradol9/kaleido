@@ -126,12 +126,14 @@ pub fn release_after_grab(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
 /// Draws the bar. `title` is what the window calls itself: the cluster on screen, or the app's own
 /// name while none is open (see [`crate::app::App::title_name`]). When a cluster is open,
 /// `cluster` provides its avatar so the titlebar shows the cluster's icon next to its name.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     root: &mut egui::Ui,
     title: &str,
     cluster: Option<TitleCluster<'_>>,
     can_back: bool,
     can_forward: bool,
+    update: &crate::update::State,
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -232,11 +234,16 @@ pub fn show(
                 }
 
                 if NATIVE_FRAME {
-                    // The menus and the window controls belong to the system, which has them
-                    // elsewhere; the controls sit over this bar, on the left.
+                    // The window controls belong to the system and sit on the left here, so the
+                    // change log takes the far right edge.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        changelog_button(ui, p, actions);
+                        update_button(ui, p, update, actions);
+                    });
                     return;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Window controls sit at the far right; the change log goes just before them.
                     if title_button(ui, Icon::Close, "Close (keeps running in the tray)", true, p).clicked() {
                         actions.push(Action::CloseWindow);
                     }
@@ -251,9 +258,49 @@ pub fn show(
                     if title_button(ui, Icon::Minus, "Minimize", true, p).clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
+                    changelog_button(ui, p, actions);
+                    update_button(ui, p, update, actions);
                 });
             });
         });
+}
+
+/// Opens the change log. Drawn last in a right-to-left row, so it sits beside the window controls.
+fn changelog_button(ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
+    if title_button(ui, Icon::History, "Change log", true, p).clicked() {
+        actions.push(Action::ShowChangelog);
+    }
+}
+
+/// Offers the update when there is one, as a green arrow icon just left of the change log. It has
+/// the same size as the other titlebar buttons and opens About, where the update is installed.
+fn update_button(ui: &mut egui::Ui, p: &Palette, update: &crate::update::State, actions: &mut Vec<Action>) {
+    let Some(tip) = update_label(update) else {
+        return;
+    };
+    let (rect, response) = ui.allocate_exact_size(BUTTON_SIZE, Sense::click());
+    let response = response
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, BUTTON_RADIUS, p.tint(p.ok, p.hotbar, 0.24));
+    }
+    Icon::ArrowDownToLine.paint(ui.painter(), rect.center(), glyph::SIZE, p.ok);
+    if response.clicked() {
+        actions.push(Action::ShowAbout);
+    }
+}
+
+/// The label of the update button, when there is an update to show.
+fn update_label(update: &crate::update::State) -> Option<String> {
+    use crate::update::State;
+    match update {
+        State::Available(r) => Some(format!("Update to {}", r.version)),
+        State::Installing(r, _) => Some(format!("Installing {}…", r.version)),
+        State::Installed(r, _) => Some(format!("Restart to {}", r.version)),
+        _ => None,
+    }
 }
 
 /// The in-window menu, for platforms without a menu bar of their own to put it in.
@@ -261,11 +308,11 @@ fn app_menu(ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
     let menu = title_button(ui, Icon::Menu, "Menu", true, p);
     egui::Popup::menu(&menu).show(|ui| {
         ui.menu_button("File", |ui| {
-            if ui.button("Add kubeconfig…").clicked() {
+            if ui.button("Add kubeconfig").clicked() {
                 actions.push(Action::AddKubeconfig);
                 ui.close();
             }
-            if ui.button("Preferences…").clicked() {
+            if ui.button("Preferences").clicked() {
                 actions.push(Action::ShowPreferences);
                 ui.close();
             }

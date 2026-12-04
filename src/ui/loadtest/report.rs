@@ -160,7 +160,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut LoadTestState, env: &Env, acti
         kit::pill(ui, report.verdict.label(), verdict_color(report.verdict, p), p);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             export = ui
-                .add_enabled(!exporting, Button::new("Export HTML…", p))
+                .add_enabled(!exporting, Button::new("Export HTML", p))
                 .on_hover_text("Save this report as one file to keep or share")
                 .clicked();
             if env.save {

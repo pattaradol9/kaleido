@@ -23,7 +23,6 @@ pub fn show(
     textures: &std::collections::HashMap<String, egui::TextureHandle>,
     p: &Palette,
     forwards: &[Forward],
-    update: &crate::update::State,
     actions: &mut Vec<Action>,
 ) {
     // The whole cluster frame, which the lost-connection overlay covers.
@@ -57,7 +56,7 @@ pub fn show(
     // Chat is a focused workspace; its own composer and history controls replace the cluster
     // page bar while that page is active.
     if view.page != Page::Chat {
-        top_bar(root, view, &conn, p, update, actions);
+        top_bar(root, view, &conn, p, actions);
     }
     // The details drawer floats over the page instead of taking width from it. It is measured before
     // the dock so it runs down to the status bar and stays above the dock, even when the dock is maximized.
@@ -977,25 +976,7 @@ fn page_location(page: &Page, istio_setup: bool) -> (String, String) {
     }
 }
 
-/// The label of the top bar's update button, when there is an update to show.
-fn update_label(update: &crate::update::State) -> Option<String> {
-    use crate::update::State;
-    match update {
-        State::Available(r) => Some(format!("Update to {}", r.version)),
-        State::Installing(r, _) => Some(format!("Installing {}…", r.version)),
-        State::Installed(r, _) => Some(format!("Restart to {}", r.version)),
-        _ => None,
-    }
-}
-
-fn top_bar(
-    root: &mut egui::Ui,
-    view: &mut ClusterView,
-    conn: &Connection,
-    p: &Palette,
-    update: &crate::update::State,
-    actions: &mut Vec<Action>,
-) {
+fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &Palette, actions: &mut Vec<Action>) {
     // Narrow windows get smaller pickers so the bar never overflows.
     let narrow = root.available_width() < 980.0;
     egui::Panel::top("cluster-topbar")
@@ -1056,26 +1037,28 @@ fn top_bar(
                     {
                         actions.push(Action::Navigate(Page::PortForwards));
                     }
-                    // Right to left, so this sits just left of Terminal. It appears only when there is an
-                    // update to take, and opens About, where the update is installed.
-                    if let Some(label) = update_label(update) {
-                        let button = super::Button::new(&label, p).primary().icon(super::Icon::Reload);
-                        if ui.add(button).on_hover_text("Open About to update Kaleido").clicked() {
-                            actions.push(Action::ShowAbout);
-                        }
-                    }
-                    let searchable = matches!(view.page, Page::Kind(_) | Page::HelmReleases | Page::HelmCharts);
-                    if searchable {
-                        let width = if narrow { 150.0 } else { 240.0 };
-                        super::search_field(ui, &mut view.search, "Filter by name or label", width, p);
-                    }
                     let namespaced = match &view.page {
                         Page::Kind(key) => conn.resource(key).is_some_and(|r| r.namespaced),
                         Page::WorkloadsOverview | Page::HelmReleases => true,
                         _ => false,
                     };
+                    let picker_width = if narrow {
+                        super::width::NAMESPACE_PICKER_NARROW
+                    } else {
+                        super::width::NAMESPACE_PICKER
+                    };
+                    let searchable = matches!(view.page, Page::Kind(_) | Page::HelmReleases | Page::HelmCharts);
+                    if searchable {
+                        let width = match (narrow, namespaced) {
+                            (true, true) => (ui.available_width() - picker_width - space::S)
+                                .clamp(super::width::SEARCH_NARROW_MIN, 150.0),
+                            (true, false) => 150.0,
+                            (false, _) => super::width::SEARCH,
+                        };
+                        super::search_field(ui, &mut view.search, "Filter by name or label", width, p);
+                    }
                     if namespaced {
-                        namespace_picker(ui, view, conn, if narrow { 150.0 } else { 190.0 }, p);
+                        namespace_picker(ui, view, conn, picker_width.min(ui.available_width()), p);
                     }
                 });
             });
@@ -1181,15 +1164,16 @@ fn namespace_picker(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection
     let filtered = !view.namespaces.is_empty();
     let response = super::select_field(ui, &label, width, filtered, p).on_hover_text("Namespaces to show");
     let opening = response.clicked();
-    let menu_width = response.rect.width().max(NAMESPACE_MENU_WIDTH);
+    let menu_width = response.rect.width();
+    let frame = egui::Frame::popup(ui.style());
     let shown = egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(frame)
         .width(menu_width)
         .show(|ui| {
             // egui sizes a popup to its content after the first frame; pin the width, or the menu
             // narrows as the filter leaves fewer and shorter names.
-            let margin = ui.spacing().menu_margin;
-            ui.set_width(menu_width - f32::from(margin.left) - f32::from(margin.right));
+            ui.set_width((menu_width - frame.total_margin().sum().x).max(0.0));
             namespace_menu(ui, view, conn, opening, p)
         });
     // Each opening starts with an empty filter.
@@ -1197,9 +1181,6 @@ fn namespace_picker(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection
         view.namespace_filter.clear();
     }
 }
-
-/// Width of the namespace menu, wider than its button so long names fit.
-const NAMESPACE_MENU_WIDTH: f32 = 280.0;
 
 /// Tallest the namespace menu's list gets before it scrolls.
 const NAMESPACE_LIST_HEIGHT: f32 = 360.0;

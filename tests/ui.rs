@@ -234,6 +234,39 @@ fn logs_menu_lists_containers_left_aligned() {
 }
 
 #[test]
+fn drawer_logs_container_menu_matches_the_log_pod_picker() {
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+    h.get_by_label("Logs").click();
+    settle(&mut h);
+    let picker = h
+        .get_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("All pods"))
+        .rect();
+    h.get_by_label("All pods").click();
+    settle(&mut h);
+    let pod_option = h
+        .get_by(|node| node.role() == Role::Button && node.label().as_deref() == Some("All pods"))
+        .rect();
+
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    h.query_all_by_label("Logs").next().expect("drawer Logs menu").click();
+    settle(&mut h);
+    let container_picker = h
+        .get_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("istio-proxy"))
+        .rect();
+    assert_eq!(container_picker.size(), picker.size());
+    h.query_all_by_label("istio-proxy")
+        .next()
+        .expect("selected container")
+        .click();
+    settle(&mut h);
+    let container_option = h.get_by_label("istio-proxy").rect();
+    assert_eq!(container_option.size(), pod_option.size());
+}
+
+#[test]
 fn drawer_floats_over_the_list() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Kind("Pod".into()));
@@ -878,6 +911,187 @@ fn logs_from_drawer_closes_it() {
     let view = h.state().clusters.get(kaleido::demo::CLUSTER_ID).expect("demo view");
     assert!(view.details.is_none(), "Logs must close the drawer");
     assert!(!view.dock.tabs.is_empty(), "Logs must open in the dock");
+}
+
+#[test]
+fn logs_from_drawer_resume_follow_on_back_to_bottom_and_clear() {
+    use kaleido::ui::dock::DockKind;
+
+    let _runtime = runtime().enter();
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "grafana");
+    h.get_all_by_label("Logs").next().expect("drawer Logs button").click();
+    settle(&mut h);
+
+    let query = |h: &Harness<'_, App>| {
+        let dock = &h.state().clusters[kaleido::demo::CLUSTER_ID].dock;
+        let DockKind::Logs(tab) = &dock.tabs[dock.active].kind else {
+            panic!("expected logs dock");
+        };
+        (tab.query.follow, tab.query.previous)
+    };
+    h.get_by_label("Follow").click();
+    h.get_by_label("Previous container").click();
+    settle(&mut h);
+    assert_eq!(query(&h), (false, true));
+    h.get_by_label("Back to bottom").click();
+    settle(&mut h);
+    assert_eq!(query(&h), (true, false));
+
+    h.get_by_label("Follow").click();
+    settle(&mut h);
+    let search = h.get_by(|node| node.placeholder() == Some("Search logs"));
+    search.focus();
+    search.type_text("missing");
+    settle(&mut h);
+    assert_eq!(query(&h), (false, false));
+    h.get_by_label("Clear").click();
+    settle(&mut h);
+    assert_eq!(query(&h), (true, false));
+}
+
+#[test]
+fn logs_from_drawer_center_controls_in_each_toolbar_row() {
+    let _runtime = runtime().enter();
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "grafana");
+    h.get_all_by_label("Logs").next().expect("drawer Logs button").click();
+    settle(&mut h);
+
+    let tail_center = h.get_by(|node| node.role() == Role::SpinButton).rect().center().y;
+    let bottom = h.get_by_label("Back to bottom").rect();
+    for label in ["Follow", "Wrap", "Timestamps", "Previous container"] {
+        let button = h.get_by_label(label).rect();
+        assert!(button.right() <= bottom.left(), "{label} must be before Back to bottom");
+    }
+    for label in [
+        "Follow",
+        "Wrap",
+        "Timestamps",
+        "Previous container",
+        "Back to bottom",
+        "Save",
+    ] {
+        let button = h.get_by_label(label).rect();
+        assert!((button.width() - button.height()).abs() <= 0.75, "{label}: {button:?}");
+        assert!((tail_center - button.center().y).abs() <= 0.75, "{label}: {button:?}");
+    }
+    let tail_label = h.get_by_label("Tail lines").rect();
+    assert!((tail_center - tail_label.center().y).abs() <= 0.75);
+
+    let search_input_center = |h: &Harness<'_, App>| {
+        h.get_by(|node| node.placeholder() == Some("Search logs"))
+            .rect()
+            .center()
+            .y
+    };
+    let center = search_input_center(&h);
+    for label in ["Filter", "Search"] {
+        let button = h.get_by_label(label).rect();
+        assert!((button.width() - button.height()).abs() <= 0.75, "{label}: {button:?}");
+        assert!((center - button.center().y).abs() <= 0.75, "{label}: {button:?}");
+    }
+
+    h.get_by_label("Search").click();
+    settle(&mut h);
+    let center = search_input_center(&h);
+    let field = h.get_by(|node| node.placeholder() == Some("Search logs")).rect();
+    assert!(field.width() <= kaleido::ui::width::LOG_SEARCH);
+    for label in ["Match case", "Whole word", "Regex"] {
+        let button = h.get_by_label(label).rect();
+        assert!((button.width() - button.height()).abs() <= 0.75, "{label}: {button:?}");
+    }
+    for label in [
+        "Filter",
+        "Search",
+        "Match case",
+        "Whole word",
+        "Regex",
+        "Previous match",
+        "Next match",
+        "0 matches",
+    ] {
+        let y = h.get_by_label(label).rect().center().y;
+        assert!((center - y).abs() <= 0.75, "{label}: {y} vs {center}");
+    }
+}
+
+#[test]
+fn deployment_logs_from_drawer_open_an_all_pods_tab() {
+    let _runtime = runtime().enter();
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    open_details(&mut h, "Deployment.apps", "api-gateway");
+    h.get_by_label("Logs").click();
+    settle(&mut h);
+
+    let view = &h.state().clusters[kaleido::demo::CLUSTER_ID];
+    assert!(view.details.is_none());
+    assert!(view.dock.open);
+    let tab = &view.dock.tabs[view.dock.active];
+    assert_eq!(tab.title, "Logs: api-gateway");
+    for width in [1440.0, 1024.0] {
+        h.set_size(egui::vec2(width, 720.0));
+        settle(&mut h);
+        let source = h.get_by_label("web/api-gateway").rect();
+        let pods = h.get_by_label("All pods").rect();
+        let follow = h.get_by_label("Follow").rect();
+        let bottom = h.get_by_label("Back to bottom").rect();
+        let save = h.get_by_label("Save").rect();
+        let namespaces = h.get_by_label("All namespaces").rect();
+        let search = h
+            .get_by(|node| node.placeholder() == Some("Filter by name or label"))
+            .rect();
+        assert!(
+            source.right() <= pods.left()
+                && pods.right() <= follow.left()
+                && follow.right() <= bottom.left()
+                && bottom.right() <= save.left(),
+            "width={width}"
+        );
+        assert_eq!(pods.center().y, save.center().y);
+        assert_eq!(follow.center().y, save.center().y);
+        assert_eq!(bottom.center().y, save.center().y);
+        assert!(namespaces.right() <= search.left(), "width={width}");
+        if width == 1440.0 {
+            assert_eq!(pods.width(), kaleido::ui::width::LOG_SOURCE_PICKER);
+            assert_eq!(namespaces.width(), kaleido::ui::width::NAMESPACE_PICKER);
+        }
+        assert!(h.query_by_label("Save…").is_none());
+    }
+
+    let pods = h.get_by_label("All pods");
+    let picker_size = pods.rect().size();
+    pods.click();
+    settle(&mut h);
+    let option = h.get_by(|node| node.role() == Role::Button && node.label().as_deref() == Some("All pods"));
+    let option_size = option.rect().size();
+    assert!(option_size.y < kaleido::ui::size::MENU_ROW);
+    option.click();
+    settle(&mut h);
+
+    go(&mut h, Page::Kind("Pod".into()));
+    open_details(&mut h, "Pod", "api-gateway");
+    h.get_all_by_label("Logs").next().expect("drawer Logs button").click();
+    settle(&mut h);
+    h.get_by(|node| node.role() == Role::Button && node.label().as_deref() == Some("istio-proxy"))
+        .click();
+    settle(&mut h);
+
+    let container = h.get_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("istio-proxy"));
+    assert_eq!(container.rect().size(), picker_size);
+    container.click();
+    settle(&mut h);
+    let option = h.get_by(|node| node.role() == Role::Button && node.label().as_deref() == Some("istio-init"));
+    assert_eq!(option.rect().size(), option_size);
+    option.click();
+    settle(&mut h);
+    assert!(
+        h.query_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("istio-init"))
+            .is_some()
+    );
 }
 
 #[test]
@@ -2195,6 +2409,41 @@ fn namespace_row<'a>(h: &'a Harness<'_, App>, name: &str) -> egui_kittest::Node<
 }
 
 #[test]
+fn namespace_popup_matches_its_picker_width() {
+    use kaleido::ui::width::{NAMESPACE_PICKER, NAMESPACE_PICKER_NARROW};
+
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Deployment.apps".into()));
+    for (width, expected) in [(1440.0, NAMESPACE_PICKER), (1024.0, NAMESPACE_PICKER_NARROW)] {
+        h.set_size(egui::vec2(width, 720.0));
+        settle(&mut h);
+        let picker = h.get_by_label("All namespaces");
+        let picker_width = picker.rect().width();
+        assert!(
+            (picker_width - expected).abs() <= 0.75,
+            "window {width}: {picker_width} vs {expected}"
+        );
+        picker.click();
+        settle(&mut h);
+        let width_before = namespace_menu_rect(&h, "").width();
+        assert!(
+            (width_before - expected).abs() <= 0.75,
+            "window {width}: {width_before} vs {expected}"
+        );
+        h.get_by(|node| node.placeholder() == Some("Filter namespaces…"))
+            .type_text("sys");
+        settle(&mut h);
+        let width_after = namespace_menu_rect(&h, "sys").width();
+        assert!(
+            (width_after - expected).abs() <= 0.75,
+            "window {width}: {width_after} vs {expected}"
+        );
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+    }
+}
+
+#[test]
 fn namespace_menu_lists_favorites_first_and_stars_them() {
     let mut h = harness(1280.0, 800.0);
     go(&mut h, Page::Kind("Pod".into()));
@@ -3070,7 +3319,13 @@ fn ask_ai_opens_the_assistant_on_the_object_in_the_drawer() {
     go(&mut h, Page::Kind("Deployment.apps".into()));
     open_details(&mut h, "Deployment.apps", "payment-worker");
 
-    h.get_by_label("Ask AI").click();
+    let ask_ai = h.get_by_label("Ask AI");
+    let ask_rect = ask_ai.rect();
+    let close_rect = h.get_by_label("Close (Esc)").rect();
+    assert!(ask_rect.right() <= close_rect.left());
+    assert!((ask_rect.center().y - close_rect.center().y).abs() <= 0.75);
+    assert!((ask_rect.width() - ask_rect.height()).abs() <= 0.75);
+    ask_ai.click();
     settle(&mut h);
 
     let view = &h.state().clusters[kaleido::demo::CLUSTER_ID];

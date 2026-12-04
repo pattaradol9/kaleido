@@ -399,7 +399,7 @@ fn files_card(ui: &mut egui::Ui, workspace: &mut Workspace, p: &Palette) {
                 _ => {
                     if !present
                         && ui
-                            .add_enabled(workspace.add_file.is_none(), Button::new("Add file…", p))
+                            .add_enabled(workspace.add_file.is_none(), Button::new("Add file", p))
                             .clicked()
                     {
                         add = Some(file.clone());

@@ -1,0 +1,68 @@
+# Changelog
+
+## 0.0.1-beta.3 — 2026-12-05
+
+### Added
+- Deployment logs: open logs for a Deployment from its drawer. Logs cover every pod in the current and previous ReplicaSets, including init and ephemeral containers, with `[pod/container]` prefixes. A dropdown can show all pods or one pod.
+- Log search in the dock: Filter and Search modes. Search supports match case, whole word, regex and next/previous match navigation.
+- Change log dialog, opened from the title bar.
+- Update button in the title bar when a newer release is available. It opens About, which shows that release's change log.
+
+### Changed
+- The log toolbar uses icon controls for Follow, Wrap, Timestamps, Previous container, Back to bottom and Save. Back to bottom, or clearing the search, resumes live following.
+- Ask AI moved beside Close in the object drawer, as an icon button.
+- About dialog redesigned: the project link and Close are icon buttons in the top-right corner, and the update actions sit bottom-right.
+- Cluster catalog search field is wider.
+- The namespace picker and search field resize correctly in narrow top bars, and the namespace menu width matches its picker.
+- Menu and button labels no longer end in an ellipsis (for example "Preferences", "Save", "Reload").
+
+### Fixed
+- A failing container in a deployment's logs no longer stops the others.
+- Log errors show the full error chain.
+
+## 0.0.1-beta.2 — 2026-12-02
+
+### Changed
+- Linux releases are packaged as an AppImage.
+- Pre-release builds skip the Windows MSI package.
+- The updater compares pre-release builds correctly against the current version.
+
+## 0.0.1-beta.1 — 2026-12-02
+
+### Added
+- Per-cluster AI assistant with cluster tools, a streaming chat, permissions, a to-do list and an explore sub-agent. Bring your own API key, with a provider preset for each.
+- AI assistant button on the hotbar, and an "Ask AI" action in every object's menu.
+- Traffic assistant: natural-language filters for captured traffic.
+- Istio dashboard and reference tools for the assistant, with a diagnosis playbook.
+- Load testing: a workspace for k6 scripts, variables and secrets, a trial run, AI-assisted fixes, and a traffic pipeline view.
+- Security Advisor and CIS Benchmark pages, with details in a drawer and auto-fix patches where supported.
+- Port forwarding groups with bulk actions.
+- Access-denied states across pages.
+- Font management in Preferences.
+- Dynamic window title that shows the active cluster.
+- App icon styles and icon management.
+- MCP server and AI client configuration.
+- Bulk restart and scale, and a collapsible Istio run list.
+- Native macOS title bar.
+
+### Changed
+- Redesigned cluster catalog and hotbar.
+- One control size across the app. Design rules are enforced in CI.
+- Design tokens replace hard-coded sizes and widths.
+- Preferences sidebar matches the cluster sidebar width.
+- Drawers slide out when they close.
+- Namespace menu, Create menu, and table columns scroll on narrow windows instead of hiding.
+- The terminal and logs dock layout is polished.
+- Chat typography is refined.
+- Release builds use fat LTO and a smaller binary.
+
+### Fixed
+- Starring a cluster card pins it instead of connecting.
+- Table row rules no longer disappear.
+- Chat hover actions and bottom-follow scrolling no longer flicker or jump.
+- Thai caret position and text input.
+- Port-forward errors are handled and reported.
+- Connection health checks and live discovery of resource kinds.
+- Memory use is lower: mimalloc allocator, transparent huge pages disabled, and caches trimmed.
+- Login-shell handling and session management are reworked.
+- Clippy warnings are resolved.

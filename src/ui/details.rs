@@ -159,9 +159,12 @@ pub fn drawer(
         contents(ui, view, conn, &target, obj, settings, p, forwards, actions);
     });
     // The logs or YAML open in the dock, so the drawer gives way to it.
-    let opens_dock = actions[before..]
-        .iter()
-        .any(|a| matches!(a, Action::OpenLogs { .. } | Action::Edit(_)));
+    let opens_dock = actions[before..].iter().any(|a| {
+        matches!(
+            a,
+            Action::OpenLogs { .. } | Action::OpenDeploymentLogs { .. } | Action::Edit(_)
+        )
+    });
     if opens_dock {
         actions.push(Action::CloseDetails);
     }
@@ -510,7 +513,7 @@ fn is_workload(key: &str) -> bool {
     )
 }
 
-/// Drawer header: kind badge, name, namespace and age, status, and the main actions as buttons.
+/// Drawer header with object identity, status, and actions.
 #[allow(clippy::too_many_arguments)]
 fn header(
     ui: &mut egui::Ui,
@@ -537,6 +540,9 @@ fn header(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if super::icon_button(ui, super::Icon::Close, "Close (Esc)", p).clicked() {
                         actions.push(Action::CloseDetails);
+                    }
+                    if obj.is_some() && super::icon_button(ui, super::Icon::Sparkle, "Ask AI", p).clicked() {
+                        actions.push(Action::AskAiAbout(target.clone()));
                     }
                 });
             });
@@ -575,26 +581,24 @@ fn header(
                 }
             });
             ui.add_space(space::M);
-            // Every action on the object as an icon button, named by its tooltip: the same list the
-            // rows' menu is drawn from. Those that need a choice open a drop-down.
+            // Object operations from the row menu. Those that need a choice open a drop-down.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
-                // The assistant comes first and as a labelled button: it is where a reading of the
-                // object starts, and an icon alone among the edit icons would hide it.
-                if ui
-                    .add(super::Button::new("Ask AI", p).icon(super::Icon::Sparkle))
-                    .on_hover_text("Ask the assistant about this object, with its state already loaded")
-                    .clicked()
+                if target.key == "Deployment.apps"
+                    && let Some(uid) = &obj.metadata.uid
+                    && super::icon_button(ui, super::Icon::Lines, "Logs", p).clicked()
                 {
-                    actions.push(Action::AskAiAbout(target.clone()));
+                    actions.push(Action::OpenDeploymentLogs {
+                        namespace: target.namespace.clone(),
+                        name: target.name.clone(),
+                        uid: uid.clone(),
+                    });
                 }
-                ui.add_space(space::S);
                 if target.key == "Service" {
                     service_forward(ui, conn, target, obj, forwards, p, actions);
                 }
                 for action in super::list::object_actions(conn, &target.key, obj) {
-                    // Drawn above as the labelled button, and the Service's forwarding has its own
-                    // buttons which know what is running.
+                    // Ask AI lives beside Close, and Services have dedicated forwarding controls.
                     if action.id == "ask-ai" || (target.key == "Service" && action.id == "forward") {
                         continue;
                     }
@@ -1753,7 +1757,7 @@ fn forward_button(
             }
         }
         None => {
-            if ui.add(super::Button::new("Forward…", p)).clicked() {
+            if ui.add(super::Button::new("Forward", p)).clicked() {
                 actions.push(Action::ForwardDialog {
                     target,
                     namespace: ns.into(),

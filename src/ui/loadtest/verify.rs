@@ -70,7 +70,7 @@ pub(super) fn consent(ctx: &egui::Context, state: &mut LoadTestState, env: &Env,
                         "No AI connection is set up, so failures are shown for you to fix.",
                         p,
                     );
-                    set_up = ui.add(Button::new("Set up AI…", p).icon(Icon::Sparkle)).clicked();
+                    set_up = ui.add(Button::new("Set up AI", p).icon(Icon::Sparkle)).clicked();
                 }
             }
         },

@@ -1086,7 +1086,7 @@ fn footer(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Arc<Connection>, yaml:
         |ui| {
             ui.spacing_mut().item_spacing.x = space::S;
             let busy = form.creating.is_some();
-            let label = if busy { "Creating…" } else { "Create" };
+            let label = if busy { "Creating" } else { "Create" };
             let create = ui
                 .add_enabled(problems.is_empty() && !busy, super::Button::new(label, p).primary())
                 .on_hover_text("Create these objects in the cluster")
@@ -1100,7 +1100,7 @@ fn footer(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Arc<Connection>, yaml:
                 }));
             }
             let save = ui
-                .add_enabled(form.saving.is_none(), super::Button::new("Save…", p))
+                .add_enabled(form.saving.is_none(), super::Button::new("Save", p))
                 .on_hover_text("Save the YAML to a file");
             if save.clicked() {
                 form.saving = Some(save_manifest(ui.ctx(), &form.draft, yaml));

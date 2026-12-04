@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod catalog;
+pub mod changelog;
 pub mod charts;
 pub mod chat;
 pub mod cluster;
@@ -139,6 +140,18 @@ pub mod width {
     pub const DIALOG_WIDE: f32 = 680.0;
     /// A search field in a top bar.
     pub const SEARCH: f32 = 240.0;
+    /// The search field under a page's header, wide enough to read a long name.
+    pub const PAGE_SEARCH: f32 = 360.0;
+    /// The minimum search width when it shares a narrow top bar with the namespace picker.
+    pub const SEARCH_NARROW_MIN: f32 = 100.0;
+    /// Maximum width of the log search field.
+    pub const LOG_SEARCH: f32 = 340.0;
+    /// The namespace picker in the cluster top bar.
+    pub const NAMESPACE_PICKER: f32 = 280.0;
+    /// The namespace picker when the cluster top bar is narrow.
+    pub const NAMESPACE_PICKER_NARROW: f32 = 220.0;
+    /// Maximum width of the pod or container picker in a log tab.
+    pub const LOG_SOURCE_PICKER: f32 = 240.0;
 }
 
 /// A [`Margin`] with the same value on every side, from the [`space`] scale.
@@ -906,6 +919,7 @@ pub fn mini_close(ui: &mut egui::Ui, tip: &str, p: &Palette) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(MINI_CLOSE, MINI_CLOSE), egui::Sense::click());
     let color = if response.hovered() { p.text } else { p.muted };
     Icon::Close.paint(ui.painter(), rect.center(), glyph::SIZE_S, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
     pointer(response).on_hover_text(tip).clicked()
 }
 
