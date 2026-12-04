@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.1-beta.4 — 2026-12-05
+
+### Added
+- Updates can be installed from inside the app when Kaleido is in a system folder, such as one installed from the .deb package. The system asks for your password, and Kaleido stays unchanged if you cancel.
+
+### Changed
+- The update check only offers a build that has a checksum on GitHub, and it verifies the download before installing.
+
 ## 0.0.1-beta.3 — 2026-12-05
 
 ### Added

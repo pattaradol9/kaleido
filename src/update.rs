@@ -311,24 +311,61 @@ fn install_now(asset: &Asset) -> Result<PathBuf> {
         .context("GitHub has no checksum for this file, so Kaleido won't install it. Download it instead.")?;
     let exe = std::env::current_exe().context("couldn't find the running Kaleido")?;
     let dir = exe.parent().context("the running Kaleido has no folder")?.to_path_buf();
-    // Fail before downloading anything if this copy can't be replaced where it is.
-    let probe = dir.join(".kaleido-update-probe");
-    std::fs::File::create(&probe).with_context(|| {
-        format!(
-            "Kaleido is in {}, which isn't writable. If a package manager installed it, download the package instead.",
-            dir.display()
-        )
-    })?;
-    let _ = std::fs::remove_file(&probe);
-
     let cache = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("kaleido")
         .join("update");
     let archive = fetch(asset, &cache)?;
-    let result = verify_and_replace(&archive, expected, &dir, &exe);
+    let result = if is_writable(&dir) {
+        verify_and_replace(&archive, expected, &dir, &exe)
+    } else {
+        // A package manager put this copy in a folder only root can write: ask for the password
+        // through the system's own dialog, and let root put the new binary in place.
+        install_as_root(&archive, expected, &cache, &exe)
+    };
     let _ = std::fs::remove_file(&archive);
     result
+}
+
+/// Whether this process can create files in `dir`.
+fn is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".kaleido-update-probe");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Replaces `exe` (in a root-owned folder) with the binary from `archive`, through `pkexec`, which
+/// shows the system's password dialog. The archive is checked first; the script run as root is
+/// fixed, and the paths are passed as arguments rather than spliced into it.
+fn install_as_root(archive: &Path, expected: &str, cache: &Path, exe: &Path) -> Result<PathBuf> {
+    verify_checksum(archive, expected)?;
+    let staged = cache.join("kaleido-new");
+    extract_binary(archive, &staged)?;
+    let status = std::process::Command::new("pkexec")
+        .arg("sh")
+        .arg("-c")
+        .arg(r#"install -m 0755 "$1" "$2.new" && mv -f "$2.new" "$2""#)
+        .arg("kaleido-update")
+        .arg(&staged)
+        .arg(exe)
+        .status();
+    let _ = std::fs::remove_file(&staged);
+    let status = status.context("couldn't ask for permission to update Kaleido (is pkexec installed?)")?;
+    match status.code() {
+        Some(0) => Ok(exe.to_path_buf()),
+        // pkexec exits with 126 when the password dialog is dismissed or refused.
+        Some(126) => anyhow::bail!("The update was cancelled, so Kaleido is unchanged."),
+        Some(127) => anyhow::bail!("Couldn't get permission to update Kaleido. Download it instead."),
+        _ => anyhow::bail!(
+            "Couldn't put the new Kaleido in {}. Download it instead.",
+            exe.display()
+        ),
+    }
 }
 
 fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
@@ -352,6 +389,14 @@ fn verify_checksum(archive: &Path, expected: &str) -> Result<()> {
 
 fn unpack_and_replace(archive: &Path, dir: &Path, exe: &Path) -> Result<PathBuf> {
     let staged = dir.join(".kaleido-update");
+    extract_binary(archive, &staged)?;
+    std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
+    Ok(exe.to_path_buf())
+}
+
+/// Writes the `kaleido` binary from `archive` to `staged`, checked to be a Linux program and made
+/// runnable.
+fn extract_binary(archive: &Path, staged: &Path) -> Result<()> {
     let mut found = false;
     let file = std::fs::File::open(archive).context("couldn't read the download")?;
     let mut tarball = tar::Archive::new(flate2::read::GzDecoder::new(file));
@@ -364,7 +409,7 @@ fn unpack_and_replace(archive: &Path, dir: &Path, exe: &Path) -> Result<PathBuf>
                 .and_then(|p| p.file_name().map(|n| n == "kaleido"))
                 .unwrap_or(false);
         if is_binary {
-            let mut out = std::fs::File::create(&staged).context("couldn't write the new Kaleido")?;
+            let mut out = std::fs::File::create(staged).context("couldn't write the new Kaleido")?;
             std::io::copy(&mut entry, &mut out).context("couldn't unpack the new Kaleido")?;
             out.sync_all().context("couldn't finish writing the new Kaleido")?;
             found = true;
@@ -372,24 +417,23 @@ fn unpack_and_replace(archive: &Path, dir: &Path, exe: &Path) -> Result<PathBuf>
         }
     }
     if !found {
-        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(staged);
         anyhow::bail!("the download has no kaleido binary in it");
     }
     let mut magic = [0u8; 4];
-    std::io::Read::read_exact(&mut std::fs::File::open(&staged)?, &mut magic).ok();
+    std::io::Read::read_exact(&mut std::fs::File::open(staged)?, &mut magic).ok();
     if magic != *b"\x7fELF" {
-        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(staged);
         anyhow::bail!("the file in the download isn't a Linux program");
     }
     // Only Linux gets here (see `install_now`); the other platforms don't have Unix permissions.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
             .context("couldn't make the new Kaleido runnable")?;
     }
-    std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
-    Ok(exe.to_path_buf())
+    Ok(())
 }
 
 fn downloads_dir() -> PathBuf {
