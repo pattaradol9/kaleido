@@ -163,12 +163,16 @@ mod tests {
     fn bundled_changelog_lists_every_release_newest_first() {
         let releases = parse(CHANGELOG);
         let versions: Vec<&str> = releases.iter().map(|r| r.version).collect();
-        assert_eq!(versions.first(), Some(&"0.0.1-beta.3"));
+        assert_eq!(versions.first(), Some(&"0.0.1-beta.4"));
         assert_eq!(versions.last(), Some(&"0.0.1-beta.1"));
-        assert_eq!(releases[0].date, "2026-12-05");
-        assert_eq!(releases[0].sections[0].name, "Added");
+        let beta3 = releases
+            .iter()
+            .find(|r| r.version == "0.0.1-beta.3")
+            .expect("beta.3 is listed");
+        assert_eq!(beta3.date, "2026-12-05");
+        assert_eq!(beta3.sections[0].name, "Added");
         assert!(
-            releases[0].sections[0]
+            beta3.sections[0]
                 .items
                 .iter()
                 .any(|item| item.starts_with("Deployment logs"))
