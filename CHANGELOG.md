@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.1-beta.5 — 2026-12-05
+
+### Changed
+- GitHub release notes use the release's section of this changelog, so the update dialog shows what changed instead of only a compare link.
+
 ## 0.0.1-beta.4 — 2026-12-05
 
 ### Added

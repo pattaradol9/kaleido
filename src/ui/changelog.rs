@@ -163,7 +163,7 @@ mod tests {
     fn bundled_changelog_lists_every_release_newest_first() {
         let releases = parse(CHANGELOG);
         let versions: Vec<&str> = releases.iter().map(|r| r.version).collect();
-        assert_eq!(versions.first(), Some(&"0.0.1-beta.4"));
+        assert_eq!(versions.first(), Some(&"0.0.1-beta.5"));
         assert_eq!(versions.last(), Some(&"0.0.1-beta.1"));
         let beta3 = releases
             .iter()
