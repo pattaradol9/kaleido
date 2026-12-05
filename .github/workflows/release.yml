@@ -105,11 +105,24 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [self-hosted, Linux, X64, kaleido]
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # The release notes are the tag's section of CHANGELOG.md, the same text the app's change log
+      # shows. A tag without a section fails here rather than publishing an empty release.
+      - name: Extract release notes
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          version="${VERSION#v}"
+          awk -v ver="$version" '
+            /^## / { on = (index($0, "## " ver " ") == 1); if (on) found = 1 }
+            on
+            END { exit !found }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $version"; exit 1; }
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/notes.md
