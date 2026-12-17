@@ -249,7 +249,7 @@ fn target_row(
     actions: &mut Vec<Action>,
 ) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TARGET_ROW), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &finding.target));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &finding.target));
     let painter = ui.painter();
     if response.hovered() {
         painter.rect_filled(rect, radius::M, p.hover());

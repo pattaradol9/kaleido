@@ -77,6 +77,8 @@ pub mod text {
     pub const S: f32 = 12.0;
     /// Body: labels, controls, table cells and menu rows.
     pub const M: f32 = 13.0;
+    /// Top-level cluster navigation. Nested entries use M.
+    pub const NAV: f32 = 13.5;
     /// A card's own title, and the name of the thing a drawer is about.
     pub const L: f32 = 15.0;
     /// A dialog's title.
@@ -125,8 +127,7 @@ pub mod size {
 
 /// Widths shared by the same kind of thing wherever it appears.
 pub mod width {
-    /// The narrowest side panel: the cluster sidebar before it has been dragged, and the
-    /// Preferences nav, which does not drag.
+    /// Initial navigation width before the cluster sidebar has been resized.
     pub const SIDE_PANEL: f32 = 248.0;
     /// How narrow a side panel may be dragged.
     pub const SIDE_PANEL_MIN: f32 = 208.0;
@@ -227,7 +228,7 @@ pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
 
 /// An app icon style as a texture, decoded once and kept in egui's memory.
 fn app_icon_texture(ctx: &egui::Context, style: &crate::app_icon::AppIcon) -> egui::TextureHandle {
-    let id = egui::Id::new(("kaleido-app-icon-texture", style.id));
+    let id = egui::Id::unique(("kaleido-app-icon-texture", style.id));
     if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return texture;
     }
@@ -256,7 +257,7 @@ pub fn app_icon_choice(
         egui::Sense::click(),
     );
     let name = format!("{} app icon", style.name);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, &name));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &name));
     // Clear of the ring above, which reaches 5 points out.
     let tile = egui::Rect::from_min_size(
         egui::pos2(rect.center().x - size::APP_ICON / 2.0, rect.top() + space::XS),
@@ -285,7 +286,7 @@ pub fn app_icon_choice(
 }
 
 fn copied_id() -> egui::Id {
-    egui::Id::new("kaleido-copied-toasts")
+    egui::Id::unique("kaleido-copied-toasts")
 }
 
 /// Puts `text` on the clipboard and says so in a toast, "Copied {what}". Any widget can call it: the
@@ -361,7 +362,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let long = long || galley.elided;
     let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), egui::Sense::click());
     // A chip is a button that copies its text, so it is announced by the text it shows.
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     let fill = if response.hovered() {
         color.gamma_multiply(0.28)
     } else {
@@ -432,7 +433,7 @@ pub fn remove_chip(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
         egui::Sense::click(),
     );
     // One remove button, not a copy chip with a close box bolted on.
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Remove {text}")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {text}")));
     let fill = if response.hovered() {
         color.gamma_multiply(0.28)
     } else {
@@ -503,6 +504,35 @@ pub fn side_panel_frame(_p: &Palette, fill: Color32) -> egui::Frame {
     })
 }
 
+/// Preferences follows the cluster panel's saved width without changing it.
+fn navigation_panel(root: &mut egui::Ui, p: &Palette, resizable: bool, add: impl FnOnce(&mut egui::Ui)) {
+    const SIDEBAR: &str = "cluster-sidebar";
+    let max = (root.available_width() * width::SIDE_PANEL_SHARE).clamp(width::SIDE_PANEL_MIN, 360.0);
+    let panel = if resizable {
+        egui::Panel::left(SIDEBAR)
+            .resizable(true)
+            .default_size(width::SIDE_PANEL.min(max))
+            .size_range(width::SIDE_PANEL_MIN..=max)
+    } else {
+        // egui keys PanelState by the parent Ui and the panel's salt.
+        let id = root.scope_id().with(SIDEBAR);
+        let saved =
+            egui::containers::panel::PanelState::load(root.ctx(), id).map_or(width::SIDE_PANEL, |state| state.size().x);
+        egui::Panel::left("prefs-nav")
+            .exact_size(saved.clamp(width::SIDE_PANEL_MIN, max))
+            .resizable(false)
+    };
+    // Paint the divider inside both panels. egui's separator reserves an extra outer margin.
+    let frame = side_panel_frame(p, p.sidebar);
+    panel.show_separator_line(false).frame(frame).show(root, |ui| {
+        let rect = ui.max_rect() + frame.inner_margin;
+        ui.ctx()
+            .layer_painter(ui.layer_id())
+            .vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, p.border));
+        add(ui);
+    });
+}
+
 /// Width of the label column in key/value rows.
 const KEY_WIDTH: f32 = 132.0;
 
@@ -525,7 +555,7 @@ pub fn card_rows(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.data_mut(|d| d.insert_temp(ui.id().with("divided"), true));
+                ui.data_mut(|d| d.insert_temp(ui.scope_id().with("divided"), true));
                 add(ui);
                 ui.add_space(ROW_PAD);
             });
@@ -536,7 +566,7 @@ pub fn card_rows(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)
 /// Nothing is drawn above the first row, or outside a card.
 pub fn row_break(ui: &mut egui::Ui, p: &Palette) {
     let divided = ui
-        .data(|d| d.get_temp::<bool>(ui.id().with("divided")))
+        .data(|d| d.get_temp::<bool>(ui.scope_id().with("divided")))
         .unwrap_or(false);
     if divided && ui.min_rect().height() > 0.0 {
         ui.add_space(ROW_PAD);
@@ -664,9 +694,11 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui:
 
 /// A small square-cornered tag for short values such as conditions.
 pub fn tag(ui: &mut egui::Ui, text: &str, color: Color32, p: &Palette) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), egui::FontId::new(11.5, crate::theme::medium()), color);
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        egui::FontId::new(text::S, crate::theme::medium()),
+        color,
+    );
     let size = egui::vec2(galley.size().x + 2.0 * space::S, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, radius::S, p.tint(color, p.card, 0.14));
@@ -803,12 +835,12 @@ pub fn segmented(ui: &mut egui::Ui, options: &[&str], selected: usize, p: &Palet
             } else {
                 (p.tint(p.text, p.panel, 0.04), p.border, p.muted)
             };
-            let font = egui::FontId::new(12.5, crate::theme::medium());
+            let font = egui::FontId::new(text::M, crate::theme::medium());
             let galley = ui.painter().layout_no_wrap((*label).to_string(), font, ink);
             let check = if chosen { glyph::SIZE + space::XS } else { 0.0 };
             let width = galley.size().x + check + 2.0 * space::M;
             let (rect, response) = ui.allocate_exact_size(egui::vec2(width, size::CONTROL_S), egui::Sense::click());
-            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, *label));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, *label));
             let hovered = response.hovered() && !chosen;
             let fill = if hovered { p.tint(p.text, fill, 0.07) } else { fill };
             let ink = if hovered { p.text } else { ink };
@@ -850,10 +882,10 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui:
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), egui::FontId::new(13.5, family), color);
+        .layout_no_wrap(label.to_string(), egui::FontId::new(text::M, family), color);
     let size = egui::vec2(galley.size().x + 20.0, 30.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     let color = if response.hovered() && !selected { p.text } else { color };
     let painter = ui.painter();
     painter.galley_with_override_text_color(
@@ -905,7 +937,7 @@ pub fn icon_button_styled(
         (false, _) => p.muted,
     };
     icon.paint(ui.painter(), rect.center(), glyph::SIZE, color);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let response = pointer(response);
     // A menu that is open covers its own tooltip.
     if open { response } else { response.on_hover_text(tip) }
@@ -919,7 +951,7 @@ pub fn mini_close(ui: &mut egui::Ui, tip: &str, p: &Palette) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(MINI_CLOSE, MINI_CLOSE), egui::Sense::click());
     let color = if response.hovered() { p.text } else { p.muted };
     Icon::Close.paint(ui.painter(), rect.center(), glyph::SIZE_S, color);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tip));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     pointer(response).on_hover_text(tip).clicked()
 }
 
@@ -950,6 +982,8 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
             // come out exactly `width` wide, or a panel sized to its content grows every frame.
             ui.set_width(width - 2.0 * (space::M) - 2.0);
             ui.set_height(size::CONTROL - 2.0);
+            // TextEdit inherits the toolbar's minimum interaction height. Reserve the frame stroke.
+            ui.spacing_mut().interact_size.y = size::CONTROL - 2.0;
             // Always magnifier, text, clear button from left to right, also in a right-to-left bar
             // (which `horizontal` would follow), so every search field looks and lays out the same.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -963,6 +997,7 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
                 let edit = ui.add(
                     egui::TextEdit::singleline(text)
                         .hint_text(hint)
+                        .align(egui::Align2::LEFT_CENTER)
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - clear).max(40.0)),
                 );
@@ -996,7 +1031,7 @@ pub fn search_box(ui: &mut egui::Ui, text: &mut String, hint: &str, p: &Palette)
 /// A square hotbar button with an icon, tinted when active.
 pub fn hotbar_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     let painter = ui.painter();
     let hovered = response.hovered();
     if active {
@@ -1150,7 +1185,7 @@ impl egui::Widget for Button<'_> {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let enabled = ui.is_enabled();
         let name = self.name.as_deref().unwrap_or(&self.label);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
         if ui.is_rect_visible(rect) {
             let open = self.chevron && egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
             let hovered = enabled && (response.hovered() || open);
@@ -1243,7 +1278,7 @@ pub fn menu_button(ui: &mut egui::Ui, label: &str, p: &Palette, add: impl FnOnce
 pub fn select_field(ui: &mut egui::Ui, label: &str, width: f32, accent: bool, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, size::CONTROL), egui::Sense::click());
     let enabled = ui.is_enabled();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
     if ui.is_rect_visible(rect) {
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
         let hovered = enabled && response.hovered();
@@ -1272,7 +1307,7 @@ pub fn select_field(ui: &mut egui::Ui, label: &str, width: f32, accent: bool, p:
         );
         let color = if accent { p.accent } else { p.text };
         let mut job =
-            egui::text::LayoutJob::simple_singleline(label.to_string(), egui::FontId::proportional(13.5), color);
+            egui::text::LayoutJob::simple_singleline(label.to_string(), egui::FontId::proportional(text::M), color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width().max(0.0));
         let galley = painter.layout_job(job);
         painter.galley(
@@ -1321,7 +1356,7 @@ fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Pale
     }
     if !detail.is_empty() {
         let mut job =
-            egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
+            egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(text::S), p.muted);
         job.wrap = egui::text::TextWrapping::truncate_at_width(((right - rect.left()) * 0.45).max(0.0));
         let galley = painter.layout_job(job);
         painter.galley(
@@ -1337,7 +1372,7 @@ fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Pale
     let galley = painter.layout_job(job);
     painter.galley(egui::pos2(left, mid - galley.size().y / 2.0), galley, p.text);
     // Announced by its label, so tests and screen readers can pick a menu row by name.
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     pointer(response)
 }
 
@@ -1380,7 +1415,7 @@ pub fn text_edit<'t>(text: &'t mut dyn egui::TextBuffer, hint: &str, width: f32)
     egui::TextEdit::singleline(text)
         .hint_text(hint)
         .margin(margin)
-        .vertical_align(egui::Align::Center)
+        .align(egui::Align2::LEFT_CENTER)
         .min_size(egui::vec2(width, size::CONTROL))
         .desired_width(width - margin.sum().x)
 }
@@ -1502,7 +1537,7 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, p: &Palette)
         response.mark_changed();
     }
     let enabled = ui.is_enabled();
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *checked, label));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let b = paint_check_box(painter, rect.left(), rect.center().y, *checked, response.hovered(), p);
@@ -1643,14 +1678,14 @@ pub fn theme_preview(
         egui::pos2(rect.left() + 2.0, preview.bottom() + 18.0),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(text::M),
         if selected { p.accent } else { p.text },
     );
     painter.text(
         egui::pos2(rect.right() - 2.0, preview.bottom() + 18.0),
         egui::Align2::RIGHT_CENTER,
         if theme.dark { "dark" } else { "light" },
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional(text::S),
         p.muted,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1674,4 +1709,55 @@ fn empty_with_icon(ui: &mut egui::Ui, title: &str, detail: &str, icon: Icon, p: 
             ui.add(egui::Label::new(RichText::new(detail).color(p.muted)).wrap());
         }
     });
+}
+
+/// Page-level loading is separate from a background refresh of visible data.
+fn page_loading(ui: &mut egui::Ui, p: &Palette) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.28).clamp(space::XXL, 180.0));
+        ui.add(egui::Spinner::new());
+        ui.add_space(space::S);
+        ui.label(RichText::new("Loading…").color(p.muted));
+    });
+}
+
+/// Returns true when a manual retry was requested. Live lists retry themselves.
+fn page_error(
+    ui: &mut egui::Ui,
+    title: &str,
+    summary: &str,
+    error: &str,
+    icon: Icon,
+    retry: bool,
+    p: &Palette,
+) -> bool {
+    let id = ui.scope_id().with((title, error));
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
+    let mut clicked = false;
+    scroll_to_edge(ui, pad::PAGE_X, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(ui.available_width().min(width::DIALOG_WIDE));
+            empty_with_icon(ui, title, summary, icon, p);
+            ui.add_space(space::M);
+            if retry {
+                clicked = ui.add(Button::new("Try again", p).icon(Icon::Reload)).clicked();
+                ui.add_space(space::S);
+            }
+            let label = if expanded { "Hide details" } else { "Error details" };
+            if ui.add(Button::new(label, p)).clicked() {
+                expanded = !expanded;
+                ui.data_mut(|d| d.insert_temp(id, expanded));
+            }
+            if expanded {
+                ui.add_space(space::M);
+                if ui.add(Button::new("Copy error", p).icon(Icon::Copy)).clicked() {
+                    copy(ui.ctx(), error, "error");
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.add(egui::Label::new(error).wrap().selectable(true));
+                });
+            }
+        });
+    });
+    clicked
 }

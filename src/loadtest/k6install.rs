@@ -270,7 +270,7 @@ fn download_and_unpack(
         std::io::Write::write_all(&mut file, &buffer[..n]).context("couldn't write the download")?;
     }
     file.sync_all().context("couldn't finish writing the download")?;
-    if format!("{:x}", hasher.finalize()) != expected {
+    if hex::encode(hasher.finalize()) != expected {
         bail!("the download doesn't match k6's checksum, so it was thrown away");
     }
 
@@ -324,7 +324,10 @@ fn unpack_zip(archive: &Path, dir: &Path) -> Result<Option<PathBuf>> {
     let mut zip = zip::ZipArchive::new(file).context("the download isn't a zip")?;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).context("the download isn't a zip")?;
-        let is_program = entry.is_file() && Path::new(entry.name()).file_name().is_some_and(|n| n == program());
+        let is_program = entry.is_file()
+            && Path::new(entry.name()?.as_ref())
+                .file_name()
+                .is_some_and(|n| n == program());
         if is_program {
             return Ok(Some(save_program(dir, &mut entry)?));
         }

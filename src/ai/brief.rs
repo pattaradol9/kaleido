@@ -391,7 +391,7 @@ fn warnings(conn: &Connection, key: &str, obj: &DynamicObject, pods: &[PodLine])
                 })
         })
         .collect();
-    events.sort_by_key(|event| std::cmp::Reverse(columns::event_time(event).to_string()));
+    events.sort_by_cached_key(|event| util::newest_first(columns::event_time(event)));
     // The same warning repeats across the pods of one workload; one line per distinct reason.
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut lines = Vec::new();

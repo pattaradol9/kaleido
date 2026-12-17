@@ -91,7 +91,7 @@ pub fn bar_inset(ctx: &egui::Context) -> f32 {
 
 /// Remembered when the window system takes the pointer for a move or a resize.
 fn grab_id() -> egui::Id {
-    egui::Id::new("window-grab")
+    egui::Id::unique("window-grab")
 }
 
 /// The window system takes the pointer for a move or a resize, and the app is not told when the
@@ -161,7 +161,7 @@ pub fn show(
             let bar = ui.max_rect();
             // Registered before the buttons, so each button takes its own clicks and the rest of
             // the bar drags the window.
-            let drag = ui.interact(bar, ui.id().with("drag"), Sense::click_and_drag());
+            let drag = ui.interact(bar, ui.scope_id().with("drag"), Sense::click_and_drag());
             if drag.double_clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             } else if drag.drag_started() {
@@ -179,10 +179,15 @@ pub fn show(
             } else {
                 max_width
             };
+            let title_color = if cluster.is_some() && ui.visuals().dark_mode {
+                Color32::WHITE
+            } else {
+                p.muted
+            };
             let mut job = egui::text::LayoutJob::simple_singleline(
                 title.to_owned(),
                 egui::FontId::new(super::text::M, theme::semibold()),
-                p.muted,
+                title_color,
             );
             job.wrap = egui::text::TextWrapping::truncate_at_width(text_max);
             let galley = ui.painter().layout_job(job);
@@ -205,7 +210,7 @@ pub fn show(
                     ui.painter().galley(
                         egui::pos2(start_x + ICON_SIZE + ICON_GAP, bar.center().y - galley.size().y / 2.0),
                         galley,
-                        p.muted,
+                        title_color,
                     );
                 }
             } else {
@@ -215,11 +220,11 @@ pub fn show(
                         bar.center().y - galley.size().y / 2.0,
                     ),
                     galley,
-                    p.muted,
+                    title_color,
                 );
             }
             // Announced, so the window's name can be read and picked out by tests.
-            drag.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), title));
+            drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), title));
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
@@ -410,7 +415,7 @@ pub fn finish(ctx: &egui::Context, p: &Palette) {
     });
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("window-outline"),
+        egui::Id::unique("window-outline"),
     ))
     .rect_stroke(
         window.shrink(0.5),
@@ -451,17 +456,14 @@ pub fn resize_edges(ctx: &egui::Context) {
     let ppp = ctx.pixels_per_point();
     let (edge, corner) = (RESIZE_EDGE_PX / ppp, RESIZE_CORNER_PX / ppp);
     // Titlebar buttons start just below the top edge, and the strip above them takes their clicks:
-    // along the top it is only as thick as the gap over the buttons plus a point.
-    let top = edge.min((bar_height(ctx) - BUTTON_SIZE.y) / 2.0 + 1.0);
+    // along the top it is only as thick as the gap over the buttons, leaving room for the hit-test margin.
+    let top = edge.min((bar_height(ctx) - BUTTON_SIZE.y) / 2.0 - 1.0);
     let r = ctx.content_rect();
     let (l, t, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
     // The Close button is in the top-right corner: the corner resizes by its right side and by the
     // strip above it, and stops short of the button so that the button keeps its clicks.
     let side = edge.min(CONTROLS_MARGIN - 2.0);
-    let above_controls = Rect::from_min_max(
-        pos2(rt - corner, t),
-        pos2(rt - side, t + ((bar_height(ctx) - BUTTON_SIZE.y) / 2.0).min(edge)),
-    );
+    let above_controls = Rect::from_min_max(pos2(rt - corner, t), pos2(rt - side, t + top));
     let mut edges = vec![
         (
             Dir::North,
@@ -510,7 +512,7 @@ pub fn resize_edges(ctx: &egui::Context) {
         if !rect.is_positive() {
             continue;
         }
-        egui::Area::new(egui::Id::new(("window-resize", index)))
+        egui::Area::new(egui::Id::unique(("window-resize", index)))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
             .constrain(false)
@@ -530,5 +532,36 @@ pub fn resize_edges(ctx: &egui::Context) {
                     pointer_grabbed(ctx);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cluster_name_is_white_on_dark_titlebar() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        crate::theme::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let cluster = TitleCluster {
+                id: "dev",
+                textures: &HashMap::new(),
+                icons: &BTreeMap::new(),
+            };
+            show(
+                ui,
+                "test-cluster",
+                Some(cluster),
+                false,
+                false,
+                &Default::default(),
+                &theme::THEMES[0].palette,
+                &mut vec![],
+            );
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+            if t.galley.text()=="test-cluster" && t.galley.job.sections[0].format.color==Color32::WHITE)));
     }
 }

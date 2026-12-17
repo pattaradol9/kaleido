@@ -978,7 +978,7 @@ pub fn show(
 
     let mut close = false;
     let mut to_editor = None;
-    let modal = egui::Modal::new(egui::Id::new("smart-form"))
+    let modal = egui::Modal::new(egui::Id::unique("smart-form"))
         .frame(super::dialog_frame(p))
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {
@@ -1213,7 +1213,7 @@ fn kind_chip(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egu
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
     let size = egui::vec2(galley.size().x + 2.0 * space::M, size::CONTROL);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     if ui.is_rect_visible(rect) {
         let (fill, stroke) = if selected {
             (p.tint(p.accent, p.panel, 0.14), p.tint(p.accent, p.border, 0.6))
@@ -1440,7 +1440,7 @@ pub(super) fn type_card(
     p: &Palette,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, title));
     if ui.is_rect_visible(rect) {
         let (fill, stroke) = if selected {
             (p.tint(p.accent, p.panel, 0.12), p.accent)
@@ -2223,7 +2223,7 @@ pub(super) fn combo(
         .id(id)
         .hint_text(hint)
         .margin(pad)
-        .vertical_align(Align::Center)
+        .align(egui::Align2::LEFT_CENTER)
         .min_size(egui::vec2(width, size::CONTROL))
         .desired_width(width - pad.sum().x);
     if mono {
@@ -2372,7 +2372,7 @@ fn caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
 
 fn list_row(ui: &mut egui::Ui, hint: &Hint, selected: bool, mono: bool, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), LIST_ROW), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint.value));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &hint.value));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if selected {
@@ -2380,7 +2380,7 @@ fn list_row(ui: &mut egui::Ui, hint: &Hint, selected: bool, mono: bool, p: &Pale
         } else if response.hovered() {
             painter.rect_filled(rect, radius::S, p.hover());
         }
-        let detail = painter.layout_no_wrap(hint.detail.clone(), egui::FontId::proportional(11.5), p.muted);
+        let detail = painter.layout_no_wrap(hint.detail.clone(), egui::FontId::proportional(super::text::S), p.muted);
         let detail_width = detail.size().x;
         let font = if mono {
             egui::FontId::monospace(12.5)

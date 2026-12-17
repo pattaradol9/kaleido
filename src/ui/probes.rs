@@ -632,7 +632,7 @@ fn warning_events(conn: &Connection, obj: &DynamicObject, pods: &[Arc<DynamicObj
         .into_iter()
         .filter(|e| str_at(e, "/type") == "Warning" && uids.contains(&str_at(e, "/involvedObject/uid")))
         .collect();
-    events.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
+    events.sort_by_cached_key(|e| util::newest_first(columns::event_time(e)));
     events.truncate(20);
     events
 }

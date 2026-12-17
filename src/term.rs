@@ -2,6 +2,7 @@
 //! Both feed a vt100 parser that the terminal widget renders.
 
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
@@ -16,6 +17,8 @@ use tokio::sync::mpsc;
 
 use crate::k8s::conn::Connection;
 
+const INITIAL_ROWS: NonZeroU16 = NonZeroU16::new(24).unwrap();
+const INITIAL_COLS: NonZeroU16 = NonZeroU16::new(100).unwrap();
 const SCROLLBACK: usize = 5_000;
 
 /// Feeds what the program printed to the screen model. The bytes are whatever the program sends;
@@ -77,11 +80,14 @@ impl TermSession {
     /// Resizes both the local screen model and the remote process's terminal.
     pub fn resize(&self, rows: u16, cols: u16) {
         let mut size = self.size.lock().unwrap();
-        if *size == (rows, cols) || rows == 0 || cols == 0 {
+        let (Some(height), Some(width)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
+            return;
+        };
+        if *size == (rows, cols) {
             return;
         }
         *size = (rows, cols);
-        self.parser.lock().unwrap().screen_mut().set_size(rows, cols);
+        self.parser.lock().unwrap().set_size(height, width);
         match &mut *self.resizer.lock().unwrap() {
             Resizer::Pty(master) => {
                 let _ = master.resize(PtySize {
@@ -100,7 +106,7 @@ impl TermSession {
 
     /// Starts a local shell with `KUBECONFIG` pointing at the cluster, like Lens' terminal tab.
     pub fn local(shell: &str, envs: &[(String, String)], ctx: egui::Context) -> Result<Self> {
-        let (rows, cols) = (24, 100);
+        let (rows, cols) = (INITIAL_ROWS.get(), INITIAL_COLS.get());
         let pty = native_pty_system().openpty(PtySize {
             rows,
             cols,
@@ -122,7 +128,7 @@ impl TermSession {
         drop(pty.slave);
         let killer = child.clone_killer();
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(INITIAL_ROWS, INITIAL_COLS, SCROLLBACK)));
         let exited = Arc::new(Mutex::new(None));
 
         let mut reader = pty.master.try_clone_reader()?;
@@ -223,8 +229,8 @@ impl TermSession {
     }
 
     fn from_attached(process: &mut kube::api::AttachedProcess, ctx: egui::Context) -> Result<Self> {
-        let (rows, cols) = (24, 100);
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
+        let (rows, cols) = (INITIAL_ROWS.get(), INITIAL_COLS.get());
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(INITIAL_ROWS, INITIAL_COLS, SCROLLBACK)));
         let mut stdout = process.stdout().context("exec has no stdout")?;
         let mut stdin = process.stdin().context("exec has no stdin")?;
         let mut tasks = Vec::new();

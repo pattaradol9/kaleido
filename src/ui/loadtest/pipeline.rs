@@ -787,7 +787,7 @@ fn node(ui: &mut egui::Ui, index: usize, rect: Rect, node: Node<'_>, p: &Palette
     } else {
         egui::Sense::hover()
     };
-    let response = ui.interact(rect, ui.id().with(("pipeline-node", index)), sense);
+    let response = ui.interact(rect, ui.scope_id().with(("pipeline-node", index)), sense);
     ui.painter()
         .rect(rect, radius::M, fill, stroke, egui::StrokeKind::Inside);
     let mut content = ui.new_child(

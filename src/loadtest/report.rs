@@ -280,7 +280,7 @@ fn knee(report: &Report) -> Option<Knee> {
 pub fn new_id() -> String {
     format!(
         "{}-{:04x}",
-        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"),
+        jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S"),
         rand::random::<u16>()
     )
 }
@@ -329,7 +329,7 @@ pub fn html(report: &Report) -> Result<String> {
     let mut value = serde_json::to_value(report)?;
     let when = jiff::Timestamp::from_millisecond(report.started_ms)
         .map(|t| {
-            t.to_zoned(jiff::tz::TimeZone::system())
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%-d %b %Y %H:%M")
                 .to_string()
         })

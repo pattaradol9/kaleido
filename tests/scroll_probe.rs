@@ -56,6 +56,7 @@ struct ProbeSession {
 
 fn wheel(harness: &mut Harness<'_, App>, delta: f32, idle_frames: usize) {
     harness.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
         unit: egui::MouseWheelUnit::Point,
         delta: Vec2::new(0.0, delta),
         phase: egui::TouchPhase::Move,
@@ -202,6 +203,7 @@ fn small_scrolls_near_the_bottom_never_snap_back_down() {
 
     let wheel_tick = |h: &mut Harness<'_, App>, delta: f32| {
         h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, delta),
             phase: egui::TouchPhase::Move,
@@ -384,6 +386,7 @@ fn the_transcript_rests_put_at_fractional_scale() {
     h.step();
     for _ in 0..16 {
         h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, -70.0),
             phase: egui::TouchPhase::Move,
@@ -556,6 +559,7 @@ fn find_which_block_moves_while_scrolling_at_fractional_scale() {
     let mut prev: Option<(f32, f32, f32, f32)> = None;
     for step in 0..30 {
         h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, -30.0),
             phase: egui::TouchPhase::Move,
@@ -672,6 +676,7 @@ fn find_the_vanishing_block_at(width: f32, height: f32, ppp: f32) {
     h.step();
     let tick = |h: &mut Harness<'_, App>, delta: f32| {
         h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, delta),
             phase: egui::TouchPhase::Move,

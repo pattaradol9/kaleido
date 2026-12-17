@@ -292,7 +292,7 @@ pub(super) fn status_color(status: security::CisStatus, p: &Palette) -> Color32 
 
 /// A moment as the pages write it.
 fn when(at: jiff::Timestamp) -> String {
-    at.to_zoned(jiff::tz::TimeZone::system())
+    at.to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%-d %b %Y %H:%M")
         .to_string()
 }

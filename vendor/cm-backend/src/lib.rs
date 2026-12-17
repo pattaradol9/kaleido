@@ -10,6 +10,8 @@ pub mod elements;
 pub mod misc;
 #[doc(hidden)]
 pub mod pulldown;
+#[doc(hidden)]
+pub mod search;
 
 #[cfg(feature = "embedded_image")]
 mod data_url_loader;
@@ -23,8 +25,10 @@ pub use {
     misc::{CodeBlock, CommonMarkOptions, Image, Link, prepare_show},
 };
 
-// The only struct that is allowed to use directly. (If one does not need egui_commonmark)
+// The only structs that may be used directly. (If one does not need egui_commonmark)
 pub use misc::CommonMarkCache;
+#[cfg(feature = "regex")]
+pub use misc::SearchOptions;
 
 #[cfg(feature = "better_syntax_highlighting")]
 pub use syntect;
@@ -33,3 +37,5 @@ pub use syntect;
 pub type RenderMathFn = dyn Fn(&mut egui::Ui, &str, bool);
 /// Takes [`egui::Ui`] and the html text to be rendered/used
 pub type RenderHtmlFn = dyn Fn(&mut egui::Ui, &str);
+/// Takes [`egui::Ui`] and the code block text to be rendered/used
+pub type RenderCodeBlockFn = dyn Fn(&mut egui::Ui, String);

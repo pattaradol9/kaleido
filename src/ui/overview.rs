@@ -13,6 +13,7 @@ use crate::k8s::columns;
 use crate::k8s::conn::Connection;
 use crate::k8s::kinds::Page;
 use crate::k8s::portforward::{Forward, ForwardState, Target};
+use crate::k8s::store::StoreVersion;
 use crate::k8s::util::{self, Health};
 use crate::theme::Palette;
 use crate::theme::Weight as _;
@@ -98,7 +99,7 @@ pub struct Summary {
 /// What a [`Summary`] was built from: when any of it differs, the summary is stale.
 #[derive(PartialEq, Eq)]
 struct Key {
-    stores: [u64; 4],
+    stores: [Option<StoreVersion>; 4],
     metrics: u64,
     namespaces: BTreeSet<String>,
     /// The half minute, so the ages in the warnings keep counting on a cluster where nothing
@@ -106,8 +107,8 @@ struct Key {
     tick: i64,
 }
 
-fn revision(conn: &Connection, kind: &str) -> u64 {
-    conn.store(kind).map_or(0, |s| s.read().revision)
+fn revision(conn: &Connection, kind: &str) -> Option<StoreVersion> {
+    conn.store(kind).map(|s| s.version())
 }
 
 fn summary_key(conn: &Connection, view: &ClusterView) -> Key {
@@ -537,7 +538,7 @@ fn node_bar(ui: &mut egui::Ui, share: Option<f32>, width: f32, p: &Palette) {
                 egui::pos2(rect.right(), rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 format!("{:.0}%", f * 100.0),
-                egui::FontId::proportional(12.5),
+                egui::FontId::proportional(super::text::M),
                 p.text,
             );
         }
@@ -610,7 +611,7 @@ fn warning_rows(view: &ClusterView, conn: &Connection, nodes: &[Arc<DynamicObjec
         .into_iter()
         .filter(|e| util::str_at(e, "/type") == "Warning" && in_namespaces(view, e))
         .collect();
-    events.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
+    events.sort_by_cached_key(|e| util::newest_first(columns::event_time(e)));
     for e in events.iter().take(200) {
         let obj = format!(
             "{} {}",
@@ -665,6 +666,65 @@ fn warnings(ui: &mut egui::Ui, rows: &[WarningRow], p: &Palette, actions: &mut V
     });
 }
 
+#[derive(Default)]
+pub(crate) struct WorkloadCache {
+    namespaces: BTreeSet<String>,
+    counts: BTreeMap<&'static str, (StoreVersion, BTreeMap<Health, usize>)>,
+    event_revision: Option<StoreVersion>,
+    events: Vec<Arc<DynamicObject>>,
+}
+
+fn recent_events(events: Vec<Arc<DynamicObject>>, namespaces: &BTreeSet<String>) -> Vec<Arc<DynamicObject>> {
+    const LIMIT: usize = 50;
+    let mut ranked: Vec<_> = events
+        .into_iter()
+        .enumerate()
+        .filter(|(_, e)| namespaces.is_empty() || namespaces.contains(util::namespace(e)))
+        .map(|(i, event)| ((util::newest_first(columns::event_time(&event)), i), event))
+        .collect();
+    // The store order breaks timestamp ties, including ties at the cutoff.
+    if ranked.len() > LIMIT {
+        ranked.select_nth_unstable_by_key(LIMIT, |r| r.0);
+        ranked.truncate(LIMIT);
+    }
+    ranked.sort_unstable_by_key(|r| r.0);
+    ranked.into_iter().map(|(_, e)| e).collect()
+}
+
+impl WorkloadCache {
+    fn update(&mut self, conn: &Arc<Connection>, namespaces: &BTreeSet<String>, kinds: &[(&str, &'static str)]) {
+        if self.namespaces != *namespaces {
+            *self = Self {
+                namespaces: namespaces.clone(),
+                ..Default::default()
+            };
+        }
+        for &(_, kind) in kinds {
+            let Some(store) = conn.store(kind) else {
+                self.counts.remove(kind);
+                continue;
+            };
+            let revision = store.version();
+            if self.counts.get(kind).is_some_and(|(rev, _)| *rev == revision) {
+                continue;
+            }
+            let mut counts = BTreeMap::new();
+            for obj in store.list() {
+                if namespaces.is_empty() || namespaces.contains(util::namespace(&obj)) {
+                    *counts.entry(workload_health(kind, &obj)).or_default() += 1;
+                }
+            }
+            self.counts.insert(kind, (revision, counts));
+        }
+        let store = conn.store("Event");
+        let revision = store.as_ref().map(|s| s.version());
+        if revision != self.event_revision {
+            self.events = store.map(|s| recent_events(s.list(), namespaces)).unwrap_or_default();
+            self.event_revision = revision;
+        }
+    }
+}
+
 pub fn workloads(
     ui: &mut egui::Ui,
     view: &mut ClusterView,
@@ -681,31 +741,23 @@ pub fn workloads(
         ("Jobs", "Job.batch"),
         ("Cron Jobs", "CronJob.batch"),
     ];
+    view.workloads.update(conn, &view.namespaces, &kinds);
+    let cache = &view.workloads;
     super::scroll_to_edge(ui, space::XL, |ui| {
         // Fixed-size cards in rows; a wrapped layout would stagger cards of different heights.
         let per_row = ((ui.available_width() + 12.0) / 262.0).floor().max(1.0) as usize;
         for row in kinds.chunks(per_row) {
             ui.horizontal_top(|ui| {
                 for &(title, key) in row {
-                    if conn.resource(key).is_none() {
+                    let Some((_, counts)) = cache.counts.get(key) else {
                         continue;
-                    }
-                    let items: Vec<Arc<DynamicObject>> = conn
-                        .store(key)
-                        .map(|s| s.list())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|o| in_namespaces(view, o))
-                        .collect();
-                    let mut counts: BTreeMap<Health, usize> = BTreeMap::new();
-                    for o in &items {
-                        *counts.entry(workload_health(key, o)).or_default() += 1;
-                    }
+                    };
+                    let count: usize = counts.values().sum();
                     ui.vertical(|ui| {
                         ui.set_width(250.0);
                         card(ui, p, |ui| {
                             ui.set_min_size(egui::vec2(222.0, 110.0));
-                            let title_text = RichText::new(format!("{title} ({})", items.len()))
+                            let title_text = RichText::new(format!("{title} ({})", count))
                                 .semibold()
                                 .size(super::text::L)
                                 .color(p.accent);
@@ -716,14 +768,14 @@ pub fn workloads(
                                 actions.push(Action::Navigate(Page::Kind(key.into())));
                             }
                             ui.add_space(space::S);
-                            let total = items.len().max(1) as f32;
+                            let total = count.max(1) as f32;
                             let width = ui.available_width();
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
                             let mut x = rect.left();
-                            if items.is_empty() {
+                            if count == 0 {
                                 ui.painter().rect_filled(rect, 3.0, p.border);
                             }
-                            for (h, n) in &counts {
+                            for (h, n) in counts {
                                 let w = rect.width() * (*n as f32 / total);
                                 let r =
                                     egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
@@ -731,7 +783,7 @@ pub fn workloads(
                                 x += w;
                             }
                             ui.add_space(space::XS);
-                            for (h, n) in counts {
+                            for (&h, n) in counts {
                                 ui.horizontal(|ui| {
                                     super::dot(ui, p.health(h));
                                     ui.label(format!("{}: {n}", health_label(key, h)));
@@ -745,14 +797,7 @@ pub fn workloads(
         }
         ui.add_space(space::S);
         // Recent events, like the bottom of Lens' workloads overview.
-        let mut events: Vec<Arc<DynamicObject>> = conn
-            .store("Event")
-            .map(|s| s.list())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| in_namespaces(view, e))
-            .collect();
-        events.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
+        let events = &cache.events;
         card(ui, p, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Events").semibold().size(super::text::L));
@@ -761,7 +806,6 @@ pub fn workloads(
                 ui.label(RichText::new("No recent events").color(p.muted));
                 return;
             }
-            let events = &events[..events.len().min(50)];
             let headers = [
                 ("Type", Some(90.0)),
                 ("Object", Some(260.0)),
@@ -903,7 +947,7 @@ pub fn forwards(
             ));
         }
     }
-    let selection_id = egui::Id::new(("forward_group_selection", cluster_id));
+    let selection_id = egui::Id::unique(("forward_group_selection", cluster_id));
     let mut selected: Vec<crate::settings::SavedForward> =
         ui.ctx().data_mut(|d| d.get_temp(selection_id).unwrap_or_default());
     selected = selected
@@ -924,7 +968,7 @@ pub fn forwards(
         && !groups.is_empty()
     {
         const GROUP_PAGE_SIZE: usize = 5;
-        let page_id = egui::Id::new(("forward_groups_page", cluster_id));
+        let page_id = egui::Id::unique(("forward_groups_page", cluster_id));
         let page_count = groups.len().div_ceil(GROUP_PAGE_SIZE);
         let mut page = ui
             .ctx()
@@ -1187,4 +1231,34 @@ pub fn forwards(
         selected.clear();
     }
     ui.ctx().data_mut(|d| d.insert_temp(selection_id, selected));
+}
+
+#[cfg(test)]
+mod workload_tests {
+    use super::*;
+
+    #[test]
+    fn recent_events_filter_before_limit_and_preserve_equal_time_order() {
+        let events = (0..120)
+            .map(|i| {
+                let ns = if i % 2 == 0 { "other" } else { "shop" };
+                let time = if i == 119 {
+                    "2026-01-01T00:00:00.500Z"
+                } else {
+                    "2026-01-01T00:00:00Z"
+                };
+                Arc::new(
+                    serde_json::from_value(
+                        serde_json::json!({"metadata":{"name":i.to_string(),"namespace":ns},"eventTime":time}),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let rows = recent_events(events, &BTreeSet::from(["shop".into()]));
+        assert_eq!(rows.len(), 50);
+        assert_eq!(util::name(&rows[0]), "119");
+        assert_eq!(util::name(&rows[1]), "1");
+        assert_eq!(util::name(&rows[49]), "97");
+    }
 }

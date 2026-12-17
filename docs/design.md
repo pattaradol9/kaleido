@@ -65,7 +65,8 @@ Text takes a size from `text`. Do not write `.size(13.0)`; write `.size(text::M)
 | `text::XS` | 11 | Captions, table headers, badges, metadata |
 | `text::S` | 12 | Hints and muted secondary copy |
 | `text::M` | 13 | Body: labels, controls, table cells, menu rows |
-| `text::L` | 15 | A card's own title; the name in a drawer header |
+| `text::NAV` | 13.5 | Top-level cluster and Preferences navigation. Nested entries use `text::M`. Only the selected entry uses medium weight. |
+| `text::L` | 15 | Card titles and drawer names |
 | `text::XL` | 17 | A dialog's title |
 | `text::XXL` | 20 | A page's title; an empty state's |
 | `text::DISPLAY` | 24 | A figure the eye should land on: stat values, percentages |
@@ -109,7 +110,8 @@ The chat is a reading surface and runs a step larger, with its own scale and lin
 | `width::LOG_SOURCE_PICKER` | 240 | Maximum width of the pod or container picker in a log tab |
 
 The cluster sidebar is resizable within `width::SIDE_PANEL_MIN` and `width::SIDE_PANEL_SHARE` of the
-window; Preferences' nav mirrors its width so the two panels stay the same size as each other.
+window. Preferences mirrors the cluster sidebar width and cannot be resized independently.
+Both panels use the primary text colour for top-level navigation labels, including unselected rows.
 
 ## Radius
 
@@ -137,3 +139,11 @@ Every widget state gets `radius::M` in `theme::apply`, so egui's own widgets mat
 3. Take every size, gap and text size from the modules above.
 4. Use the shared controls for anything the user can act on.
 5. Run `cargo test --lib` — the guards check the rules this document states.
+
+## Page states
+
+Use `page_loading` while waiting for the first response. Keep existing data visible during
+a refresh and show its status in the toolbar. For a failed request with no visible data,
+use `page_error` with a short explanation and expandable, copyable details. Offer manual
+retry when the page has no refresh control and does not retry automatically. Use `empty`
+or `empty_with_icon` for a successful empty result, distinguishing a search with no matches.

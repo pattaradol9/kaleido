@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.1-beta.6 — 2026-12-18
+
+### Added
+- Istio EnvoyFilter and ProxyConfig resources appear in the sidebar when the cluster serves them, including resources available only in a non-preferred API version.
+- Search and navigation for supported MCP client configurations.
+
+### Changed
+- Helm releases respect the selected namespaces, and errors, loading states and empty results are clearer across resource pages.
+- Sidebar widths stay aligned between cluster pages and Preferences. Navigation text and Thai font rendering are improved.
+- Workload summaries, resource tables, log search and terminal compatibility are improved.
+- Updated the interface and Kubernetes dependencies.
+
 ## 0.0.1-beta.5 — 2026-12-05
 
 ### Changed

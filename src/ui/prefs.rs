@@ -115,55 +115,45 @@ impl Section {
 
 /// Opens Preferences on the Resource usage page, as the tray menu's item does.
 pub fn open_resources(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("prefs-section"), Section::Resources));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("prefs-section"), Section::Resources));
 }
 
 /// Opens Preferences directly on the AI provider and model settings.
 pub fn open_ai(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("prefs-section"), Section::AI));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("prefs-section"), Section::AI));
 }
 
 pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
     let p = app.palette;
-    let id = egui::Id::new("prefs-section");
+    let id = egui::Id::unique("prefs-section");
     let mut section = root
         .ctx()
         .data_mut(|d| d.get_temp::<Section>(id))
         .unwrap_or(Section::Appearance);
     let mut changed = false;
 
-    // The same width as the cluster sidebar, whatever the user dragged it to, under the same cap;
-    // here it is fixed. Before any cluster page has shown, the sidebar's default applies.
-    let max = (root.available_width() * super::width::SIDE_PANEL_SHARE).clamp(super::width::SIDE_PANEL_MIN, 360.0);
-    let nav_width = egui::containers::panel::PanelState::load(root.ctx(), egui::Id::new("cluster-sidebar"))
-        .map_or(super::width::SIDE_PANEL, |state| state.size().x)
-        .clamp(super::width::SIDE_PANEL_MIN, max);
-    egui::Panel::left("prefs-nav")
-        .exact_size(nav_width)
-        .resizable(false)
-        .frame(super::side_panel_frame(&p, p.sidebar))
-        .show(root, |ui| {
-            // Line the title up with the nav icons below it.
-            ui.horizontal(|ui| {
-                ui.add_space(space::L + 2.0 - super::glyph::SIZE / 2.0);
-                ui.label(RichText::new("Preferences").semibold().size(super::text::L));
-            });
-            ui.add_space(space::M);
-            ui.spacing_mut().item_spacing.y = space::XXS;
-            for item in Section::ALL {
-                if nav_item(ui, item.icon(), item.title(), item == section, &p).clicked() {
-                    section = item;
-                }
-            }
-            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                ui.add_space(space::XS);
-                ui.label(
-                    RichText::new(format!("Saved to {}", Settings::dir().join("settings.json").display()))
-                        .size(super::text::XS)
-                        .color(p.muted),
-                );
-            });
+    super::navigation_panel(root, &p, false, |ui| {
+        // Line the title up with the nav icons below it.
+        ui.horizontal(|ui| {
+            ui.add_space(space::L + 2.0 - super::glyph::SIZE / 2.0);
+            ui.label(RichText::new("Preferences").semibold().size(super::text::L));
         });
+        ui.add_space(space::M);
+        ui.spacing_mut().item_spacing.y = space::XXS;
+        for item in Section::ALL {
+            if nav_item(ui, item.icon(), item.title(), item == section, &p).clicked() {
+                section = item;
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new(format!("Saved to {}", Settings::dir().join("settings.json").display()))
+                    .size(super::text::XS)
+                    .color(p.muted),
+            );
+        });
+    });
     root.ctx().data_mut(|d| d.insert_temp(id, section));
 
     egui::CentralPanel::default()
@@ -213,7 +203,7 @@ const FIELD_WIDTH: f32 = 264.0;
 fn nav_item(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p: &Palette) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     // The same soft accent pill as the cluster sidebar's current page.
     let fill = if selected {
         p.tint(p.accent, p.sidebar, 0.15)
@@ -222,8 +212,6 @@ fn nav_item(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p
     } else {
         egui::Color32::TRANSPARENT
     };
-    let color = if selected { p.text } else { p.muted };
-    let color = if response.hovered() { p.text } else { color };
     let family = if selected {
         crate::theme::medium()
     } else {
@@ -241,8 +229,8 @@ fn nav_item(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p
         egui::pos2(rect.left() + 36.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::new(13.5, family),
-        color,
+        egui::FontId::new(super::text::NAV, family),
+        p.text,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -364,7 +352,7 @@ fn font_setting(
             }
         },
         |ui| {
-            let response = super::text_field(ui, value, fallback, FIELD_WIDTH);
+            let response = super::text_field(ui, value, fallback, FIELD_WIDTH).accessible_name(label);
             // Read before taking the context's data: has_focus locks the context too.
             let focused = response.has_focus();
             ui.data_mut(|d| d.insert_temp(editing_id, focused));
@@ -1449,14 +1437,22 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
             p,
             "Let the AI assistant read Secret values",
             "Off: Secret data is redacted before it reaches the AI provider",
-            |ui| super::checkbox(ui, &mut app.settings.ai_reveal_secrets, "", p).changed(),
+            |ui| {
+                super::checkbox(ui, &mut app.settings.ai_reveal_secrets, "", p)
+                    .accessible_name("Let the AI assistant read Secret values")
+                    .changed()
+            },
         );
         changed |= setting(
             ui,
             p,
             "Streaming",
             "Stream assistant responses as they are generated",
-            |ui| super::checkbox(ui, &mut app.settings.ai_streaming, "", p).changed(),
+            |ui| {
+                super::checkbox(ui, &mut app.settings.ai_streaming, "", p)
+                    .accessible_name("Streaming")
+                    .changed()
+            },
         );
         changed |= setting(
             ui,
@@ -1472,6 +1468,7 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
                     FIELD_WIDTH,
                     p,
                 )
+                .accessible_name("Context window")
                 .changed()
             },
         );
@@ -1541,7 +1538,7 @@ fn ai_settings(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
         } else {
             "Add AI connection"
         };
-        let modal = egui::Modal::new(egui::Id::new(("ai-connection-editor", editor.id)))
+        let modal = egui::Modal::new(egui::Id::unique(("ai-connection-editor", editor.id)))
             .frame(super::dialog_frame(p))
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .show(&ctx, |ui| {
@@ -1681,7 +1678,9 @@ fn ai_connection_editor(ui: &mut egui::Ui, app: &mut App, p: &Palette, editor: &
                 },
                 |ui| {
                     setting(ui, p, "Name", "A label for this connection", |ui| {
-                        super::text_field(ui, &mut editor.name, "Connection name", FIELD_WIDTH).changed()
+                        super::text_field(ui, &mut editor.name, "Connection name", FIELD_WIDTH)
+                            .accessible_name("Connection name")
+                            .changed()
                     });
                     setting(ui, p, "Provider", "Who hosts your AI API", |ui| {
                         let mut provider = editor.provider;
@@ -1736,6 +1735,14 @@ fn ai_connection_editor(ui: &mut egui::Ui, app: &mut App, p: &Palette, editor: &
                                         job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
                                         let galley = painter.layout_job(job);
                                         painter.galley(egui::pos2(left, mid - galley.size().y / 2.0), galley, p.text);
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::Button,
+                                                true,
+                                                provider == option,
+                                                option.name(),
+                                            )
+                                        });
                                         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                                         if response.clicked() {
                                             provider = option;
@@ -1783,6 +1790,7 @@ fn ai_connection_editor(ui: &mut egui::Ui, app: &mut App, p: &Palette, editor: &
                     });
                     setting(ui, p, "API base URL", editor.provider.endpoint_hint(), |ui| {
                         if super::text_field(ui, &mut editor.endpoint, editor.provider.endpoint(), FIELD_WIDTH)
+                            .accessible_name("API base URL")
                             .changed()
                         {
                             editor.models.clear();
@@ -1821,6 +1829,7 @@ fn ai_connection_editor(ui: &mut egui::Ui, app: &mut App, p: &Palette, editor: &
                                 super::text_edit(&mut app.ai_setup.key, "Enter an API key", FIELD_WIDTH)
                                     .password(!app.ai_setup.show_key),
                             )
+                            .accessible_name("API key")
                             .changed();
                         if is_new && key_changed {
                             editor.models.clear();
@@ -1957,7 +1966,9 @@ fn ai_connection_editor(ui: &mut egui::Ui, app: &mut App, p: &Palette, editor: &
                 if !is_new {
                     setting(ui, p, "Chat model", "Optional override for AI Chat", |ui| {
                         let model = editor.chat_model.get_or_insert_with(String::new);
-                        let changed = super::text_field(ui, model, "Use the model above", FIELD_WIDTH).changed();
+                        let changed = super::text_field(ui, model, "Use the model above", FIELD_WIDTH)
+                            .accessible_name("Chat model")
+                            .changed();
                         if model.trim().is_empty() {
                             editor.chat_model = None;
                         }
@@ -2226,7 +2237,7 @@ fn mcp(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>)
             }
         }
     };
-    let id = egui::Id::new("prefs-mcp-tab");
+    let id = egui::Id::unique("prefs-mcp-tab");
     let mut tab = ui.ctx().data_mut(|data| data.get_temp(id)).unwrap_or(McpTab::Access);
     ui.horizontal_wrapped(|ui| {
         for (item, label) in [
@@ -2301,36 +2312,53 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
     });
     if let Some(binary) = binary {
         group(ui, p, "Client configuration", |ui| {
-            let id = egui::Id::new("mcp-client-config-tab");
-            let mut selected = ui.ctx().data_mut(|data| data.get_temp(id)).unwrap_or_else(|| {
-                app.settings
-                    .default_ai_connection()
-                    .map(|connection| connection.provider)
-                    .unwrap_or_default()
-            });
+            use crate::mcp::install::Client;
+            let id = ui.scope_id().with("mcp-client-config-tab");
+            let mut search = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
+            super::search_field(ui, &mut search, "Search clients", ui.available_width(), p);
+            let needle = search.trim().to_lowercase();
+            ui.data_mut(|data| data.insert_temp(id, search));
+            let clients: Vec<_> = Client::ALL
+                .iter()
+                .copied()
+                .filter(|c| c.name().to_lowercase().contains(&needle))
+                .collect();
+            let Some(&first) = clients.first() else {
+                ui.label(RichText::new("No matching clients").color(p.muted));
+                return;
+            };
+            let mut selected = ui
+                .data_mut(|data| data.get_temp::<Client>(id))
+                .or_else(|| {
+                    app.settings
+                        .default_ai_connection()
+                        .and_then(|connection| provider_client(connection.provider))
+                })
+                .filter(|c| clients.contains(c))
+                .unwrap_or(first);
             let tabs_width = ui.available_width();
             ui.add_space(-space::XS);
             ui.allocate_ui_with_layout(
-                egui::vec2(tabs_width, PROVIDER_TAB_BAR_HEIGHT),
+                egui::vec2(tabs_width, CLIENT_TAB_BAR_HEIGHT),
                 Layout::left_to_right(Align::Min),
                 |ui| {
                     ui.spacing_mut().scroll.floating = false;
                     egui::ScrollArea::horizontal()
-                        .id_salt("mcp-provider-tabs-scroll")
-                        .max_height(PROVIDER_TAB_BAR_HEIGHT)
+                        .id_salt("mcp-client-tabs-scroll")
+                        .max_height(CLIENT_TAB_BAR_HEIGHT)
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.horizontal(|ui| {
-                                    for provider in crate::ai::Provider::ALL {
-                                        if provider_config_tab(ui, provider, selected == provider, p).clicked() {
-                                            selected = provider;
+                                    for client in clients {
+                                        if client_config_tab(ui, client, selected == client, p).clicked() {
+                                            selected = client;
                                         }
                                     }
                                 });
-                                ui.add_space(PROVIDER_TAB_SCROLLBAR_GAP);
+                                ui.add_space(CLIENT_TAB_SCROLLBAR_GAP);
                             });
                         });
                 },
@@ -2338,7 +2366,7 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
             ui.ctx().data_mut(|data| data.insert_temp(id, selected));
             ui.add_space(space::XS * 2.0);
             let code_width = ui.available_width();
-            let config = provider_mcp_configuration(selected, &binary);
+            let config = selected.configuration(&binary);
             egui::Frame::new()
                 .fill(p.panel)
                 .stroke(egui::Stroke::new(1.0, p.border))
@@ -2361,7 +2389,7 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
                     let copy = super::icon_button(&mut row, super::Icon::Copy, "Copy configuration", p);
                     copy.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             true,
                             format!("Copy {} configuration", selected.name()),
                         )
@@ -2373,18 +2401,15 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
                             false,
                         ));
                     }
-                    if let Some(client) = provider_client(selected) {
+                    if selected.can_install() {
+                        let client = selected;
                         let busy = app.mcp_install.is_some();
                         let install = row.add_enabled(
                             !busy && !app.settings.read_only,
                             super::Button::new(if busy { "Installing" } else { "Install" }, p),
                         );
                         install.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                true,
-                                format!("Install into {}", client.name()),
-                            )
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Install {}", client.name()))
                         });
                         if install.clicked() {
                             let ctx = row.ctx().clone();
@@ -2427,23 +2452,23 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
     });
 }
 
-/// Height of each provider tab in the client configuration picker.
-const PROVIDER_TAB_HEIGHT: f32 = 40.0;
-/// Gap between the bottom of a provider tab and the horizontal scrollbar under the row.
-const PROVIDER_TAB_SCROLLBAR_GAP: f32 = 6.0;
+/// Height of each client tab in the configuration picker.
+const CLIENT_TAB_HEIGHT: f32 = 40.0;
+/// Gap between the bottom of a client tab and the horizontal scrollbar under the row.
+const CLIENT_TAB_SCROLLBAR_GAP: f32 = 6.0;
 /// Tab row height: the tabs, the gap, and room for the scrollbar itself.
-const PROVIDER_TAB_BAR_HEIGHT: f32 = PROVIDER_TAB_HEIGHT + PROVIDER_TAB_SCROLLBAR_GAP + 12.0;
+const CLIENT_TAB_BAR_HEIGHT: f32 = CLIENT_TAB_HEIGHT + CLIENT_TAB_SCROLLBAR_GAP + 12.0;
 
-fn provider_config_tab(
+fn client_config_tab(
     ui: &mut egui::Ui,
-    provider: crate::ai::Provider,
+    client: crate::mcp::install::Client,
     selected: bool,
     p: &Palette,
 ) -> egui::Response {
-    let label = provider.name();
+    let label = client.name();
     let color = if selected { p.text } else { p.muted };
     let font = egui::FontId::new(
-        13.5,
+        super::text::M,
         if selected {
             crate::theme::medium()
         } else {
@@ -2451,7 +2476,7 @@ fn provider_config_tab(
         },
     );
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-    let size = egui::vec2(galley.size().x + 49.0, PROVIDER_TAB_HEIGHT);
+    let size = egui::vec2(galley.size().x + 49.0, CLIENT_TAB_HEIGHT);
     // The whole item is one click target; the glyph and label are only painted into it.
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if selected || response.hovered() {
@@ -2465,7 +2490,10 @@ fn provider_config_tab(
     // `new_child` paints into the item without moving the row's cursor, so tabs stay in line.
     // `glyph::provider` nudges the Anthropic mark down for other compact rows; undo that here
     // so it sits level with the label.
-    let glyph_offset = if provider == crate::ai::Provider::Anthropic {
+    let glyph_offset = if matches!(
+        client,
+        crate::mcp::install::Client::Claude | crate::mcp::install::Client::ClaudeDesktop
+    ) {
         -4.0
     } else {
         0.0
@@ -2475,7 +2503,7 @@ fn provider_config_tab(
             .max_rect(glyph_rect.translate(egui::vec2(0.0, glyph_offset)))
             .layout(Layout::left_to_right(Align::Center)),
     );
-    super::glyph::provider(&mut glyph, provider, 16.0, color);
+    super::glyph::client(&mut glyph, client, 16.0, color);
     let text_pos = egui::pos2(glyph_rect.right() + space::XS, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, color);
     if selected {
@@ -2485,11 +2513,11 @@ fn provider_config_tab(
             egui::Stroke::new(2.0, p.accent),
         );
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The agent whose settings file a provider tab configures, if the tab names one.
+/// Choose an initial client for a configured AI connection.
 fn provider_client(provider: crate::ai::Provider) -> Option<crate::mcp::install::Client> {
     use crate::ai::Provider;
     use crate::mcp::install::Client;
@@ -2502,15 +2530,9 @@ fn provider_client(provider: crate::ai::Provider) -> Option<crate::mcp::install:
     }
 }
 
-fn provider_mcp_configuration(provider: crate::ai::Provider, binary: &str) -> String {
-    provider_client(provider)
-        .unwrap_or(crate::mcp::install::Client::Claude)
-        .configuration(binary)
-}
-
 fn mcp_checkbox(ui: &mut egui::Ui, value: &mut bool, visible: &str, label: &str, p: &Palette) -> bool {
     let response = super::checkbox(ui, value, visible, p);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label));
     response.changed()
 }
 
@@ -2540,7 +2562,7 @@ fn unreachable_now(app: &App, id: &str) -> bool {
 fn namespace_menu_row(ui: &mut egui::Ui, name: &str, checked: bool, p: &Palette) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, name));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
@@ -2764,7 +2786,7 @@ fn mcp_permissions(
                         (Some(all), _, _) => {
                             // A multi-select menu with a filter, like the cluster page's
                             // namespace menu: rows toggle in place and the menu stays open.
-                            let id = ui.id().with(("namespace-filter", &cluster.id));
+                            let id = ui.scope_id().with(("namespace-filter", &cluster.id));
                             let mut filter = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
                             let response =
                                 super::select_field(ui, "Add namespace", FIELD_WIDTH, !namespaces.is_empty(), p);
@@ -2821,7 +2843,7 @@ fn mcp_permissions(
                         // Loading: the hint says so, and there is nothing to interact with yet.
                         (None, _, true) => {}
                         (None, Some(_), _) => {
-                            let id = ui.id().with(("namespaces-draft", &cluster.id));
+                            let id = ui.scope_id().with(("namespaces-draft", &cluster.id));
                             let mut draft = ui
                                 .data_mut(|data| data.get_temp::<String>(id))
                                 .unwrap_or_else(|| namespaces.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -2844,7 +2866,7 @@ fn mcp_permissions(
                             ui.data_mut(|data| data.insert_temp(id, draft));
                         }
                         (None, None, _) => {
-                            let id = ui.id().with(("namespaces-draft", &cluster.id));
+                            let id = ui.scope_id().with(("namespaces-draft", &cluster.id));
                             let mut draft = ui
                                 .data_mut(|data| data.get_temp::<String>(id))
                                 .unwrap_or_else(|| namespaces.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -2874,7 +2896,7 @@ fn mcp_permissions(
     }
     ui.add_space(space::XL);
     group(ui, p, "Shell allowlist", |ui| {
-        let id = ui.id().with("shell-allowlist-draft");
+        let id = ui.scope_id().with("shell-allowlist-draft");
         let mut draft = ui
             .data_mut(|data| data.get_temp::<String>(id))
             .unwrap_or_else(|| policy.shell_allowlist.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -3003,7 +3025,7 @@ fn mcp_activity(ui: &mut egui::Ui, p: &Palette) {
         RichText::new("The most recent calls made through MCP. Request contents are not recorded.").color(p.muted),
     );
     ui.add_space(space::L);
-    let id = ui.id().with("mcp-history-cache");
+    let id = ui.scope_id().with("mcp-history-cache");
     let cached: Option<(std::time::Instant, Result<Vec<serde_json::Value>, String>)> =
         ui.data_mut(|data| data.get_temp(id));
     let records = match cached {
@@ -3421,7 +3443,7 @@ const SCALE_PERCENT: std::ops::RangeInclusive<f64> = 50.0..=400.0;
 /// A box to type (or drag) any display scale in percent. A new value is taken when the typing
 /// ends or the drag is let go: applying it on the way would resize the box under the pointer.
 fn display_scale_percent(ui: &mut egui::Ui, value: &mut Option<f32>, auto: f32, p: &Palette) -> bool {
-    let id = ui.id().with("display-scale-percent");
+    let id = ui.scope_id().with("display-scale-percent");
     let draft: Option<f64> = ui.data(|d| d.get_temp(id));
     let current = f64::from(value.unwrap_or(auto) * 100.0).round();
     let mut percent = draft.unwrap_or(current);

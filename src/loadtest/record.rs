@@ -375,7 +375,7 @@ impl Recording {
                 util::str_at(warning, "/eventTime"),
             ]
             .into_iter()
-            .find_map(|text| text.parse::<jiff::Timestamp>().ok())
+            .find_map(|text| text.parse::<k8s_openapi::jiff::Timestamp>().ok())
             .or_else(|| warning.metadata.creation_timestamp.as_ref().map(|t| t.0));
             let Some(last) = last else { continue };
             // Only what happened since recording began.

@@ -43,6 +43,27 @@ pub struct Store {
     task: Option<JoinHandle<()>>,
 }
 
+/// Discovery can replace a watch with a different store at the same revision.
+/// A cached view must recognize that change without keeping the old watch alive.
+#[derive(Clone)]
+pub(crate) struct StoreVersion {
+    source: std::sync::Weak<Store>,
+    revision: u64,
+}
+
+impl StoreVersion {
+    pub(crate) fn same_store(&self, other: &Self) -> bool {
+        self.source.ptr_eq(&other.source)
+    }
+}
+
+impl PartialEq for StoreVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision && self.same_store(other)
+    }
+}
+impl Eq for StoreVersion {}
+
 impl Drop for Store {
     fn drop(&mut self) {
         if let Some(task) = &self.task {
@@ -52,6 +73,13 @@ impl Drop for Store {
 }
 
 impl Store {
+    pub(crate) fn version(self: &Arc<Self>) -> StoreVersion {
+        StoreVersion {
+            source: Arc::downgrade(self),
+            revision: self.read().revision,
+        }
+    }
+
     pub fn start(client: Client, resource: ApiResource, ctx: egui::Context) -> Self {
         Self::start_trimmed(client, resource, ctx, slim)
     }
@@ -300,7 +328,7 @@ mod tests {
         let (recovered_tx, recovered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            for step in 0..4 {
+            for step in 0..5 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut bytes = [0; 1024];
@@ -310,7 +338,14 @@ mod tests {
                     request.extend_from_slice(&bytes[..n]);
                 }
                 let request = String::from_utf8(request).unwrap();
-                if step % 2 == 0 {
+                if step == 2 {
+                    // Kube resumes truncated responses at the last complete version. An expired
+                    // version must force a fresh list even when no subsequent object changes.
+                    assert!(request.contains("watch=true"));
+                    assert!(request.contains("resourceVersion=20"));
+                    let body = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"expired","reason":"Expired","code":410}"#;
+                    socket.write_all(format!("HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                } else if step == 0 || step == 3 {
                     assert!(!request.contains("watch=true"), "recovery must relist: {request}");
                     let items = if step == 0 {
                         r#"[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"old","resourceVersion":"10"}}]"#
@@ -355,7 +390,7 @@ mod tests {
         .await
         .unwrap();
         timeout(Duration::from_secs(10), recovered_rx).await.unwrap().unwrap();
-        // The second watch stays silent: only the successful relist can clear the error.
+        // The final watch stays silent: only the successful relist can clear the error.
         {
             let snapshot = store.read();
             assert_eq!(snapshot.state, StoreState::Ready);
@@ -400,6 +435,16 @@ mod tests {
         // A CRD with nothing in it is summarised too, not a panic.
         let bare: DynamicObject = serde_json::from_value(serde_json::json!({"metadata": {"name": "x"}})).unwrap();
         assert_eq!(crd_summary(bare).data["spec"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn cache_versions_detect_replacements_without_pinning_stores() {
+        let original = Arc::new(Store::fixed([]));
+        let version = original.version();
+        assert!(version == original.version());
+        drop(original);
+        assert!(version.source.upgrade().is_none());
+        assert!(version != Arc::new(Store::fixed([])).version());
     }
 
     #[test]

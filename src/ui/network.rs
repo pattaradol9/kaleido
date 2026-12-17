@@ -361,19 +361,21 @@ pub fn show(
     }
     let status = match &state.status {
         None => {
-            centered(ui, |ui| {
-                ui.add(egui::Spinner::new());
-            });
+            super::page_loading(ui, p);
             return;
         }
         Some(Err(err)) => {
-            super::empty_with_icon(ui, "Couldn't check for the traffic agent", err, super::Icon::Network, p);
-            ui.vertical_centered(|ui| {
-                ui.add_space(space::M);
-                if super::tool_button(ui, "Try again", p).clicked() {
-                    state.status = None;
-                }
-            });
+            if super::page_error(
+                ui,
+                "Couldn't check for the traffic agent",
+                "Check the cluster connection and your access to the agent.",
+                err,
+                super::Icon::Network,
+                true,
+                p,
+            ) {
+                state.status = None;
+            }
             return;
         }
         Some(Ok(status)) => status.clone(),
@@ -543,7 +545,7 @@ pub fn show(
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
-        super::details::shell(&ctx, area, egui::Id::new("traffic-detail"), p, |ui| {
+        super::details::shell(&ctx, area, egui::Id::unique("traffic-detail"), p, |ui| {
             egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
                 detail(ui, &selected, resolver, &mut state.side, p, &mut close);
             });
@@ -802,7 +804,7 @@ fn query_field(
 fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p: &Palette) {
     use egui::{Key, Modifiers};
     let ctx = ui.ctx().clone();
-    let id = egui::Id::new("traffic-query");
+    let id = egui::Id::unique("traffic-query");
     let resolver = state.resolver.take();
     let feed = state.feed.clone();
 
@@ -1030,11 +1032,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                         let (rect, response) =
                             ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
                         response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                true,
-                                format!("Suggestion {}", item.insert),
-                            )
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Suggestion {}", item.insert))
                         });
                         let lit = state.suggest_pick == Some(i) || response.hovered();
                         if lit {
@@ -1128,7 +1126,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
             ui,
             &mut state.ai_question,
             field_width,
-            egui::Id::new("traffic-ai-question"),
+            egui::Id::unique("traffic-ai-question"),
             false,
             "Ask in plain language… e.g. failed requests to checkout in the last 5 minutes",
             p,
@@ -1215,14 +1213,16 @@ fn ai_context(feed: Option<&Arc<std::sync::Mutex<observe::Feed>>>, resolver: Opt
 fn chip(ui: &mut egui::Ui, label: &str, on: bool, p: &Palette) -> egui::Response {
     let ink = if on { p.accent } else { p.muted };
     // As tall as a small button, with the same text and padding.
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), egui::FontId::new(12.5, crate::theme::medium()), ink);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::new(super::text::M, crate::theme::medium()),
+        ink,
+    );
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(galley.size().x + 2.0 * space::M, super::size::CONTROL_S),
         egui::Sense::click(),
     );
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
     let hovered = response.hovered();
     let (fill, border) = if on {
         (p.tint(p.accent, p.panel, 0.16), p.tint(p.accent, p.border, 0.5))
@@ -1654,7 +1654,7 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
                     .on_hover_text("Record the packets to a file you can open in Wireshark")
                     .clicked()
                 {
-                    let name = format!("kaleido-{}.pcap", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
+                    let name = format!("kaleido-{}.pcap", jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S"));
                     state.rec_pick = Some(Task::spawn(&ctx, async move {
                         let picked = rfd::AsyncFileDialog::new()
                             .set_title("Record packets to")
@@ -1884,7 +1884,7 @@ fn cell(
 ) {
     // Under the cell's own widgets, so a link still gets its click, and the rest of the cell
     // answers a right click with the filters this value offers.
-    let menu = ui.interact(ui.max_rect(), ui.id().with("filter-menu"), egui::Sense::click());
+    let menu = ui.interact(ui.max_rect(), ui.scope_id().with("filter-menu"), egui::Sense::click());
     match column {
         0 => {
             ui.label(
@@ -2253,7 +2253,7 @@ pub fn fmt_time(ms: u64) -> String {
     } else {
         jiff::tz::TimeZone::system()
     };
-    ts.to_zoned(zone).strftime("%H:%M:%S%.3f").to_string()
+    ts.to_zoned_datetime(zone).strftime("%H:%M:%S%.3f").to_string()
 }
 
 pub fn fmt_latency(us: u64) -> String {

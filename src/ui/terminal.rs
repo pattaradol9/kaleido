@@ -23,7 +23,7 @@ pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palet
     let available = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(available, Sense::hover());
     // A stable id keeps keyboard focus across frames.
-    let id = egui::Id::new(("terminal", session as *const TermSession as usize));
+    let id = egui::Id::unique(("terminal", session as *const TermSession as usize));
     let response = ui.interact(rect, id, Sense::click_and_drag() | Sense::FOCUSABLE);
     if response.clicked() || response.drag_started() {
         response.request_focus();
@@ -79,11 +79,11 @@ pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palet
     let origin = rect.min + vec2(4.0, 4.0);
     let (screen_rows, screen_cols) = screen.size();
 
-    for row in 0..screen_rows {
+    for row in 0..screen_rows.get() {
         let y = origin.y + f32::from(row) * row_h;
         let mut job = LayoutJob::default();
         let mut col = 0;
-        while col < screen_cols {
+        while col < screen_cols.get() {
             let Some(cell) = screen.cell(row, col) else { break };
             if cell.is_wide_continuation() {
                 col += 1;

@@ -90,7 +90,22 @@ const GROUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// answers 503, which the client would otherwise retry for minutes before the overview can say so.
 const METRICS_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The kinds the server serves, each at its group's preferred version.
+/// Keep the server's preferred version when available. Some kinds (e.g. Istio's
+/// EnvoyFilter) only exist in other versions, which kube orders by stability.
+fn served_resources(group: &ApiGroup) -> Vec<(ApiResource, ApiCapabilities)> {
+    let preferred = group.preferred_version_or_latest();
+    let mut resources = group.versioned_resources(preferred);
+    for version in group.versions().filter(|&v| v != preferred) {
+        for (resource, caps) in group.versioned_resources(version) {
+            if !resources.iter().any(|(known, _)| known.kind == resource.kind) {
+                resources.push((resource, caps));
+            }
+        }
+    }
+    resources
+}
+
+/// Discover every served kind once.
 ///
 /// Aggregated discovery answers in two requests. Servers without it are asked group by group, and
 /// a group that fails is left out with a warning, as kubectl does: an aggregated API whose backend
@@ -98,7 +113,7 @@ const METRICS_TIMEOUT: Duration = Duration::from_secs(20);
 /// keep the whole cluster from opening.
 async fn discover(client: &Client, group_timeout: Duration) -> Result<Vec<(ApiResource, ApiCapabilities)>> {
     if let Ok(discovery) = Discovery::new(client.clone()).run_aggregated().await {
-        return Ok(discovery.groups().flat_map(ApiGroup::recommended_resources).collect());
+        return Ok(discovery.groups().flat_map(served_resources).collect());
     }
     let listed = client.list_api_groups().await.context("API discovery")?;
     let names = std::iter::once(ApiGroup::CORE_GROUP.to_string()).chain(listed.groups.into_iter().map(|g| g.name));
@@ -116,7 +131,7 @@ async fn discover(client: &Client, group_timeout: Duration) -> Result<Vec<(ApiRe
     let mut kinds = Vec::new();
     for (name, result) in results {
         match result {
-            Ok(group) => kinds.extend(group.recommended_resources()),
+            Ok(group) => kinds.extend(served_resources(&group)),
             // Without the core group there are no pods, services or namespaces to show.
             Err(err) if name == ApiGroup::CORE_GROUP => return Err(err).context("API discovery of the core group"),
             Err(err) => tracing::warn!("API group {name} is unavailable, so its kinds are left out: {err:#}"),
@@ -739,6 +754,10 @@ mod tests {
                         "200 OK",
                         r#"{"kind":"APIGroupList","apiVersion":"v1","groups":[
                             {"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apps/v1","version":"v1"}},
+                            {"name":"networking.istio.io","versions":[
+                                {"groupVersion":"networking.istio.io/v1","version":"v1"},
+                                {"groupVersion":"networking.istio.io/v1alpha3","version":"v1alpha3"}
+                            ],"preferredVersion":{"groupVersion":"networking.istio.io/v1","version":"v1"}},
                             {"name":"metrics.k8s.io","versions":[{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}],"preferredVersion":{"groupVersion":"metrics.k8s.io/v1beta1","version":"v1beta1"}}
                         ]}"#
                         .to_string(),
@@ -749,6 +768,17 @@ mod tests {
                         r#"{"kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}"#.to_string(),
                     ),
                     "/api/v1" => ("200 OK", resources("v1", "pods", "Pod")),
+                    "/apis/networking.istio.io/v1" => (
+                        "200 OK",
+                        resources("networking.istio.io/v1", "virtualservices", "VirtualService"),
+                    ),
+                    "/apis/networking.istio.io/v1alpha3" => (
+                        "200 OK",
+                        r#"{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"networking.istio.io/v1alpha3","resources":[
+                            {"name":"virtualservices","singularName":"","namespaced":true,"kind":"VirtualService","verbs":["list"]},
+                            {"name":"envoyfilters","singularName":"","namespaced":true,"kind":"EnvoyFilter","verbs":["get","list","watch"]}
+                        ]}"#.to_string(),
+                    ),
                     "/apis/apps/v1" => ("200 OK", resources("apps/v1", "deployments", "Deployment")),
                     _ => ("503 Service Unavailable", r#"{"kind":"Status","status":"Failure","code":503}"#.to_string()),
                 };
@@ -788,7 +818,18 @@ mod tests {
             .map(|(resource, _)| kind_key(&resource.group, &resource.kind))
             .collect();
         names.sort();
-        assert_eq!(names, ["Deployment.apps", "Pod"]);
+        assert_eq!(
+            names,
+            [
+                "Deployment.apps",
+                "EnvoyFilter.networking.istio.io",
+                "Pod",
+                "VirtualService.networking.istio.io"
+            ]
+        );
+        let by_key = kinds_by_key(kinds);
+        assert_eq!(by_key["EnvoyFilter.networking.istio.io"].resource.version, "v1alpha3");
+        assert_eq!(by_key["VirtualService.networking.istio.io"].resource.version, "v1");
         server.abort();
     }
 }

@@ -78,7 +78,7 @@ impl AppIcon {
 }
 
 fn selected_id() -> egui::Id {
-    egui::Id::new("kaleido-app-icon")
+    egui::Id::unique("kaleido-app-icon")
 }
 
 /// Makes `icon` the one the in-app logo draws. At startup this is all it takes: the window and the

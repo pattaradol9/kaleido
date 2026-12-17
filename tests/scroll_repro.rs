@@ -21,7 +21,7 @@ fn the_transcript_rests_at_the_bottom_after_wheeling_down() {
         .wgpu()
         .build_ui(move |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let area_id = egui::Id::new(AREA_ID);
+                let area_id = egui::Id::unique(AREA_ID);
                 egui::ScrollArea::vertical()
                     .id_salt(area_id)
                     .auto_shrink([false, false])
@@ -95,6 +95,7 @@ fn the_transcript_rests_at_the_bottom_after_wheeling_down() {
     harness.step();
     for _ in 0..14 {
         harness.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Point,
             delta: Vec2::new(0.0, -60.0),
             phase: egui::TouchPhase::Move,

@@ -49,7 +49,7 @@ pub struct LogQuery {
 
 #[derive(Default)]
 pub struct LogBuffer {
-    pub lines: VecDeque<LogLine>,
+    pub lines: VecDeque<Arc<LogLine>>,
     /// The ID of the first retained row, incremented as old lines are dropped.
     pub first_line: usize,
     /// The pods discovered for a deployment, including pods that haven't produced a log yet.
@@ -222,9 +222,11 @@ fn controller_uid<'a>(meta: &'a ObjectMeta, kind: &str) -> Option<&'a str> {
 
 fn publish(out: &Mutex<LogBuffer>, lines: impl IntoIterator<Item = String>, pod: Option<&Arc<str>>) {
     let mut buf = out.lock().unwrap();
-    buf.lines.extend(lines.into_iter().map(|text| LogLine {
-        text,
-        pod: pod.cloned(),
+    buf.lines.extend(lines.into_iter().map(|text| {
+        Arc::new(LogLine {
+            text,
+            pod: pod.cloned(),
+        })
     }));
     let excess = buf.lines.len().saturating_sub(MAX_LINES);
     buf.lines.drain(..excess);

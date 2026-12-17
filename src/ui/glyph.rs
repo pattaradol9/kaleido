@@ -697,7 +697,7 @@ impl Icon {
 /// body stays, and the white details become holes.
 fn silhouette(image: &mut egui::ColorImage) {
     const BLUE_RED: f32 = 50.0;
-    for px in &mut image.pixels {
+    for px in image.pixels_mut() {
         let [r, _, _, a] = px.to_array();
         if a == 0 {
             continue;
@@ -721,7 +721,7 @@ fn brand(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Co
         _ => ("istio", include_str!("../../assets/brands/istio.svg")),
     };
     let ctx = painter.ctx();
-    let id = egui::Id::new(("brand-icon", name));
+    let id = egui::Id::unique(("brand-icon", name));
     let texture = match ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(texture) => texture,
         None => {
@@ -831,7 +831,7 @@ pub fn provider(ui: &mut egui::Ui, provider: crate::ai::Provider, size: f32, col
         Provider::Custom => unreachable!(),
     };
     let ctx = ui.ctx().clone();
-    let id = egui::Id::new(("lobe-provider-icon", name));
+    let id = egui::Id::unique(("lobe-provider-icon", name));
     let texture = match ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(texture) => texture,
         None => {

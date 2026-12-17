@@ -3,7 +3,7 @@
 use super::margin;
 use std::collections::{BTreeMap, BTreeSet};
 
-use eframe::egui::{self, Align, Layout, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Layout, RichText, Stroke};
 
 use super::{margin_xy, size, space};
 use crate::app::{Action, ClusterView, ConnState};
@@ -109,7 +109,7 @@ fn lost_overlay(
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    let id = egui::Id::new("connection-lost").with(&view.entry.id);
+    let id = egui::Id::unique("connection-lost").with(&view.entry.id);
     let area = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(frame.min)
@@ -147,7 +147,7 @@ fn centered_card(root: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::U
         .show(root, |ui| {
             // The card sits a little above the middle, by its height on the previous frame; a card
             // taller than the window scrolls instead.
-            let height_id = ui.id().with("centered-card-height");
+            let height_id = ui.scope_id().with("centered-card-height");
             let height = ui.data(|d| d.get_temp::<f32>(height_id));
             let room = ui.available_height();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -246,7 +246,7 @@ fn failure_card(ui: &mut egui::Ui, view: &ClusterView, err: &str, lost: bool, p:
 
     // A horizontal row can't centre itself, so it is pushed in by half the room its buttons left
     // on the previous frame.
-    let width_id = ui.id().with("failure-actions");
+    let width_id = ui.scope_id().with("failure-actions");
     let width = ui.data(|d| d.get_temp::<f32>(width_id));
     ui.horizontal(|ui| {
         match width {
@@ -539,7 +539,7 @@ fn istio_status(
     p: &Palette,
 ) -> Option<(egui::Color32, String)> {
     type Cached = (u64, Vec<(String, String, bool)>);
-    let id = egui::Id::new(("istio-status", &view.entry.id));
+    let id = egui::Id::unique(("istio-status", &view.entry.id));
     let cached: Option<Cached> = ctx.data_mut(|d| d.get_temp(id));
     let current = crate::k8s::istio::planes_revision(conn);
     let planes = match cached {
@@ -641,50 +641,29 @@ fn sidebar(
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
-    // Narrow windows cap the sidebar so the page keeps most of the width.
-    let max = (root.available_width() * super::width::SIDE_PANEL_SHARE).clamp(super::width::SIDE_PANEL_MIN, 360.0);
-    egui::Panel::left("cluster-sidebar")
-        .resizable(true)
-        .default_size(super::width::SIDE_PANEL.min(max))
-        .size_range(super::width::SIDE_PANEL_MIN..=max)
-        // egui's separator leaves a sub-pixel gap beside this panel; the edge line is drawn below.
-        .show_separator_line(false)
-        .frame(super::side_panel_frame(p, p.sidebar))
-        .show(root, |ui| {
-            let frame = ui.max_rect()
-                + Margin {
-                    left: space::M as i8,
-                    right: space::M as i8,
-                    top: super::pad::PANEL as i8,
-                    bottom: space::S as i8,
-                };
-            ui.ctx().layer_painter(ui.layer_id()).vline(
-                frame.right() - 0.5,
-                frame.y_range(),
-                Stroke::new(1.0, p.border),
-            );
-            cluster_header(ui, view, conn, settings, textures, p);
-            ui.add_space(space::L);
+    super::navigation_panel(root, p, true, |ui| {
+        cluster_header(ui, view, conn, settings, textures, p);
+        ui.add_space(space::L);
 
-            let sections = nav_sections(conn, view.istio.setup(conn));
-            // The bar sits this far inside the sidebar's edge line, rather than on it.
-            super::scroll_to_edge(ui, space::M, |ui| {
-                ui.spacing_mut().item_spacing.y = space::XXS;
-                for section in &sections {
-                    if let [(label, page)] = section.entries.as_slice()
-                        && label == section.title
-                    {
-                        let row = NavRow::new(label).icon(section.icon).selected(*page == view.page);
-                        if row.show(ui, p).clicked() {
-                            actions.push(Action::Navigate(page.clone()));
-                        }
-                        continue;
+        let sections = nav_sections(conn, view.istio.setup(conn));
+        // The bar sits this far inside the sidebar's edge line, rather than on it.
+        super::scroll_to_edge(ui, space::M, |ui| {
+            ui.spacing_mut().item_spacing.y = space::XXS;
+            for section in &sections {
+                if let [(label, page)] = section.entries.as_slice()
+                    && label == section.title
+                {
+                    let row = NavRow::new(label).icon(section.icon).selected(*page == view.page);
+                    if row.show(ui, p).clicked() {
+                        actions.push(Action::Navigate(page.clone()));
                     }
-                    group(ui, view, section, p, actions);
+                    continue;
                 }
-                custom_resources(ui, view, conn, p, actions);
-            });
+                group(ui, view, section, p, actions);
+            }
+            custom_resources(ui, view, conn, p, actions);
         });
+    });
 }
 
 /// The cluster's avatar, name and version, with a dot for the connection state.
@@ -864,7 +843,7 @@ impl<'a> NavRow<'a> {
     fn show(self, ui: &mut egui::Ui, p: &Palette) -> egui::Response {
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, self.label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.label));
         let painter = ui.painter();
         let hovered = response.hovered();
         // The current page is a soft accent pill; there is no edge bar, the pill alone marks it.
@@ -896,7 +875,12 @@ impl<'a> NavRow<'a> {
         } else {
             egui::FontFamily::Proportional
         };
-        let font = egui::FontId::new(if self.depth == 0 { 13.5 } else { 13.0 }, family);
+        let size = if self.depth == 0 {
+            super::text::NAV
+        } else {
+            super::text::M
+        };
+        let font = egui::FontId::new(size, family);
         let right_reserve = 40.0;
         let galley = painter.layout(self.label.to_string(), font, color, f32::INFINITY);
         let clip = egui::Rect::from_min_max(
@@ -913,7 +897,7 @@ impl<'a> NavRow<'a> {
             // A solid accent pill at the right edge, so the row reads as a call to look at it.
             let galley = painter.layout_no_wrap(
                 self.badge.to_string(),
-                egui::FontId::new(10.5, theme::medium()),
+                egui::FontId::new(super::text::XS, theme::medium()),
                 p.on_accent,
             );
             let size = galley.size() + egui::vec2(12.0, 4.0);
@@ -1124,7 +1108,7 @@ const TOP_ACTION_WIDTH: f32 = 52.0;
 /// A menu row with an icon, a title and a line on what it does.
 fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let hovered = response.hovered();
@@ -1146,8 +1130,11 @@ fn create_choice(ui: &mut egui::Ui, icon: super::Icon, title: &str, detail: &str
             egui::FontId::new(13.0, theme::medium()),
             p.text,
         );
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(detail.to_string(), egui::FontId::proportional(11.5), p.muted);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            detail.to_string(),
+            egui::FontId::proportional(super::text::S),
+            p.muted,
+        );
         job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - left - space::S);
         let galley = painter.layout_job(job);
         painter.galley(egui::pos2(left, rect.center().y + 2.0), galley, p.muted);
@@ -1225,7 +1212,7 @@ fn namespace_menu(ui: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, 
     let mut star = None;
     // While filtering, the list keeps the height the whole list had, so the menu doesn't shrink
     // and jump under the pointer with every letter typed.
-    let full_height_id = egui::Id::new("namespace-menu-height").with(&view.entry.id);
+    let full_height_id = egui::Id::unique("namespace-menu-height").with(&view.entry.id);
     let full_height = ui.data(|d| d.get_temp::<f32>(full_height_id));
     // The scroll area itself stays configured the same either way: changing it as the first letter
     // is typed makes egui lay the menu out at another width for a frame.
@@ -1321,20 +1308,20 @@ fn namespace_row(ui: &mut egui::Ui, name: &str, checked: bool, favorite: Option<
     const STAR: f32 = 24.0;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), size::NAV_ROW), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, name));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name));
     // Laid over the row after it, so a click on the star goes to the star alone.
     let star = favorite.map(|on| {
         let at = egui::Rect::from_center_size(
             egui::pos2(rect.right() - STAR / 2.0 - space::XS, rect.center().y),
             egui::vec2(STAR, STAR),
         );
-        let response = ui.interact(at, ui.id().with(("namespace-star", name)), egui::Sense::click());
+        let response = ui.interact(at, ui.scope_id().with(("namespace-star", name)), egui::Sense::click());
         let tip = if on {
             "Remove from favorites"
         } else {
             "Add to favorites"
         };
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{tip}: {name}")));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{tip}: {name}")));
         (
             on,
             response

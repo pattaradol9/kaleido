@@ -827,7 +827,7 @@ pub fn show(
 
     let mut close = false;
     let mut to_editor = None;
-    let modal = egui::Modal::new(egui::Id::new("app-wizard"))
+    let modal = egui::Modal::new(egui::Id::unique("app-wizard"))
         .frame(super::dialog_frame(p))
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {

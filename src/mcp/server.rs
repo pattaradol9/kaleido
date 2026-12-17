@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::policy::Policy;
-use crate::ai::tools::event_time;
+use crate::ai::tools::{event_sort_key, event_time};
 use crate::k8s::conn::{Connection, Metrics, node_usage, pod_usage};
 use crate::{catalog, demo, settings::Settings};
 
@@ -1207,11 +1207,7 @@ impl Server {
                 if req.warnings_only == Some(true) {
                     items.retain(|event| event["type"] == "Warning");
                 }
-                items.sort_by(|a, b| {
-                    (a["type"] != "Warning")
-                        .cmp(&(b["type"] != "Warning"))
-                        .then_with(|| event_time(b).cmp(event_time(a)))
-                });
+                items.sort_by_cached_key(|event| (event["type"] != "Warning", event_sort_key(event)));
                 let truncated = response["truncated"].as_bool().unwrap_or(false) || items.len() > limit;
                 items.truncate(limit);
                 // Only what explains an event: the full object is mostly bookkeeping.
@@ -1283,7 +1279,7 @@ impl Server {
             anyhow::ensure!(!req.labels.trim().is_empty(), "label selector is required");
             anyhow::ensure!(req.since_seconds.is_none() || req.since_time.is_none(), "specify only one time filter");
             anyhow::ensure!(req.since_seconds != Some(0), "since_seconds must be positive");
-            let since_time = req.since_time.as_deref().map(str::parse::<jiff::Timestamp>).transpose()?;
+            let since_time = req.since_time.as_deref().map(str::parse::<k8s_openapi::jiff::Timestamp>).transpose()?;
             let conn = self.connection(&req.cluster).await?;
             anyhow::ensure!(!conn.is_offline(), "logs are not available in the offline demo");
             let max = req.max_pods.unwrap_or(10).clamp(1, 25) as usize;

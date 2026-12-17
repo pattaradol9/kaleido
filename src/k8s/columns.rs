@@ -12,6 +12,7 @@ use super::util::{self, Health, arr_at, i64_at, str_at, vi64, vstr};
 pub enum SortKey {
     Text(String),
     Num(f64),
+    Time(Option<jiff::Timestamp>),
 }
 
 impl SortKey {
@@ -19,8 +20,9 @@ impl SortKey {
         match (self, other) {
             (Self::Num(a), Self::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
             (Self::Text(a), Self::Text(b)) => natural_cmp(a, b),
-            (Self::Num(_), Self::Text(_)) => Ordering::Less,
-            (Self::Text(_), Self::Num(_)) => Ordering::Greater,
+            (Self::Time(a), Self::Time(b)) => a.cmp(b),
+            (Self::Num(_), _) | (Self::Time(_), Self::Text(_)) => Ordering::Less,
+            (_, Self::Num(_)) | (Self::Text(_), Self::Time(_)) => Ordering::Greater,
         }
     }
 }
@@ -125,6 +127,7 @@ pub struct ColumnDef {
     pub title: String,
     pub width: f32,
     pub value: ValueFn,
+    pub timed: bool,
 }
 
 fn col(title: &str, width: f32, f: impl Fn(&DynamicObject, &Ctx) -> Cell + Send + Sync + 'static) -> ColumnDef {
@@ -132,6 +135,14 @@ fn col(title: &str, width: f32, f: impl Fn(&DynamicObject, &Ctx) -> Cell + Send 
         title: title.to_string(),
         width,
         value: Box::new(f),
+        timed: false,
+    }
+}
+
+impl ColumnDef {
+    fn timed(mut self) -> Self {
+        self.timed = true;
+        self
     }
 }
 
@@ -140,6 +151,7 @@ fn age_col() -> ColumnDef {
         let secs = util::age_seconds(o).unwrap_or(0);
         Cell::num(util::human_duration(secs), -(secs as f64))
     })
+    .timed()
 }
 
 fn count(n: usize) -> Cell {
@@ -252,7 +264,8 @@ fn kind_columns(key: &str) -> Vec<ColumnDef> {
                 let t = str_at(o, "/status/lastScheduleTime");
                 let secs = util::age_of_rfc3339(t).unwrap_or(i64::MAX);
                 Cell::num(util::ago(t), -(secs as f64))
-            }),
+            })
+            .timed(),
         ],
         "ConfigMap" => vec![col("Keys", 260.0, |o, _| {
             let keys: Vec<String> = ["/data", "/binaryData"]
@@ -509,10 +522,17 @@ fn kind_columns(key: &str) -> Vec<ColumnDef> {
             }),
             col("Count", 60.0, |o, _| opt_num(i64_at(o, "/count").or(Some(1)))),
             col("Last Seen", 90.0, |o, _| {
-                let t = event_time(o);
-                let secs = util::age_of_rfc3339(t).unwrap_or(i64::MAX);
-                Cell::num(util::ago(t), -(secs as f64))
-            }),
+                let time = event_time(o).parse::<jiff::Timestamp>().ok();
+                Cell {
+                    text: time
+                        .map(|t| util::human_duration((util::now() - t).as_secs().max(0)))
+                        .unwrap_or_default(),
+                    sort: SortKey::Time(time),
+                    health: None,
+                    marks: Vec::new(),
+                }
+            })
+            .timed(),
         ],
         "RoleBinding.rbac.authorization.k8s.io" | "ClusterRoleBinding.rbac.authorization.k8s.io" => vec![
             col("Role", 200.0, |o, _| {
@@ -650,7 +670,8 @@ pub fn printer_columns(crd: &DynamicObject) -> Vec<ColumnDef> {
         .map(|c| {
             let path = vstr(c, "/jsonPath").to_string();
             let ty = vstr(c, "/type").to_string();
-            col(vstr(c, "/name"), 130.0, move |o, _| {
+            let timed = ty == "date";
+            let column = col(vstr(c, "/name"), 130.0, move |o, _| {
                 let value = json_path(&o.data, &path);
                 let text = scalar(value.as_ref());
                 match ty.as_str() {
@@ -664,7 +685,8 @@ pub fn printer_columns(crd: &DynamicObject) -> Vec<ColumnDef> {
                     }
                     _ => Cell::text(text),
                 }
-            })
+            });
+            if timed { column.timed() } else { column }
         })
         .collect()
 }
@@ -770,6 +792,24 @@ pub fn default_sort(key: &str, columns: &[ColumnDef]) -> (usize, bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn last_seen_sorts_by_instant_even_when_displayed_ages_match() {
+        let columns = columns_for("Event", true, None);
+        let (index, ascending) = default_sort("Event", &columns);
+        assert!(!ascending);
+        let ctx = Ctx {
+            metrics: &Metrics::default(),
+        };
+        let key = |name: &str, time: &str| {
+            let obj = serde_json::from_value(json!({"metadata": {"name": name}, "eventTime": time})).unwrap();
+            (columns[index].value)(&obj, &ctx).sort
+        };
+        let older = key("z", "2026-11-14T09:30:00Z");
+        let newer = key("a", "2026-11-14T09:30:00.500000Z");
+        assert_eq!(newer.compare(&older), Ordering::Greater);
+        assert_eq!(older.compare(&key("missing", "")), Ordering::Greater);
+    }
 
     #[test]
     fn lists_read_as_comma_separated_names() {

@@ -253,6 +253,9 @@ fn drawer_logs_container_menu_matches_the_log_pod_picker() {
     open_details(&mut h, "Pod", "api-gateway");
     h.query_all_by_label("Logs").next().expect("drawer Logs menu").click();
     settle(&mut h);
+    h.get_by(|node| node.role() == Role::Button && node.label().as_deref() == Some("istio-proxy"))
+        .click();
+    settle(&mut h);
     let container_picker = h
         .get_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("istio-proxy"))
         .rect();
@@ -262,8 +265,20 @@ fn drawer_logs_container_menu_matches_the_log_pod_picker() {
         .expect("selected container")
         .click();
     settle(&mut h);
-    let container_option = h.get_by_label("istio-proxy").rect();
-    assert_eq!(container_option.size(), pod_option.size());
+    let container_option = h
+        .get_by(|node| node.role() == Role::Button && node.label().as_deref() == Some("istio-proxy"))
+        .rect();
+    // Rect sizes subtract screen coordinates. Permit only one rounding unit at that scale.
+    let epsilon = f32::EPSILON
+        * container_option
+            .max
+            .to_vec2()
+            .max_elem()
+            .max(pod_option.max.to_vec2().max_elem());
+    assert!(
+        (container_option.size() - pod_option.size()).abs().max_elem() <= epsilon,
+        "{container_option:?} vs {pod_option:?}"
+    );
 }
 
 #[test]
@@ -490,6 +505,7 @@ fn narrow_windows_scroll_the_columns_instead_of_hiding_them() {
         .expect("the namespace header")
         .rect();
     h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
         unit: egui::MouseWheelUnit::Point,
         delta: egui::Vec2::new(-60.0, 0.0),
         phase: egui::TouchPhase::Move,
@@ -505,6 +521,51 @@ fn narrow_windows_scroll_the_columns_instead_of_hiding_them() {
         after.right() < before.right() - 20.0,
         "the columns move together with the scroll: {before:?} -> {after:?}"
     );
+}
+
+#[test]
+fn preferences_mirrors_the_resized_sidebar_and_locks_its_edge() {
+    let mut h = harness(1440.0, 900.0);
+    // Measure the painted panel, since only the cluster's rows sit inside a scroll area.
+    let edge = |h: &Harness<'_, App>| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == h.state().palette.sidebar
+                        && r.rect.width() >= kaleido::ui::width::SIDE_PANEL_MIN
+                        && r.rect.height() > 500.0 =>
+                {
+                    Some(r.rect.right_center())
+                }
+                _ => None,
+            })
+            .expect("painted navigation panel")
+    };
+    for delta in [72.0, -96.0] {
+        let from = edge(&h);
+        drag_from_to(&mut h, from, from + egui::vec2(delta, 0.0));
+        settle(&mut h);
+        let resized = edge(&h).x;
+        assert!(
+            (resized - from.x) * delta.signum() > 20.0,
+            "drag did not resize the cluster sidebar"
+        );
+        h.state_mut().screen = Screen::Preferences;
+        settle(&mut h);
+        let prefs = edge(&h);
+        assert_eq!(prefs.x, resized);
+        let text = h.state().palette.text;
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Kubeconfig sources" && t.galley.job.sections[0].format.color == text)));
+        drag_from_to(&mut h, prefs, prefs - egui::vec2(delta, 0.0));
+        settle(&mut h);
+        assert_eq!(edge(&h).x, resized);
+        h.state_mut().screen = Screen::Cluster(kaleido::demo::CLUSTER_ID.into());
+        settle(&mut h);
+        assert_eq!(edge(&h).x, resized);
+    }
 }
 
 #[test]
@@ -819,9 +880,7 @@ fn ai_add_connection_requires_testing_before_creating() {
     assert!(h.query_by_label("Add AI connection").is_some());
     assert!(h.get_by_label("Test").accesskit_node().is_disabled());
     assert!(h.query_by_label("Chat model").is_none());
-    h.get_all_by_role(Role::ComboBox)
-        .find(|node| node.accesskit_node().value().as_deref() == Some("OpenAI"))
-        .expect("provider selector")
+    h.get_by(|node| node.role() == Role::ComboBox && node.label().as_deref() == Some("OpenAI"))
         .click();
     settle(&mut h);
     for label in [
@@ -2748,14 +2807,14 @@ fn the_wizard_shows_which_installer_is_chosen() {
 #[test]
 fn preferences_can_install_istioctl() {
     let mut h = harness(1440.0, 900.0);
-    open_prefs_section(&mut h, "Helm");
+    open_prefs_section(&mut h, "Istio");
     for label in [
         "Istioctl binary",
         "ISTIOCTL ON THIS COMPUTER",
         "Install istioctl",
         "Install",
     ] {
-        assert!(h.query_by_label(label).is_some(), "the Helm page has no {label:?}");
+        assert!(h.query_by_label(label).is_some(), "the Istio page has no {label:?}");
     }
     // With no path set, Kaleido finds istioctl by itself: the field says so rather than "from PATH".
     assert!(h.state().settings.istioctl_path.is_empty());
@@ -3237,11 +3296,13 @@ fn mcp_permissions_save_cluster_and_access_mode() {
     );
     h.get_by_label("Restrict demo-cluster to selected namespaces").click();
     settle(&mut h);
-    let input = field(&h, "shop, payments");
-    input.click();
-    input.type_text("web, payments");
+    h.get_by_label("Add namespace").click();
     settle(&mut h);
-    h.get_by_label("Apply").click();
+    for name in ["web", "payments"] {
+        h.get_by_label(name).click();
+        settle(&mut h);
+    }
+    h.key_press(egui::Key::Escape);
     settle(&mut h);
     let policy = kaleido::mcp::policy::Policy::load().unwrap();
     let namespaces = &policy.namespaces[kaleido::demo::CLUSTER_ID];

@@ -1150,7 +1150,7 @@ fn map(ui: &mut egui::Ui, doc: &mut Value, was: &Value, root: &str, id: (usize, 
     }
     // Under the form's own id, which carries the object (see `configure::show`), so a pair half
     // typed into one object's form doesn't turn up in the next object's.
-    let slot = ui.id().with(("config-form-new", id, root));
+    let slot = ui.scope_id().with(("config-form-new", id, root));
     let (mut name, mut value) = ui
         .data_mut(|d| d.get_temp::<(String, String)>(slot))
         .unwrap_or_default();

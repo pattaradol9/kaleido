@@ -1,7 +1,8 @@
 //! The bottom dock: terminals, pod logs and YAML editors as tabs, like Lens' dock.
 
 use super::{margin_xy, size, space};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Layout, Margin, RichText};
 use kube::api::DynamicObject;
@@ -9,7 +10,7 @@ use kube::api::DynamicObject;
 use crate::app::{Action, ClusterView, ObjRef};
 use crate::catalog::{self, ClusterEntry};
 use crate::k8s::conn::Connection;
-use crate::k8s::logs::{LogBuffer, LogQuery, LogStream, LogTarget};
+use crate::k8s::logs::{LogBuffer, LogLine, LogQuery, LogStream, LogTarget};
 use crate::k8s::{ops, util};
 use crate::settings::Settings;
 use crate::task::{self, Task};
@@ -56,22 +57,95 @@ struct LogSearch {
     whole_word: bool,
     regex: bool,
     paused_follow: bool,
+    index: LogIndex,
 }
 
-struct LogRow<'a> {
+#[derive(Clone)]
+struct LogRow {
     id: usize,
-    text: &'a str,
+    line: Arc<LogLine>,
     matches: usize,
+    // Cumulative count including expired rows. Eviction never renumbers the remaining hits.
+    through: usize,
 }
 
-struct LogSearchResults<'a> {
-    rows: Vec<LogRow<'a>>,
+#[derive(Default)]
+struct LogIndex {
+    pod: Option<String>,
+    next: usize,
+    rows: VecDeque<LogRow>,
+    wrapped: WrappedRows,
+}
+
+impl LogIndex {
+    fn update(
+        &mut self,
+        buffer: &Mutex<LogBuffer>,
+        pod: Option<&str>,
+        pattern: Option<&regex::Regex>,
+        mode: Option<LogSearchMode>,
+    ) {
+        if self.pod.as_deref() != pod {
+            *self = Self {
+                pod: pod.map(str::to_owned),
+                ..Default::default()
+            };
+        }
+        // Clone handles only for unseen lines. Regex matching and painting never hold the writer's lock.
+        let (first, start, added) = {
+            let buf = buffer.lock().unwrap();
+            let end = buf.first_line + buf.lines.len();
+            if end == self.next {
+                return;
+            }
+            let start = self.next.max(buf.first_line);
+            self.next = end;
+            (
+                buf.first_line,
+                start,
+                buf.lines.range(start - buf.first_line..).cloned().collect::<Vec<_>>(),
+            )
+        };
+        while self.rows.front().is_some_and(|r| r.id < first) {
+            self.rows.pop_front();
+            self.wrapped.offsets.pop_front();
+        }
+        let mut through = self.rows.back().map_or(0, |r| r.through);
+        for (i, line) in added.into_iter().enumerate() {
+            if pod.is_some() && line.pod.as_deref() != pod {
+                continue;
+            }
+            let matches = match mode {
+                Some(LogSearchMode::Filter) if !pattern.is_some_and(|p| p.is_match(&line.text)) => continue,
+                Some(LogSearchMode::Search) => pattern.map_or(0, |p| p.find_iter(&line.text).count()),
+                _ => 0,
+            };
+            through += matches;
+            self.rows.push_back(LogRow {
+                id: start + i,
+                line,
+                matches,
+                through,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct WrappedRows {
+    layout: Option<(f32, f32, f32, f32, f32)>,
+    // One boundary per row plus an end sentinel. Absolute offsets let the ring drop its head.
+    offsets: VecDeque<f64>,
+}
+
+struct LogSearchResults {
     jump: Option<usize>,
     cleared: bool,
 }
 
 impl LogSearch {
     fn update_pattern(&mut self) {
+        self.index = LogIndex::default();
         self.active = None;
         self.pattern = None;
         self.error = None;
@@ -150,6 +224,18 @@ impl Default for Dock {
 }
 
 impl Dock {
+    /// Hidden tabs keep streaming. Drop the index so it cannot pin lines evicted from the ring.
+    pub(crate) fn release_hidden_logs(&mut self, visible: bool) {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if !(visible && self.open && i == self.active)
+                && let DockKind::Logs(logs) = &mut tab.kind
+                && logs.search.index.next != 0
+            {
+                logs.search.index = LogIndex::default();
+            }
+        }
+    }
+
     pub fn open_tab(&mut self, kind: DockKind) {
         let title = match &kind {
             DockKind::Terminal(t) => t.label.clone(),
@@ -359,7 +445,7 @@ pub fn show(root: &mut egui::Ui, view: &mut ClusterView, settings: &Settings, p:
                 ui.max_rect().min - egui::vec2(0.0, 3.0),
                 egui::vec2(ui.max_rect().width(), 6.0),
             );
-            let handle = ui.interact(edge, ui.id().with("dock-resize"), egui::Sense::drag());
+            let handle = ui.interact(edge, ui.scope_id().with("dock-resize"), egui::Sense::drag());
             if handle.hovered() || handle.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
@@ -606,10 +692,12 @@ fn logs_tab(
                     .on_hover_text("Save the loaded lines to ~/Downloads")
                     .clicked()
                 {
-                    let mut text: String = {
-                        let buffer = l.stream.buffer.lock().unwrap();
-                        buffer.lines.iter().map(|line| format!("{}\n", line.text)).collect()
-                    };
+                    let lines = l.stream.buffer.lock().unwrap().lines.clone();
+                    let mut text = String::new();
+                    for line in lines {
+                        text.push_str(&line.text);
+                        text.push('\n');
+                    }
                     if text.is_empty() {
                         text.push('\n');
                     }
@@ -665,8 +753,8 @@ fn logs_tab(
                             }
                         }
                         LogTarget::Deployment { .. } => {
-                            let buffer = l.stream.buffer.lock().unwrap();
-                            if log_pod_select(ui, &mut l.selected_pod, &buffer, source_width, p) {
+                            let pods = l.stream.buffer.lock().unwrap().pods.clone();
+                            if log_pod_select(ui, &mut l.selected_pod, pods.as_deref(), source_width, p) {
                                 l.search.active = None;
                             }
                         }
@@ -696,11 +784,15 @@ fn logs_tab(
     ui.add_space(space::XS);
     ui.separator();
     ui.add_space(space::XS);
-    let buffer = l.stream.buffer.lock().unwrap();
-    if let Some(err) = &buffer.error {
+    let (error, finished) = {
+        let buffer = l.stream.buffer.lock().unwrap();
+        (buffer.error.clone(), buffer.finished)
+    };
+    let empty = finished && error.is_none();
+    if let Some(err) = error {
         ui.colored_label(p.error, err);
     }
-    let results = log_search(ui, &mut l.search, &buffer, l.selected_pod.as_deref(), p);
+    let results = log_search(ui, &mut l.search, &l.stream.buffer, l.selected_pod.as_deref(), p);
     let resume = back_to_bottom || results.cleared;
     if resume {
         l.query.follow = true;
@@ -709,7 +801,7 @@ fn logs_tab(
     }
     log_rows(
         ui,
-        &results.rows,
+        &mut l.search.index,
         LogRowsOptions {
             jump: if resume { None } else { results.jump },
             bottom: resume,
@@ -718,14 +810,14 @@ fn logs_tab(
             follow: l.query.follow && !l.query.previous && !l.search.paused_follow,
             wrap: l.wrap,
             font_size,
-            empty: buffer.finished && buffer.error.is_none() && l.search.text.is_empty(),
+            empty: empty && l.search.text.is_empty(),
         },
         p,
     );
-    drop(buffer);
     if l.query != l.started {
         l.stream = LogStream::start(conn, l.query.clone(), ui.ctx().clone());
         l.started = l.query.clone();
+        l.search.index = LogIndex::default();
         l.search.active = None;
         ui.ctx().request_repaint();
     }
@@ -745,13 +837,13 @@ fn log_source_menu(ui: &mut egui::Ui, label: &str, width: f32, p: &Palette, add:
 fn log_pod_select(
     ui: &mut egui::Ui,
     selection: &mut Option<String>,
-    buffer: &LogBuffer,
+    sources: Option<&[String]>,
     width: f32,
     p: &Palette,
 ) -> bool {
-    let pods = buffer.pods.as_deref().unwrap_or_default();
+    let pods = sources.unwrap_or_default();
     let mut changed = false;
-    if buffer.pods.is_some() && selection.as_ref().is_some_and(|name| pods.binary_search(name).is_err()) {
+    if sources.is_some() && selection.as_ref().is_some_and(|name| pods.binary_search(name).is_err()) {
         *selection = None;
         changed = true;
     }
@@ -770,13 +862,13 @@ fn log_pod_select(
     changed
 }
 
-fn log_search<'a>(
+fn log_search(
     ui: &mut egui::Ui,
     search: &mut LogSearch,
-    buffer: &'a LogBuffer,
+    buffer: &Mutex<LogBuffer>,
     selected_pod: Option<&str>,
     p: &Palette,
-) -> LogSearchResults<'a> {
+) -> LogSearchResults {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(space::M, space::XS);
         ui.set_row_height(size::CONTROL);
@@ -792,8 +884,7 @@ fn log_search<'a>(
             ] {
                 let selected = search.mode == mode;
                 let response = log_option(ui, icon, label, selected, p);
-                response
-                    .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label));
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label));
                 if response.clicked() {
                     search.mode = mode;
                 }
@@ -820,46 +911,25 @@ fn log_search<'a>(
         if let Some(error) = &search.error {
             ui.colored_label(p.error, "Invalid search pattern").on_hover_text(error);
         }
-        let searching = advanced && has_query;
-        let rows: Vec<_> = buffer
-            .lines
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, line)| {
-                if selected_pod.is_some_and(|pod| line.pod.as_deref() != Some(pod)) {
-                    return None;
-                }
-                let matches = search.pattern.as_ref().map_or(0, |pattern| {
-                    if searching {
-                        pattern.find_iter(&line.text).count()
-                    } else {
-                        usize::from(pattern.is_match(&line.text))
-                    }
-                });
-                (!has_query || searching || matches > 0).then_some(LogRow {
-                    id: buffer.first_line + offset,
-                    text: &line.text,
-                    matches: if searching { matches } else { 0 },
-                })
-            })
-            .collect();
+        search.index.update(
+            buffer,
+            selected_pod,
+            search.pattern.as_ref(),
+            has_query.then_some(search.mode),
+        );
         if !advanced {
             if has_query {
-                ui.label(RichText::new(format!("{} matching lines", rows.len())).color(p.muted));
+                ui.label(RichText::new(format!("{} matching lines", search.index.rows.len())).color(p.muted));
             }
-            return LogSearchResults {
-                rows,
-                jump: None,
-                cleared,
-            };
+            return LogSearchResults { jump: None, cleared };
         }
         let jump = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
-                log_find_navigation(ui, search, &rows, field, p)
+                log_find_navigation(ui, search, field, p)
             })
             .inner;
-        LogSearchResults { rows, jump, cleared }
+        LogSearchResults { jump, cleared }
     })
     .inner
 }
@@ -874,21 +944,17 @@ fn log_toggle(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: &mut 
     let response = log_option(ui, icon, label, *selected, p);
     let clicked = response.clicked();
     *selected ^= clicked;
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *selected, label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *selected, label));
     clicked
 }
 
-fn log_find_navigation(
-    ui: &mut egui::Ui,
-    search: &mut LogSearch,
-    rows: &[LogRow<'_>],
-    field: egui::Response,
-    p: &Palette,
-) -> Option<usize> {
-    let total: usize = rows.iter().map(|row| row.matches).sum();
+fn log_find_navigation(ui: &mut egui::Ui, search: &mut LogSearch, field: egui::Response, p: &Palette) -> Option<usize> {
+    let rows = &search.index.rows;
+    let base = rows.front().map_or(0, |r| r.through - r.matches);
+    let total = rows.back().map_or(0, |r| r.through - base);
     let mut current = search.active.and_then(|(id, occurrence)| {
         let row = rows.binary_search_by_key(&id, |row| row.id).ok()?;
-        (occurrence < rows[row].matches).then(|| rows[..row].iter().map(|row| row.matches).sum::<usize>() + occurrence)
+        (occurrence < rows[row].matches).then(|| rows[row].through - rows[row].matches - base + occurrence)
     });
     let enter = (field.has_focus() || field.lost_focus())
         .then(|| {
@@ -932,14 +998,9 @@ fn log_find_navigation(
     }
     let position = current.unwrap_or_default();
     ui.label(RichText::new(format!("{} of {total}", position + 1)).color(p.muted));
-    let mut occurrence = position;
-    let (row, item) = rows.iter().enumerate().find(|(_, row)| {
-        if occurrence < row.matches {
-            return true;
-        }
-        occurrence -= row.matches;
-        false
-    })?;
+    let row = rows.partition_point(|r| r.through <= base + position);
+    let item = &rows[row];
+    let occurrence = base + position - (item.through - item.matches);
     let active = Some((item.id, occurrence));
     let jump = previous || next || (search.paused_follow && active != search.active);
     search.active = active;
@@ -990,7 +1051,8 @@ fn log_match_job(
     job
 }
 
-fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>, p: &Palette) {
+fn log_rows(ui: &mut egui::Ui, index: &mut LogIndex, options: LogRowsOptions<'_>, p: &Palette) {
+    let rows = &index.rows;
     ui.add_space(space::S);
     egui::Frame::new()
         .fill(p.terminal_bg)
@@ -1005,7 +1067,8 @@ fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>,
             }
             let font = egui::FontId::monospace(options.font_size);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));
-            let draw = |ui: &mut egui::Ui, index, row: &LogRow<'_>| {
+            let draw = |ui: &mut egui::Ui, index, row: &LogRow| {
+                let text = row.line.text.as_str();
                 let wrap_mode = if options.wrap {
                     egui::TextWrapMode::Wrap
                 } else {
@@ -1018,7 +1081,7 @@ fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>,
                         .map(|(_, occurrence)| occurrence);
                     let base = egui::TextFormat::simple(font.clone(), p.terminal_fg);
                     let job = log_match_job(
-                        row.text,
+                        text,
                         pattern,
                         base,
                         p.tint(p.warning, p.terminal_bg, 0.22),
@@ -1026,7 +1089,7 @@ fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>,
                     );
                     let target = active
                         .filter(|_| options.jump == Some(index))
-                        .and_then(|occurrence| pattern.find_iter(row.text).nth(occurrence));
+                        .and_then(|occurrence| pattern.find_iter(text).nth(occurrence));
                     if let Some(target) = target {
                         let galley = egui::WidgetText::from(job).into_galley(
                             ui,
@@ -1034,7 +1097,7 @@ fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>,
                             ui.available_width(),
                             font.clone(),
                         );
-                        let start = row.text[..target.start()].chars().count();
+                        let start = text[..target.start()].chars().count();
                         let end = start + target.as_str().chars().count();
                         let start = galley.pos_from_cursor(egui::text::CCursor {
                             index: start.into(),
@@ -1052,7 +1115,7 @@ fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>,
                         ui.add(egui::Label::new(job).wrap_mode(wrap_mode));
                     }
                 } else {
-                    let text = RichText::new(row.text).font(font.clone()).color(p.terminal_fg);
+                    let text = RichText::new(text).font(font.clone()).color(p.terminal_fg);
                     ui.add(egui::Label::new(text).wrap_mode(wrap_mode));
                 }
             };
@@ -1061,12 +1124,69 @@ fn log_rows(ui: &mut egui::Ui, rows: &[LogRow<'_>], options: LogRowsOptions<'_>,
                     .id_salt("wrapped")
                     .stick_to_bottom(options.follow);
                 super::scroll_within(ui, space::M, area, |area, ui| {
-                    area.show(ui, |ui| {
-                        for (index, row) in rows.iter().enumerate() {
-                            draw(ui, index, row);
+                    area.show_viewport(ui, |ui, viewport| {
+                        let spacing = ui.spacing().item_spacing.y;
+                        let layout = (
+                            ui.available_width(),
+                            options.font_size,
+                            ui.ctx().pixels_per_point(),
+                            row_h,
+                            spacing,
+                        );
+                        let wrapped = &mut index.wrapped;
+                        if wrapped.layout != Some(layout) {
+                            wrapped.layout = Some(layout);
+                            wrapped.offsets.clear();
                         }
+                        let offsets = &mut wrapped.offsets;
+                        if offsets.is_empty() {
+                            offsets.push_back(0.0);
+                        }
+                        while offsets.len() <= rows.len() {
+                            offsets.push_back(offsets[offsets.len() - 1] + f64::from(row_h + spacing));
+                        }
+                        let origin = offsets[0];
+                        let first = offsets
+                            .partition_point(|y| *y <= origin + f64::from(viewport.min.y))
+                            .saturating_sub(1)
+                            .min(rows.len().saturating_sub(1));
+                        // Measure the rows above a jump before centering the hit. A previously
+                        // unseen wrapped line there can otherwise push it out of the viewport.
+                        let page = (viewport.height() / row_h).ceil() as usize + 2;
+                        let start = options
+                            .jump
+                            .map_or_else(|| first.saturating_sub(1), |row| row.saturating_sub(page));
+                        let top = ui.cursor().top();
+                        ui.add_space((offsets[start] - origin) as f32);
+                        let mut end = start;
+                        let mut delta = 0.0;
+                        while end < rows.len() {
+                            let before = ui.cursor().top();
+                            if end > options.jump.unwrap_or(first)
+                                && (options.jump.is_some() || before - top > viewport.max.y + row_h)
+                            {
+                                break;
+                            }
+                            draw(ui, end, &rows[end]);
+                            let measured = f64::from(ui.cursor().top() - before);
+                            end += 1;
+                            let next = offsets[end - 1] + measured;
+                            delta = next - offsets[end];
+                            offsets[end] = next;
+                        }
+                        if delta.abs() > 0.001 {
+                            for y in offsets.range_mut(end + 1..) {
+                                *y += delta;
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        ui.set_min_height(((offsets[rows.len()] - origin) as f32 - spacing).max(0.0));
                         if options.bottom {
-                            ui.scroll_to_cursor_animation(Some(Align::BOTTOM), egui::style::ScrollAnimation::none());
+                            ui.scroll_to_rect_animation(
+                                ui.min_rect(),
+                                Some(Align::BOTTOM),
+                                egui::style::ScrollAnimation::none(),
+                            );
                         }
                     })
                 });
@@ -1274,67 +1394,89 @@ mod tests {
 
     #[test]
     fn log_navigation_centers_the_selected_text_inside_the_scroll_view() {
-        let prefix = "log content ".repeat(70);
-        let target = format!("{prefix}selected match{}", " more log content".repeat(70));
+        for wrap in [false, true] {
+            check_log_jump(wrap, false);
+        }
+    }
+
+    #[test]
+    fn wrapped_context_above_the_hit_does_not_displace_a_jump() {
+        check_log_jump(true, true);
+    }
+
+    fn check_log_jump(wrap: bool, long_context: bool) {
+        let repeats = if long_context { 0 } else { 70 };
+        let prefix = "log content ".repeat(repeats);
+        let target = format!("{prefix}selected match{}", " more log content".repeat(repeats));
         let pattern = regex::Regex::new("selected match").unwrap();
-        let rows: Vec<_> = (0..100)
+        let rows: VecDeque<_> = (0..100)
             .map(|id| LogRow {
                 id,
-                text: if id == 50 { &target } else { "context" },
+                line: Arc::new(LogLine {
+                    text: match id {
+                        50 => target.clone(),
+                        48 if long_context => "long context ".repeat(500),
+                        _ => "context".into(),
+                    },
+                    pod: None,
+                }),
+                through: usize::from(id >= 50),
                 matches: usize::from(id == 50),
             })
             .collect();
 
-        for wrap in [false, true] {
-            let mut h = Harness::builder().with_size(egui::vec2(720.0, 360.0)).build_ui_state(
-                |ui, next: &mut Option<usize>| {
-                    log_rows(
-                        ui,
-                        &rows,
-                        LogRowsOptions {
-                            jump: next.take(),
-                            bottom: false,
-                            active: Some((50, 0)),
-                            pattern: Some(&pattern),
-                            follow: false,
-                            wrap,
-                            font_size: 12.0,
-                            empty: false,
-                        },
-                        &crate::theme::THEMES[0].palette,
-                    );
-                },
-                None,
-            );
-            h.run();
-            *h.state_mut() = Some(50);
-            h.run();
+        let mut index = LogIndex {
+            rows,
+            ..Default::default()
+        };
+        let mut h = Harness::builder().with_size(egui::vec2(720.0, 360.0)).build_ui_state(
+            |ui, next: &mut Option<usize>| {
+                log_rows(
+                    ui,
+                    &mut index,
+                    LogRowsOptions {
+                        jump: next.take(),
+                        bottom: false,
+                        active: Some((50, 0)),
+                        pattern: Some(&pattern),
+                        follow: false,
+                        wrap,
+                        font_size: 12.0,
+                        empty: false,
+                    },
+                    &crate::theme::THEMES[0].palette,
+                );
+            },
+            None,
+        );
+        h.run();
+        *h.state_mut() = Some(50);
+        h.run();
 
-            let (text, viewport) = h
-                .output()
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == target => Some((text, shape.clip_rect)),
-                    _ => None,
-                })
-                .expect("selected row should be painted");
-            let start = prefix.chars().count();
-            let caret = |index| {
-                text.galley.pos_from_cursor(egui::text::CCursor {
-                    index: egui::text::CharIndex(index),
-                    prefer_next_row: true,
-                })
-            };
-            let hit = caret(start).union(caret(start + "selected match".len()));
-            let center = text.pos + hit.center().to_vec2();
-            assert!(
-                (center.y - viewport.center().y).abs() < 6.0,
-                "wrap={wrap}: {center:?}, {viewport:?}"
-            );
-            if !wrap {
-                assert!((center.x - viewport.center().x).abs() < 6.0, "{center:?}, {viewport:?}");
-            }
+        let (text, viewport) = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == target => Some((text, shape.clip_rect)),
+                _ => None,
+            })
+            .expect("selected row should be painted");
+        let start = prefix.chars().count();
+        let caret = |index| {
+            text.galley.pos_from_cursor(egui::text::CCursor {
+                index: egui::text::CharIndex(index),
+                prefer_next_row: true,
+            })
+        };
+        let hit = caret(start).union(caret(start + "selected match".len()));
+        let center = text.pos + hit.center().to_vec2();
+        assert!(
+            (center.y - viewport.center().y).abs() < 6.0,
+            "wrap={wrap}: {center:?}, {viewport:?}"
+        );
+        if !wrap {
+            assert!((center.x - viewport.center().x).abs() < 6.0, "{center:?}, {viewport:?}");
         }
     }
 
@@ -1351,51 +1493,59 @@ mod tests {
             (&pod_a, "first ERROR, error and errors"),
             (&pod_b, "other pod error"),
         ] {
-            buffer.lines.push_back(LogLine {
+            buffer.lines.push_back(Arc::new(LogLine {
                 text: text.into(),
                 pod: Some(pod.clone()),
-            });
+            }));
         }
-        buffer.lines.extend((0..100).map(|i| LogLine {
-            text: format!("intervening line {i}"),
-            pod: Some(pod_a.clone()),
+        buffer.lines.extend((0..100).map(|i| {
+            Arc::new(LogLine {
+                text: format!("intervening line {i}"),
+                pod: Some(pod_a.clone()),
+            })
         }));
-        buffer.lines.push_back(LogLine {
+        buffer.lines.push_back(Arc::new(LogLine {
             text: "last error".into(),
             pod: Some(pod_a),
-        });
+        }));
 
+        let pods = buffer.pods.clone();
+        let buffer = Mutex::new(buffer);
         for wrap in [false, true] {
             let mut load_fonts = true;
-            let mut h = Harness::builder().with_size(egui::vec2(760.0, 360.0)).build_ui_state(
-                |ui, (search, pod): &mut (LogSearch, Option<String>)| {
-                    if std::mem::take(&mut load_fonts) {
-                        crate::theme::install_fonts(ui.ctx());
-                        return;
-                    }
-                    let p = &crate::theme::THEMES[0].palette;
-                    if log_pod_select(ui, pod, &buffer, super::super::width::LOG_SOURCE_PICKER, p) {
-                        search.active = None;
-                    }
-                    let results = log_search(ui, search, &buffer, pod.as_deref(), p);
-                    log_rows(
-                        ui,
-                        &results.rows,
-                        LogRowsOptions {
-                            jump: results.jump,
-                            bottom: results.cleared,
-                            active: search.active,
-                            pattern: search.pattern.as_ref(),
-                            follow: false,
-                            wrap,
-                            font_size: 12.0,
-                            empty: false,
-                        },
-                        p,
-                    );
-                },
-                (LogSearch::default(), None),
-            );
+            // Let the scroll spring settle after jumping between distant matches.
+            let mut h = Harness::builder()
+                .with_max_steps(20)
+                .with_size(egui::vec2(760.0, 360.0))
+                .build_ui_state(
+                    |ui, (search, pod): &mut (LogSearch, Option<String>)| {
+                        if std::mem::take(&mut load_fonts) {
+                            crate::theme::install_fonts(ui.ctx());
+                            return;
+                        }
+                        let p = &crate::theme::THEMES[0].palette;
+                        if log_pod_select(ui, pod, pods.as_deref(), super::super::width::LOG_SOURCE_PICKER, p) {
+                            search.active = None;
+                        }
+                        let results = log_search(ui, search, &buffer, pod.as_deref(), p);
+                        log_rows(
+                            ui,
+                            &mut search.index,
+                            LogRowsOptions {
+                                jump: results.jump,
+                                bottom: results.cleared,
+                                active: search.active,
+                                pattern: search.pattern.as_ref(),
+                                follow: false,
+                                wrap,
+                                font_size: 12.0,
+                                empty: false,
+                            },
+                            p,
+                        );
+                    },
+                    (LogSearch::default(), None),
+                );
             h.run();
             h.get_by_label("All pods").click();
             h.run();
@@ -1458,6 +1608,38 @@ mod tests {
             let y = h.get_by_label("last error").rect().center().y;
             assert!((0.0..360.0).contains(&y), "clear with wrap={wrap}, y={y}");
         }
+    }
+
+    #[test]
+    fn log_index_only_keeps_hits_in_the_retained_window() {
+        let line = |text: &str| {
+            Arc::new(LogLine {
+                text: text.into(),
+                pod: None,
+            })
+        };
+        let buffer = Mutex::new(LogBuffer {
+            lines: [line("x x"), line("other"), line("x")].into(),
+            ..Default::default()
+        });
+        let mut index = LogIndex::default();
+        let pattern = regex::Regex::new("x").unwrap();
+        let update = |index: &mut LogIndex| index.update(&buffer, None, Some(&pattern), Some(LogSearchMode::Search));
+        update(&mut index);
+        update(&mut index);
+        assert_eq!(index.rows.len(), 3);
+        assert_eq!(index.rows[2].through, 3);
+        {
+            let mut b = buffer.lock().unwrap();
+            b.lines.pop_front();
+            b.first_line += 1;
+            b.lines.push_back(line("x x x"));
+        }
+        update(&mut index);
+        assert_eq!(index.rows[0].id, 1);
+        assert_eq!(index.rows[2].id, 3);
+        assert_eq!(index.rows[2].through - index.rows[0].through, 4);
+        assert_eq!(index.rows[2].matches, 3);
     }
 
     #[test]

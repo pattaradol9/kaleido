@@ -244,7 +244,7 @@ pub fn hotbar(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     ui,
                     egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size::HOTBAR_ICON)),
                 );
-                logo.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Catalog"));
+                logo.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Catalog"));
                 if logo
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Catalog: all clusters")
@@ -328,7 +328,7 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
             ids.push(id.clone());
         }
     }
-    let drag_key = egui::Id::new("hotbar-drag");
+    let drag_key = egui::Id::unique("hotbar-drag");
     let mut drag: Option<HotbarDrag> = ui.data(|d| d.get_temp(drag_key));
     // Each pinned avatar's place in the pinned list and where it is on screen, for snapping.
     let mut slots: Vec<(usize, egui::Rect)> = Vec::new();
@@ -358,7 +358,7 @@ fn clusters(ui: &mut egui::Ui, app: &App, p: &Palette, actions: &mut Vec<Action>
                 });
             }
         }
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
         if active {
             ui.painter().rect_stroke(
                 r.rect.expand(3.0),
@@ -444,7 +444,7 @@ fn hotbar_drag(
         }
         if drag.moving {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            egui::Area::new(egui::Id::new("hotbar-ghost"))
+            egui::Area::new(egui::Id::unique("hotbar-ghost"))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .fixed_pos(pos - egui::vec2(18.0, 18.0))
@@ -745,7 +745,7 @@ pub fn icon_editor(ctx: &egui::Context, app: &mut App, actions: &mut Vec<Action>
     let name = display_name(app, &entry);
     let current = app.settings.cluster_icons.get(&id).cloned().unwrap_or_default();
     let mut done = false;
-    let modal = egui::Modal::new(egui::Id::new("cluster-icon"))
+    let modal = egui::Modal::new(egui::Id::unique("cluster-icon"))
         .frame(super::dialog_frame(&p))
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {

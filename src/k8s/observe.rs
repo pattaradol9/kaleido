@@ -245,10 +245,7 @@ pub async fn status(conn: Arc<Connection>) -> Result<Status> {
         return Ok(Status::absent());
     };
     let status = set.status.unwrap_or_default();
-    let container = set
-        .spec
-        .and_then(|s| s.template.spec)
-        .and_then(|s| s.containers.into_iter().next());
+    let container = set.spec.template.spec.and_then(|s| s.containers.into_iter().next());
     let flag = |name: &str| {
         container
             .as_ref()
@@ -1043,7 +1040,7 @@ mod tests {
     fn the_daemonset_is_a_valid_object_with_least_privilege() {
         let value = daemonset_manifest(&opts(true));
         let set: DaemonSet = serde_json::from_value(value.clone()).expect("a valid DaemonSet");
-        let pod = set.spec.unwrap().template.spec.unwrap();
+        let pod = set.spec.template.spec.unwrap();
         assert_eq!(pod.host_network, Some(true));
         let c = &pod.containers[0];
         assert_eq!(c.image.as_deref(), Some("ghcr.io/x/kaleido-agent:0.1.0"));
@@ -1073,7 +1070,7 @@ mod tests {
         with.tls = true;
         let value = daemonset_manifest(&with);
         let set: DaemonSet = serde_json::from_value(value.clone()).expect("a valid DaemonSet");
-        let pod = set.spec.unwrap().template.spec.unwrap();
+        let pod = set.spec.template.spec.unwrap();
         assert_eq!(pod.host_pid, Some(true));
         let c = &pod.containers[0];
         let sc = c.security_context.as_ref().unwrap();

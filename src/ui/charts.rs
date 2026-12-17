@@ -78,7 +78,7 @@ pub fn meter(ui: &mut egui::Ui, m: &Meter, p: &Palette) {
         pos2(rect.left(), mid),
         Align2::LEFT_CENTER,
         m.label,
-        FontId::proportional(12.5),
+        FontId::proportional(super::text::M),
         p.muted,
     );
     let bar = Rect::from_x_y_ranges(
@@ -93,7 +93,7 @@ pub fn meter(ui: &mut egui::Ui, m: &Meter, p: &Palette) {
                 pos2(rect.right() - METER_AMOUNT - space::S, mid),
                 Align2::RIGHT_CENTER,
                 &m.share,
-                FontId::proportional(13.5),
+                FontId::proportional(super::text::M),
                 p.text,
             );
             painter.text(
@@ -248,7 +248,7 @@ fn plot(
             plot.center(),
             Align2::CENTER_CENTER,
             empty,
-            FontId::proportional(12.5),
+            FontId::proportional(super::text::M),
             p.muted,
         );
         return;
@@ -486,7 +486,7 @@ pub fn timeline(ui: &mut egui::Ui, lines: &[Line], t: &Timeline, p: &Palette) {
             plot.center(),
             Align2::CENTER_CENTER,
             "No figures",
-            FontId::proportional(12.5),
+            FontId::proportional(super::text::M),
             p.muted,
         );
         return;
@@ -532,7 +532,11 @@ pub fn ranked(ui: &mut egui::Ui, list: &str, name: &str, hint: &str, fraction: f
         pos2(rect.right() - amount_width - space::S, rect.top() + 18.0),
     );
     let response = ui
-        .interact(name_rect, ui.id().with(("ranked", list, name, hint)), Sense::click())
+        .interact(
+            name_rect,
+            ui.scope_id().with(("ranked", list, name, hint)),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let galley = fit(
         ui,
@@ -549,7 +553,7 @@ pub fn ranked(ui: &mut egui::Ui, list: &str, name: &str, hint: &str, fraction: f
             pos2(name_rect.left() + used + space::S, name_rect.top() + 1.0),
             Align2::LEFT_TOP,
             hint,
-            FontId::proportional(11.5),
+            FontId::proportional(super::text::S),
             p.muted,
         );
     }
@@ -557,7 +561,7 @@ pub fn ranked(ui: &mut egui::Ui, list: &str, name: &str, hint: &str, fraction: f
         pos2(rect.right(), rect.top() + 9.0),
         Align2::RIGHT_CENTER,
         amount,
-        FontId::proportional(12.5),
+        FontId::proportional(super::text::M),
         p.text,
     );
     let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 24.0), vec2(rect.width(), 4.0));

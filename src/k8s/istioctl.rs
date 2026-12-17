@@ -494,7 +494,7 @@ fn download_and_unpack(
         std::io::Write::write_all(&mut file, &buffer[..n]).context("couldn't write the download")?;
     }
     file.sync_all().context("couldn't finish writing the download")?;
-    if format!("{:x}", hasher.finalize()) != expected {
+    if hex::encode(hasher.finalize()) != expected {
         bail!("the download doesn't match Istio's checksum, so it was thrown away");
     }
 

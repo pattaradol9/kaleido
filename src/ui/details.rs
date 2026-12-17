@@ -76,7 +76,7 @@ fn fold_section(
     p: &Palette,
     add: impl FnOnce(&mut egui::Ui),
 ) {
-    let id = ui.id().with(("fold-section", id));
+    let id = ui.scope_id().with(("fold-section", id));
     let mut is_open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(open);
     ui.add_space(space::XL);
     let toggled = ui
@@ -103,7 +103,7 @@ fn fold_section(
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             // Announced as a button that is on or off, not as a plain label, so a reader can tell
             // the section folds.
-            caption.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_open, &shown));
+            caption.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is_open, &shown));
             let mut clicked = caption.clicked();
             if !beside.is_empty() {
                 clicked |= ui
@@ -131,7 +131,7 @@ fn fold_section(
 
 /// The drawer's area id. Its layer is rounded at the window corners with the rest of the page.
 pub fn area_id() -> egui::Id {
-    egui::Id::new("details-drawer")
+    egui::Id::unique("details-drawer")
 }
 
 /// The drawer floats over `area` (the page, below the top bar, down to the dock's top edge or
@@ -172,7 +172,7 @@ pub fn drawer(
 
 /// Where a page leaves room for a drawer; set by the cluster page each frame.
 pub fn page_area_id() -> egui::Id {
-    egui::Id::new("page-area")
+    egui::Id::unique("page-area")
 }
 
 /// The floating, resizable drawer frame shared by resource details and the Helm panels.
@@ -247,7 +247,7 @@ struct Snapshot {
 }
 
 fn drawers_id() -> egui::Id {
-    egui::Id::new("details-drawer-ids")
+    egui::Id::unique("details-drawer-ids")
 }
 
 /// Called after a drawer was drawn this frame: reset its closing slide and, once it has slid in
@@ -1102,7 +1102,7 @@ fn istio_labels(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &P
         .iter()
         .find(|(_, t)| Some(t) == current.as_ref())
         .map(|(l, _)| l.clone());
-    let id = egui::Id::new(("istio-namespace-target", name.as_str()));
+    let id = egui::Id::unique(("istio-namespace-target", name.as_str()));
     let mut chosen: String = ui
         .data(|d| d.get_temp::<String>(id))
         .filter(|c| options.iter().any(|(l, _)| l == c))
@@ -2210,7 +2210,7 @@ fn data_card(
                                     }
                                 },
                             );
-                            let id = egui::Id::new(("configmap-copied", scope, &key));
+                            let id = egui::Id::unique(("configmap-copied", scope, &key));
                             let now = ui.input(|input| input.time);
                             let copied = ui
                                 .data(|data| data.get_temp::<f64>(id))
@@ -2753,7 +2753,7 @@ fn events(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &DynamicObject, 
         .into_iter()
         .filter(|e| str_at(e, "/involvedObject/uid") == uid)
         .collect();
-    evs.sort_by_key(|e| std::cmp::Reverse(columns::event_time(e).to_string()));
+    evs.sort_by_cached_key(|e| util::newest_first(columns::event_time(e)));
     section(ui, "Events", p);
     if evs.is_empty() {
         ui.label(RichText::new("No events").color(p.muted));
@@ -2824,7 +2824,7 @@ mod tests {
             let mut slide = None;
             let mut output = self.ctx.run_ui(input, |ui| {
                 if open {
-                    slide = Some(slide_in(ui.ctx(), egui::Id::new("drawer")));
+                    slide = Some(slide_in(ui.ctx(), egui::Id::unique("drawer")));
                 }
             });
             output.textures_delta.clear();

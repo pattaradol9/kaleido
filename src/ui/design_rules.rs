@@ -119,6 +119,7 @@ const TEXT_SCALE: &[&str] = &["11.0", "12.0", "13.0", "15.0", "17.0", "20.0", "2
 
 #[test]
 fn interface_text_uses_the_type_scale() {
+    let painter_font = regex::Regex::new(r"FontId::(?:new|proportional)\(\s*(\d+\.\d+)\s*[,)]").unwrap();
     let mut found = Vec::new();
     for (path, text) in sources() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -130,6 +131,12 @@ fn interface_text_uses_the_type_scale() {
         for (index, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("//") || line.contains("Spinner") {
                 continue;
+            }
+            for capture in painter_font.captures_iter(line) {
+                let size = &capture[1];
+                if !TEXT_SCALE.contains(&size) {
+                    found.push(format!("{}:{}: {}", path.display(), index + 1, &capture[0]));
+                }
             }
             let Some(rest) = line.split(".size(").nth(1) else {
                 continue;

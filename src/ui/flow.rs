@@ -24,7 +24,7 @@ pub fn stepper(ui: &mut egui::Ui, labels: &[&str], current: usize, p: &Palette) 
             };
             ui.label(text).widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::WidgetType::Label,
+                    egui::Role::Label,
                     true,
                     format!("Step {}: {label} · {status}", index + 1),
                 )
@@ -93,7 +93,7 @@ pub fn step_row(
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             true,
             format!("Step {}: {name} · {label}", index + 1),
         )
@@ -160,7 +160,8 @@ pub fn step_row(
     };
     let left = rect.left() + MARKER * 2.0 + space::S;
     let wrap = (status_x - space::S - left).max(24.0);
-    let mut job = egui::text::LayoutJob::simple(name.to_string(), egui::FontId::new(13.5, family), text, wrap);
+    let mut job =
+        egui::text::LayoutJob::simple(name.to_string(), egui::FontId::new(super::text::M, family), text, wrap);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');

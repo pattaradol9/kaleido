@@ -80,12 +80,16 @@ pub fn freeze_time(at: jiff::Timestamp) {
 /// Seconds since the object was created, or `None` when the timestamp is missing.
 pub fn age_seconds(obj: &DynamicObject) -> Option<i64> {
     let created = obj.metadata.creation_timestamp.as_ref()?;
-    Some((now() - created.0).get_seconds().max(0))
+    Some(
+        (now() - jiff::Timestamp::from_nanosecond(created.0.as_nanosecond()).ok()?)
+            .as_secs()
+            .max(0),
+    )
 }
 
 pub fn age_of_rfc3339(text: &str) -> Option<i64> {
     let ts: jiff::Timestamp = text.parse().ok()?;
-    Some((now() - ts).get_seconds().max(0))
+    Some((now() - ts).as_secs().max(0))
 }
 
 /// Formats a duration the way Lens and kubectl do: `45s`, `12m`, `3h20m`, `5d`, `2y`.
@@ -520,6 +524,11 @@ fn manifest_order(value: &mut serde_yaml_ng::Value) {
 
 pub fn ago(text: &str) -> String {
     age_of_rfc3339(text).map(human_duration).unwrap_or_default()
+}
+
+/// Cache this key once per event. RFC 3339 strings can differ in precision and offset.
+pub fn newest_first(time: &str) -> std::cmp::Reverse<Option<jiff::Timestamp>> {
+    std::cmp::Reverse(time.parse().ok())
 }
 
 #[cfg(test)]

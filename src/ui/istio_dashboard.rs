@@ -124,7 +124,7 @@ fn source_line(ui: &mut egui::Ui, conn: &Connection, s: &Snapshot, p: &Palette) 
         let fresh = match s.updated {
             Some(at) => format!(
                 "updated {} ago",
-                util::human_duration((util::now() - at).get_seconds().max(0))
+                util::human_duration((util::now() - at).as_secs().max(0))
             ),
             None => "reading…".into(),
         };

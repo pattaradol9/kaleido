@@ -142,14 +142,15 @@ pub fn sidebar() -> Vec<Section> {
             entries: vec![
                 P("Dashboard", Page::IstioDashboard),
                 P("Upgrade", Page::IstioUpgrade),
-                Kind("Virtual Services", "VirtualService.networking.istio.io"),
                 Kind("Destination Rules", "DestinationRule.networking.istio.io"),
+                Kind("Envoy Filters", "EnvoyFilter.networking.istio.io"),
                 Kind("Gateways", "Gateway.networking.istio.io"),
+                Kind("Proxy Configs", "ProxyConfig.networking.istio.io"),
                 Kind("Service Entries", "ServiceEntry.networking.istio.io"),
                 Kind("Sidecars", "Sidecar.networking.istio.io"),
+                Kind("Virtual Services", "VirtualService.networking.istio.io"),
                 Kind("Workload Entries", "WorkloadEntry.networking.istio.io"),
                 Kind("Workload Groups", "WorkloadGroup.networking.istio.io"),
-                Kind("Envoy Filters", "EnvoyFilter.networking.istio.io"),
                 Kind("Authorization Policies", "AuthorizationPolicy.security.istio.io"),
                 Kind("Peer Authentications", "PeerAuthentication.security.istio.io"),
                 Kind("Request Authentications", "RequestAuthentication.security.istio.io"),
@@ -225,4 +226,25 @@ pub fn is_scalable(key: &str) -> bool {
 /// Kinds that support `kubectl rollout restart`.
 pub fn is_restartable(key: &str) -> bool {
     matches!(key, "Deployment.apps" | "StatefulSet.apps" | "DaemonSet.apps")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn istio_networking_menu_is_alphabetical() {
+        let istio = sidebar().into_iter().find(|s| s.title == "Istio").unwrap();
+        let labels: Vec<_> = istio
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Kind(label, key) if key.ends_with(".networking.istio.io") => Some(*label),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Envoy Filters"));
+        assert!(labels.contains(&"Proxy Configs"));
+        assert!(labels.is_sorted(), "{labels:?}");
+    }
 }

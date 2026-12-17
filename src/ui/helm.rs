@@ -149,9 +149,11 @@ struct InstallForm {
 #[derive(Default)]
 pub struct HelmState {
     releases: Loadable<Vec<Release>>,
+    release_namespaces: std::collections::BTreeSet<String>,
     /// The list is out of date: it is read again the next time the Releases page is drawn.
     refresh_after_op: bool,
     release: Option<ReleaseDetail>,
+    pending_upgrades: Vec<(String, Task<String>)>,
     charts: Loadable<Vec<Chart>>,
     charts_query: String,
     repos: Loadable<Vec<Repo>>,
@@ -161,6 +163,44 @@ pub struct HelmState {
 }
 
 impl HelmState {
+    // A drawer owns read requests, but closing it must not lose the result of a write.
+    fn close_release(&mut self) {
+        if let Some(detail) = self.release.take()
+            && let Some(task) = detail.upgrade.task
+        {
+            self.pending_upgrades
+                .push((format!("{}/{}", detail.namespace, detail.name), task));
+        }
+    }
+
+    fn poll_pending_upgrades(&mut self, actions: &mut Vec<Action>) {
+        self.pending_upgrades.retain(|(release, task)| {
+            let Some(result) = task.take() else { return true };
+            self.refresh_after_op = true;
+            actions.push(match result {
+                Ok(_) => Action::Toast(format!("Release {release} upgraded"), false),
+                Err(e) => Action::Toast(format!("Upgrade of {release} failed: {e:#}"), true),
+            });
+            false
+        });
+    }
+
+    fn select_release_namespaces(&mut self, namespaces: &std::collections::BTreeSet<String>) {
+        if self.release_namespaces != *namespaces {
+            self.release_namespaces.clone_from(namespaces);
+            if !namespaces.is_empty()
+                && self
+                    .release
+                    .as_ref()
+                    .is_some_and(|detail| !namespaces.contains(&detail.namespace))
+            {
+                self.close_release();
+            }
+            // Drop the old task's result slot so a late reply can't overwrite the new selection.
+            self.releases = Loadable::default();
+        }
+    }
+
     /// An uninstall or a rollback has ended: the list is read again, and so is the release whose
     /// panel is open, which a rollback gave other values and another revision.
     pub fn op_finished(&mut self) {
@@ -173,7 +213,7 @@ impl HelmState {
 
 fn release_error_summary(error: &str) -> &'static str {
     if error.to_ascii_lowercase().contains("forbidden") {
-        "Access to Helm releases was denied. Ask your cluster administrator for permission to list the release storage resources across namespaces."
+        "Access to Helm releases was denied. Select a namespace you can access or ask your cluster administrator for permission."
     } else {
         "Helm could not load releases. Check the details below, then retry."
     }
@@ -184,6 +224,18 @@ pub(super) fn release_error(ui: &mut egui::Ui, error: &str, p: &Palette) {
     egui::CollapsingHeader::new("Error details").show(ui, |ui| {
         ui.add(egui::Label::new(error).wrap().selectable(true));
     });
+}
+
+fn release_failure_page(ui: &mut egui::Ui, error: &str, p: &Palette) {
+    super::page_error(
+        ui,
+        "Couldn't load releases",
+        release_error_summary(error),
+        error,
+        super::Icon::Helm,
+        false,
+        p,
+    );
 }
 
 pub(super) fn error_or_spinner<T>(ui: &mut egui::Ui, l: &Loadable<T>, p: &Palette) -> bool {
@@ -211,10 +263,14 @@ pub fn releases(
     let ctx = ui.ctx().clone();
     let h = helm_for(settings, &conn.entry);
     let state = &mut view.helm;
+    state.select_release_namespaces(&view.namespaces);
+    state.poll_pending_upgrades(actions);
     state.releases.poll();
     if state.releases.idle() || (state.refresh_after_op && !state.releases.loading()) {
         state.refresh_after_op = false;
-        state.releases.start(&ctx, h.clone().releases());
+        state
+            .releases
+            .start(&ctx, h.clone().releases_in(view.namespaces.clone()));
     }
 
     if let Some(detail) = &mut state.release {
@@ -225,7 +281,7 @@ pub fn releases(
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
-        super::details::shell(&ctx, area, egui::Id::new("helm-release"), p, |ui| {
+        super::details::shell(&ctx, area, egui::Id::unique("helm-release"), p, |ui| {
             egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
                 release_detail(ui, detail, &h, p, actions, &mut close);
             });
@@ -234,7 +290,7 @@ pub fn releases(
             state.refresh_after_op = true;
         }
         if close {
-            state.release = None;
+            state.close_release();
         }
     }
 
@@ -247,15 +303,18 @@ pub fn releases(
             .clicked()
     });
     if refresh {
-        state.releases.start(&ctx, h.clone().releases());
+        state
+            .releases
+            .start(&ctx, h.clone().releases_in(view.namespaces.clone()));
     }
     if let Some(Err(err)) = &state.releases.value {
-        ui.label(RichText::new("Couldn't load releases").semibold().color(p.error));
-        release_error(ui, err, p);
+        release_failure_page(ui, err, p);
         return;
     }
-    error_or_spinner(ui, &state.releases, p);
-    let Some(Ok(list)) = &state.releases.value else { return };
+    let Some(Ok(list)) = &state.releases.value else {
+        super::page_loading(ui, p);
+        return;
+    };
     let needle = view.search.to_lowercase();
     let rows: Vec<&Release> = list
         .iter()
@@ -265,7 +324,11 @@ pub fn releases(
         })
         .collect();
     if rows.is_empty() {
-        super::empty(ui, "No releases", "", p);
+        if needle.is_empty() {
+            super::empty(ui, "No releases", "", p);
+        } else {
+            super::empty_with_icon(ui, "No results", "Try a different search.", super::Icon::Search, p);
+        }
         return;
     }
     let mut open = None;
@@ -320,6 +383,7 @@ pub fn releases(
         });
     });
     if open.is_some() {
+        state.close_release();
         state.release = open;
     }
 }
@@ -566,7 +630,7 @@ fn release_detail(
                                 .min_size(egui::vec2(0.0, fill))
                                 // Per release: egui keeps undo history by id, and Ctrl+Z must not bring back
                                 // the values of the release that was open before (which Save would apply).
-                                .id(egui::Id::new(("helm-release-values", &d.namespace, &d.name)))
+                                .id(egui::Id::unique(("helm-release-values", &d.namespace, &d.name)))
                                 .code_editor()
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(24),
@@ -705,7 +769,7 @@ pub fn charts(
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
-        super::details::shell(&ctx, area, egui::Id::new("helm-chart"), p, |ui| {
+        super::details::shell(&ctx, area, egui::Id::unique("helm-chart"), p, |ui| {
             egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
                 chart_detail(ui, detail, &h, &default_ns, p, actions, &mut close);
             });
@@ -793,14 +857,34 @@ pub fn charts(
         });
     ui.add_space(space::S);
 
-    if let Some(Err(err)) = &state.charts.value {
-        super::empty_with_icon(ui, "Couldn't load charts", err, super::Icon::Helm, p);
+    if state.charts.loading() {
+        super::page_loading(ui, p);
         return;
     }
-    error_or_spinner(ui, &state.charts, p);
-    let Some(Ok(list)) = &state.charts.value else { return };
+    if let Some(Err(err)) = &state.charts.value {
+        if super::page_error(
+            ui,
+            "Couldn't load charts",
+            "Check your Helm repositories and try again.",
+            err,
+            super::Icon::Helm,
+            true,
+            p,
+        ) {
+            state.charts.start(&ctx, h.clone().search(view.search.clone()));
+        }
+        return;
+    }
+    let Some(Ok(list)) = &state.charts.value else {
+        super::page_loading(ui, p);
+        return;
+    };
     if list.is_empty() {
-        super::empty(ui, "No charts", "Add a Helm repository above, or change the search.", p);
+        if state.charts_query.trim().is_empty() {
+            super::empty(ui, "No charts", "Add a Helm repository above.", p);
+        } else {
+            super::empty_with_icon(ui, "No results", "Try a different search.", super::Icon::Search, p);
+        }
         return;
     }
     let mut open = None;
@@ -981,7 +1065,7 @@ fn chart_detail(
                         egui::TextEdit::multiline(&mut form.values_text)
                             .min_size(egui::vec2(0.0, fill))
                             // Per chart, so undo never brings back another chart's values.
-                            .id(egui::Id::new(("helm-install-values", &d.chart.name)))
+                            .id(egui::Id::unique(("helm-install-values", &d.chart.name)))
                             .code_editor()
                             .desired_width(f32::INFINITY)
                             .desired_rows(24),
@@ -1096,6 +1180,95 @@ fn table_cells(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_drawer_only_closes_when_its_namespace_leaves_the_selection() {
+        let mut state = HelmState {
+            release: Some(ReleaseDetail {
+                namespace: "app".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.select_release_namespaces(&["app".into(), "other".into()].into());
+        assert!(state.release.is_some());
+        state.select_release_namespaces(&Default::default());
+        assert!(state.release.is_some());
+        state.op_finished();
+        state.select_release_namespaces(&["other".into()].into());
+        assert!(state.release.is_none());
+        assert!(state.refresh_after_op);
+    }
+
+    #[tokio::test]
+    async fn hidden_upgrade_reports_once_and_refreshes_the_selected_scope() {
+        let mut detail = ReleaseDetail {
+            namespace: "app".into(),
+            name: "web".into(),
+            ..Default::default()
+        };
+        detail
+            .upgrade
+            .start(&egui::Context::default(), async { Ok(String::new()) });
+        let mut state = HelmState {
+            release: Some(detail),
+            ..Default::default()
+        };
+        state.select_release_namespaces(&["other".into()].into());
+        let mut actions = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !state.pending_upgrades.is_empty() {
+                tokio::task::yield_now().await;
+                state.poll_pending_upgrades(&mut actions);
+            }
+        })
+        .await
+        .unwrap();
+        state.poll_pending_upgrades(&mut actions);
+        assert!(matches!(actions.as_slice(), [Action::Toast(text, false)] if text.contains("app/web")));
+        assert!(state.refresh_after_op && state.release.is_none());
+        assert!(state.release_namespaces.len() == 1 && state.release_namespaces.contains("other"));
+    }
+
+    #[tokio::test]
+    async fn switching_namespaces_drops_previous_results_and_inflight_refresh() {
+        let mut state = HelmState::default();
+        state.releases.value = Some(Err("cluster-wide list denied".into()));
+        state.releases.start(&egui::Context::default(), async { Ok(vec![]) });
+        state.select_release_namespaces(&["app".to_string()].into());
+        assert!(state.releases.idle());
+        state.releases.value = Some(Ok(vec![]));
+        state.select_release_namespaces(&["app".to_string()].into());
+        assert!(!state.releases.idle());
+        state.select_release_namespaces(&Default::default());
+        assert!(state.releases.idle());
+    }
+
+    #[test]
+    fn release_failure_is_centered_and_details_are_optional() {
+        use egui_kittest::{Harness, kittest::Queryable as _};
+
+        let mut init = true;
+        let error = "secrets is forbidden";
+        let mut h = Harness::builder().with_size(egui::vec2(960.0, 480.0)).build_ui(|ui| {
+            if std::mem::take(&mut init) {
+                crate::theme::install_fonts(ui.ctx());
+                return;
+            }
+            release_failure_page(ui, error, &crate::theme::THEMES[0].palette);
+        });
+        h.run();
+        let title = h.get_by_label("Couldn't load releases").rect();
+        assert!((title.center().x - 480.0).abs() < 2.0);
+        assert!(h.query_by_label(error).is_none());
+        h.get_by_label("Error details").click();
+        h.run();
+        assert!(h.query_by_label(error).is_some());
+        assert!(h.query_by_label("Copy error").is_some());
+        h.get_by_label("Hide details").click();
+        h.run();
+        assert!(h.query_by_label(error).is_none());
+    }
 
     #[test]
     fn release_errors_distinguish_denial_from_other_failures() {

@@ -483,7 +483,7 @@ pub fn show(
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
-        super::details::shell(&ctx, area, egui::Id::new("istio-wizard"), p, |ui| {
+        super::details::shell(&ctx, area, egui::Id::unique("istio-wizard"), p, |ui| {
             egui::Frame::new().inner_margin(margin(space::L)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
                 wizard_ui(
@@ -621,7 +621,7 @@ pub fn show(
         }
         lines.push("Istio webhooks and all *.istio.io CRDs are deleted, with every Istio resource (VirtualService, Gateway, \u{2026})".into());
         lines.push("The istio-system namespace is deleted, with everything else in it".into());
-        let modal = egui::Modal::new(egui::Id::new("istio-uninstall"))
+        let modal = egui::Modal::new(egui::Id::unique("istio-uninstall"))
             .frame(super::dialog_frame(p))
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .show(&ctx, |ui| {
@@ -1369,7 +1369,7 @@ fn install_dialog(
     let mut close = false;
     let mut install = false;
     let mut moved = form.sync();
-    let modal = egui::Modal::new(egui::Id::new("istio-install-dialog"))
+    let modal = egui::Modal::new(egui::Id::unique("istio-install-dialog"))
         .frame(super::dialog_frame(p))
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {
@@ -1533,7 +1533,7 @@ pub(super) fn istio_install_guide(
     actions: &mut Vec<Action>,
 ) {
     let ctx = ui.ctx().clone();
-    let id = egui::Id::new("istio-install-form");
+    let id = egui::Id::unique("istio-install-form");
     let state: Arc<Mutex<InstallForm>> = ui.data_mut(|d| d.get_temp(id)).unwrap_or_else(|| {
         let fresh = Arc::new(Mutex::new(InstallForm::default()));
         d_insert(&ctx, id, fresh.clone());
@@ -1942,7 +1942,7 @@ fn history_section(
                         ("Unfinished", p.warning)
                     };
                     super::pill(ui, status, color, p)
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, status));
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, status));
                 }
                 _ => {
                     ui.horizontal(|ui| {
@@ -1974,7 +1974,7 @@ fn started_label(started: &str) -> String {
     started
         .parse::<jiff::Timestamp>()
         .map(|t| {
-            t.to_zoned(jiff::tz::TimeZone::system())
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         })
@@ -2254,7 +2254,7 @@ fn mode_card(
             };
             ui.add(egui::Label::new(RichText::new(text).color(color).size(12.0)).wrap());
         });
-    let id = ui.id().with(("istio-mode", mode.label()));
+    let id = ui.scope_id().with(("istio-mode", mode.label()));
     let click = ui.interact(frame.response.rect, id, egui::Sense::click());
     if unavailable.is_none() {
         click.clone().on_hover_cursor(egui::CursorIcon::PointingHand);

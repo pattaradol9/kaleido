@@ -230,7 +230,7 @@ fn dialog(
     body: impl FnOnce(&mut egui::Ui),
     footer: impl FnOnce(&mut egui::Ui),
 ) -> bool {
-    egui::Modal::new(egui::Id::new("loadtest-dialog"))
+    egui::Modal::new(egui::Id::unique("loadtest-dialog"))
         .frame(super::dialog_frame(p))
         .backdrop_color(Color32::from_black_alpha(150))
         .show(ctx, |ui| {
@@ -396,7 +396,7 @@ fn verdict_color(verdict: Verdict, p: &Palette) -> Color32 {
 fn when(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .map(|t| {
-            t.to_zoned(jiff::tz::TimeZone::system())
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%-d %b %Y %H:%M")
                 .to_string()
         })

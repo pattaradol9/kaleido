@@ -1,6 +1,6 @@
 //! Resource list pages: a sortable, searchable, multi-select table for any kind.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use eframe::egui::{self, Align, Layout, RichText, Stroke};
@@ -14,7 +14,7 @@ use crate::k8s::conn::{Connection, kind_key};
 use crate::k8s::kinds;
 use crate::k8s::observe::Scope;
 use crate::k8s::portforward::Target;
-use crate::k8s::store::StoreState;
+use crate::k8s::store::{StoreState, StoreVersion};
 use crate::k8s::util::{self, Health};
 use crate::theme::Palette;
 use crate::theme::Weight as _;
@@ -22,12 +22,13 @@ use crate::theme::Weight as _;
 #[derive(PartialEq, Clone)]
 struct CacheKey {
     kind: String,
-    revision: u64,
-    metrics: Option<jiff::Timestamp>,
+    revision: StoreVersion,
+    metrics: Option<u64>,
+    schema: Option<StoreVersion>,
     search: String,
     namespaces: BTreeSet<String>,
     sort: (usize, bool),
-    /// Ages change with time, so the cache also expires every few seconds.
+    /// Only columns displaying elapsed time need a clock tick.
     tick: i64,
 }
 
@@ -36,6 +37,7 @@ pub struct Row {
     pub name: String,
     pub cells: Vec<Cell>,
     pub obj: Arc<DynamicObject>,
+    search_text: Option<String>,
 }
 
 pub struct RowCache {
@@ -46,7 +48,8 @@ pub struct RowCache {
     pub widths: Vec<f32>,
     /// Columns whose values are all numbers; they are right-aligned.
     pub numeric: Vec<bool>,
-    pub rows: Vec<Row>,
+    rows: Vec<Row>,
+    shown: Vec<usize>,
     pub total: usize,
 }
 
@@ -62,66 +65,149 @@ fn crd_for(conn: &Connection, key: &str) -> Option<Arc<DynamicObject>> {
         .find(|crd| kind_key(util::str_at(crd, "/spec/group"), util::str_at(crd, "/spec/names/kind")) == key)
 }
 
-fn build(conn: &Connection, key: &str, view: &ClusterView, sort: (usize, bool), cache_key: CacheKey) -> RowCache {
-    let info = conn.resource(key);
-    let namespaced = info.is_some_and(|i| i.namespaced);
-    let crd = if columns::has_own_columns(key) {
-        None
-    } else {
-        crd_for(conn, key)
-    };
-    let cols = columns::columns_for(key, namespaced, crd.as_deref());
-    let metrics = conn.metrics.read().unwrap();
-    let ctx = Ctx { metrics: &metrics };
-    let items = conn.store(key).map(|s| s.list()).unwrap_or_default();
-    let total = items.len();
-    let needle = view.search.trim().to_lowercase();
-
-    let mut rows: Vec<Row> = items
-        .into_iter()
-        .filter(|o| !namespaced || view.namespaces.is_empty() || view.namespaces.contains(util::namespace(o)))
-        .map(|o| Row {
-            namespace: util::namespace(&o).to_string(),
-            name: util::name(&o).to_string(),
-            cells: cols.iter().map(|c| (c.value)(&o, &ctx)).collect(),
-            obj: o,
-        })
-        .filter(|r| {
-            needle.is_empty()
-                || r.cells.iter().any(|c| c.text.to_lowercase().contains(&needle))
-                || util::labels_text(&r.obj).to_lowercase().contains(&needle)
-        })
-        .collect();
-    let (col, asc) = sort;
-    if col < cols.len() {
-        rows.sort_by(|a, b| {
-            let ord = a.cells[col].sort.compare(&b.cells[col].sort);
-            let ord = ord.then_with(|| a.name.cmp(&b.name));
-            if asc { ord } else { ord.reverse() }
-        });
+impl Row {
+    fn matches(&mut self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        if needle.contains('\0') {
+            return self.cells.iter().any(|c| c.text.to_lowercase().contains(needle))
+                || util::labels_text(&self.obj).to_lowercase().contains(needle);
+        }
+        // Keep a single lazy index per row. A query must not span two columns.
+        self.search_text
+            .get_or_insert_with(|| {
+                let mut text = util::labels_text(&self.obj).to_lowercase();
+                for cell in &self.cells {
+                    text.push('\0');
+                    text.push_str(&cell.text.to_lowercase());
+                }
+                text
+            })
+            .contains(needle)
     }
-    // Times read as words ("8d", "1h30m"), so they stay left-aligned like text.
-    let numeric = (0..cols.len())
-        .map(|i| {
-            if matches!(cols[i].title.as_str(), "Age" | "Last Seen" | "Last Schedule") {
+}
+
+impl RowCache {
+    fn new(key: CacheKey, cols: &[columns::ColumnDef]) -> Self {
+        Self {
+            key,
+            titles: cols.iter().map(|c| c.title.clone()).collect(),
+            headers: cols.iter().map(|c| c.title.to_uppercase()).collect(),
+            widths: cols.iter().map(|c| c.width).collect(),
+            numeric: Vec::new(),
+            rows: Vec::new(),
+            shown: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn filter(&mut self) {
+        let needle = self.key.search.trim().to_lowercase();
+        self.shown.clear();
+        self.shown.extend(
+            self.rows
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, row)| row.matches(&needle).then_some(i)),
+        );
+        self.numeric.clear();
+        self.numeric.extend(self.titles.iter().enumerate().map(|(i, title)| {
+            if matches!(title.as_str(), "Age" | "Last Seen" | "Last Schedule") {
                 return false;
             }
-            let mut filled = rows
+            let mut filled = self
+                .shown
                 .iter()
-                .map(|r| &r.cells[i])
+                .map(|&r| &self.rows[r].cells[i])
                 .filter(|c| !c.text.is_empty())
                 .peekable();
             filled.peek().is_some() && filled.all(|c| matches!(c.sort, SortKey::Num(_)))
-        })
-        .collect();
-    RowCache {
-        key: cache_key,
-        titles: cols.iter().map(|c| c.title.clone()).collect(),
-        headers: cols.iter().map(|c| c.title.to_uppercase()).collect(),
-        widths: cols.iter().map(|c| c.width).collect(),
-        numeric,
-        rows,
-        total,
+        }));
+    }
+
+    fn sort(&mut self) {
+        let (col, asc) = self.key.sort;
+        if col < self.titles.len() {
+            self.rows.sort_by(|a, b| {
+                let ord = a.cells[col]
+                    .sort
+                    .compare(&b.cells[col].sort)
+                    .then_with(|| a.name.cmp(&b.name));
+                if asc { ord } else { ord.reverse() }
+            });
+        }
+    }
+}
+
+fn refresh(conn: &Connection, key: CacheKey, cache: &mut Option<RowCache>) {
+    let previous = cache.as_ref().map(|c| &c.key);
+    if previous == Some(&key) {
+        return;
+    }
+    let reset = previous
+        .is_none_or(|old| old.kind != key.kind || old.schema != key.schema || !old.revision.same_store(&key.revision));
+    let reload = reset || previous.is_some_and(|old| old.revision != key.revision || old.namespaces != key.namespaces);
+    let tick = previous.is_some_and(|old| old.tick != key.tick);
+    let metrics_changed = previous.is_some_and(|old| old.metrics != key.metrics);
+    let mut sort = reload || previous.is_some_and(|old| old.sort != key.sort);
+    let mut filter = sort || previous.is_some_and(|old| old.search != key.search);
+    if reload || tick || metrics_changed {
+        let namespaced = conn.resource(&key.kind).is_some_and(|i| i.namespaced);
+        let crd = key.schema.as_ref().and_then(|_| crd_for(conn, &key.kind));
+        let cols = columns::columns_for(&key.kind, namespaced, crd.as_deref());
+        if reset {
+            *cache = Some(RowCache::new(key.clone(), &cols));
+        }
+        let table = cache.as_mut().unwrap();
+        let changed: Vec<_> = cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| (tick && c.timed) || (metrics_changed && matches!(c.title.as_str(), "CPU" | "Memory")))
+            .collect();
+        let metrics = conn.metrics.read().unwrap();
+        let ctx = Ctx { metrics: &metrics };
+        if reload {
+            // Stores replace changed objects. Reuse the materialized cells of unchanged Arcs.
+            let mut old: HashMap<_, _> = table.rows.drain(..).map(|row| (Arc::as_ptr(&row.obj), row)).collect();
+            let items = conn.store(&key.kind).map(|s| s.list()).unwrap_or_default();
+            table.total = items.len();
+            table.rows.extend(
+                items
+                    .into_iter()
+                    .filter(|obj| {
+                        !namespaced || key.namespaces.is_empty() || key.namespaces.contains(util::namespace(obj))
+                    })
+                    .map(|obj| {
+                        old.remove(&Arc::as_ptr(&obj)).unwrap_or_else(|| Row {
+                            name: util::name(&obj).into(),
+                            namespace: util::namespace(&obj).into(),
+                            cells: cols.iter().map(|c| (c.value)(&obj, &ctx)).collect(),
+                            obj,
+                            search_text: None,
+                        })
+                    }),
+            );
+        }
+        for (i, column) in changed {
+            for row in &mut table.rows {
+                let next = (column.value)(&row.obj, &ctx);
+                if row.cells[i].text != next.text {
+                    row.search_text = None;
+                    filter |= !key.search.is_empty() || row.cells[i].text.is_empty() != next.text.is_empty();
+                }
+                sort |= i == key.sort.0 && row.cells[i].sort.compare(&next.sort) != std::cmp::Ordering::Equal;
+                row.cells[i] = next;
+            }
+        }
+    }
+    let table = cache.as_mut().unwrap();
+    table.key = key;
+    if sort {
+        table.sort();
+    }
+    if filter || sort {
+        table.filter();
     }
 }
 
@@ -155,6 +241,25 @@ fn access_message(state: &StoreState, key: &str, namespaced: bool, has_cached: b
     Some((title, message))
 }
 
+fn show_pending_list(ui: &mut egui::Ui, state: &StoreState, p: &Palette) -> bool {
+    match state {
+        StoreState::Loading => super::page_loading(ui, p),
+        StoreState::Error(err) => {
+            super::page_error(
+                ui,
+                "Couldn't load resources",
+                "Kaleido will retry automatically.",
+                err,
+                super::Icon::Layers,
+                false,
+                p,
+            );
+        }
+        StoreState::Ready | StoreState::AccessDenied { .. } => return false,
+    }
+    true
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     view: &mut ClusterView,
@@ -167,10 +272,8 @@ pub fn show(
         super::empty(ui, "Not available", &format!("This cluster does not serve {key}."), p);
         return;
     };
-    let (revision, state) = {
-        let snap = store.read();
-        (snap.revision, snap.state.clone())
-    };
+    let revision = store.version();
+    let state = store.read().state.clone();
 
     let list = view.lists.entry(key.to_string()).or_default();
     // Checked rows whose objects are gone (deleted, here or elsewhere) are let go, so the bulk
@@ -197,23 +300,18 @@ pub fn show(
     let cache_key = CacheKey {
         kind: key.to_string(),
         revision,
-        metrics: conn.metrics.read().unwrap().updated,
+        metrics: matches!(key, "Node" | "Pod").then(|| conn.metrics.read().unwrap().revision),
+        schema: if key.contains('.') && !columns::has_own_columns(key) {
+            conn.crd_index().map(|s| s.version())
+        } else {
+            None
+        },
         search: view.search.clone(),
         namespaces: view.namespaces.clone(),
         sort,
-        tick: jiff::Timestamp::now().as_second() / 5,
+        tick: util::now().as_second() / 5,
     };
-    let stale = view
-        .lists
-        .get(key)
-        .and_then(|l| l.cache.as_ref())
-        .is_none_or(|c| c.key != cache_key);
-    if stale {
-        let cache = build(conn, key, view, sort, cache_key);
-        view.lists.get_mut(key).unwrap().cache = Some(cache);
-    }
-
-    let list = view.lists.get_mut(key).unwrap();
+    refresh(conn, cache_key, &mut list.cache);
     let cache = list.cache.as_ref().unwrap();
     let hidden = list.hidden.get_or_insert_with(|| default_hidden(key));
     // Name (column 0) always shows, and stretches to fill the width the other columns leave —
@@ -224,23 +322,26 @@ pub fn show(
     // Widths the user dragged columns to, by title. They are kept with the app's other state, so
     // they survive a restart. Only a column a border was dragged across holds a width of its own;
     // the rest stretch and give way, so the table always tries to span the card again.
-    let widths_id = egui::Id::new(("kaleido-column-widths", key));
+    let widths_id = egui::Id::unique(("kaleido-column-widths", key));
     let mut user: BTreeMap<String, f32> = ui.data_mut(|d| d.get_persisted(widths_id)).unwrap_or_default();
 
-    if let Some((title, message)) = access_message(
-        &state,
-        key,
-        conn.resource(key).is_some_and(|i| i.namespaced),
-        cache.total > 0,
-    ) {
-        if cache.rows.is_empty() {
-            super::empty(ui, title, &message, p);
+    if cache.shown.is_empty() && show_pending_list(ui, &state, p) {
+        return;
+    }
+    if let StoreState::AccessDenied { detail, .. } = &state
+        && let Some((title, message)) = access_message(
+            &state,
+            key,
+            conn.resource(key).is_some_and(|i| i.namespaced),
+            cache.total > 0,
+        )
+    {
+        if cache.shown.is_empty() {
+            super::page_error(ui, title, &message, detail, super::Icon::Layers, false, p);
             return;
         }
-        if let StoreState::AccessDenied { detail, .. } = &state {
-            ui.label(RichText::new(format!("{title}: {message}")).color(p.error))
-                .on_hover_text(detail);
-        }
+        ui.label(RichText::new(format!("{title}: {message}")).color(p.error))
+            .on_hover_text(detail);
         ui.add_space(space::S);
     }
 
@@ -251,7 +352,7 @@ pub fn show(
         ui.set_min_height(size::CONTROL);
         ui.spacing_mut().item_spacing.x = space::S;
         if list.checked.is_empty() {
-            let shown = cache.rows.len();
+            let shown = cache.shown.len();
             ui.label(RichText::new(shown.to_string()).semibold().color(p.text));
             let rest = if shown == cache.total {
                 if shown == 1 {
@@ -385,7 +486,7 @@ pub fn show(
     });
     ui.add_space(space::M);
 
-    if cache.rows.is_empty() && state != StoreState::Loading {
+    if cache.shown.is_empty() && state == StoreState::Ready {
         let searching = !view.search.trim().is_empty();
         let detail = if searching {
             "Try a different search or check the selected namespaces."
@@ -397,7 +498,7 @@ pub fn show(
         } else {
             super::Icon::Layers
         };
-        super::empty_with_icon(ui, "No items", detail, icon, p);
+        super::empty_with_icon(ui, if searching { "No results" } else { "No items" }, detail, icon, p);
         return;
     }
 
@@ -407,11 +508,12 @@ pub fn show(
     let mut new_sort = None;
     // Fewer checked than shown means not all are: the common case, answered without building a
     // key per row every frame.
-    let all_checked = !cache.rows.is_empty()
-        && list.checked.len() >= cache.rows.len()
+    let all_checked = !cache.shown.is_empty()
+        && list.checked.len() >= cache.shown.len()
         && cache
-            .rows
+            .shown
             .iter()
+            .map(|&i| &cache.rows[i])
             .all(|r| list.checked.contains(&(r.namespace.clone(), r.name.clone())));
     let mut check_all = None;
     let mut hovered_row = None;
@@ -653,10 +755,10 @@ pub fn show(
                             header.col(|_| {});
                         })
                         .body(|body| {
-                            let last = cache.rows.len().saturating_sub(1);
-                            body.rows(size::TABLE_ROW, cache.rows.len(), |mut row| {
+                            let last = cache.shown.len().saturating_sub(1);
+                            body.rows(size::TABLE_ROW, cache.shown.len(), |mut row| {
                                 let index = row.index();
-                                let r = &cache.rows[index];
+                                let r = &cache.rows[cache.shown[index]];
                                 let id = (r.namespace.clone(), r.name.clone());
                                 let is_selected = selected
                                     .as_ref()
@@ -719,7 +821,7 @@ pub fn show(
                 // Only the header grabs: a press in a row is a click on the row, however close it is
                 // to a border.
                 let grab = egui::Rect::from_x_y_ranges((x - HANDLE_GRAB)..=(x + HANDLE_GRAB), band.y_range());
-                let id = ui.id().with(("column-handle", key, a));
+                let id = ui.scope_id().with(("column-handle", key, a));
                 let response = ui.interact(grab, id, egui::Sense::click_and_drag());
                 let pointer_x = ui.input(|i| i.pointer.interact_pos().map(|p| p.x));
                 let drag_id = id.with("drag");
@@ -841,8 +943,13 @@ pub fn show(
     }
     if let Some(on) = check_all {
         if on {
-            list.checked
-                .extend(cache.rows.iter().map(|r| (r.namespace.clone(), r.name.clone())));
+            list.checked.extend(
+                cache
+                    .shown
+                    .iter()
+                    .map(|&i| &cache.rows[i])
+                    .map(|r| (r.namespace.clone(), r.name.clone())),
+            );
         } else {
             list.checked.clear();
         }
@@ -1143,9 +1250,8 @@ impl ObjAction {
                     for (item, galley) in items.into_iter().zip(galleys) {
                         let (rect, response) =
                             ui.allocate_exact_size(egui::vec2(width, size::CONTROL_S), egui::Sense::click());
-                        response.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item.label.as_str())
-                        });
+                        response
+                            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, item.label.as_str()));
                         if response.hovered() {
                             ui.painter().rect_filled(rect, radius::S, p.hover());
                         }
@@ -1432,6 +1538,86 @@ fn running_containers(obj: &DynamicObject) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn search_reuses_rows_and_respects_namespace_and_metric_changes() {
+        let info = crate::k8s::conn::ResourceInfo {
+            resource: kube::api::ApiResource::erase::<k8s_openapi::api::core::v1::Pod>(&()),
+            namespaced: true,
+            verbs: vec![],
+        };
+        let pods = ["shop", "other"].map(|ns| {
+            serde_json::from_value(serde_json::json!({"metadata":{"namespace":ns,"name":format!("test-{ns}")}}))
+                .unwrap()
+        });
+        let conn = Connection::offline(
+            crate::demo::entry(),
+            "test",
+            BTreeMap::from([("Pod".into(), info)]),
+            HashMap::from([("Pod".into(), pods.into())]),
+            Default::default(),
+            egui::Context::default(),
+        )
+        .unwrap();
+        let mut cache = None;
+        let mut key = CacheKey {
+            kind: "Pod".into(),
+            revision: conn.store("Pod").unwrap().version(),
+            schema: None,
+            metrics: Some(0),
+            namespaces: BTreeSet::new(),
+            sort: (0, true),
+            tick: 0,
+            search: String::new(),
+        };
+        refresh(&conn, key.clone(), &mut cache);
+        let table = cache.as_ref().unwrap();
+        let first = &table.rows[0];
+        let name = first.name.clone();
+        let ns = first.namespace.clone();
+        let cells = first.cells.as_ptr();
+        key.search = name.to_uppercase();
+        refresh(&conn, key.clone(), &mut cache);
+        let table = cache.as_ref().unwrap();
+        assert!(table.shown.contains(&0));
+        assert_eq!(cells, table.rows[0].cells.as_ptr());
+        key.search.clear();
+        key.namespaces.insert(ns.clone());
+        key.tick += 1;
+        key.metrics = Some(1);
+        conn.metrics.write().unwrap().pods.insert(
+            (ns.clone(), name.clone()),
+            crate::k8s::conn::Usage { cpu: 777., memory: 0. },
+        );
+        refresh(&conn, key, &mut cache);
+        let table = cache.unwrap();
+        assert!(table.rows.iter().all(|r| r.namespace == ns));
+        let cpu = table.titles.iter().position(|s| s == "CPU").unwrap();
+        assert_eq!(
+            table.rows.iter().find(|r| r.name == name).unwrap().cells[cpu].text,
+            util::fmt_cpu(777.)
+        );
+    }
+
+    #[test]
+    fn initial_list_failure_explains_the_retry_instead_of_showing_empty() {
+        use egui_kittest::{Harness, kittest::Queryable as _};
+        let mut init = true;
+        let mut h = Harness::builder().build_ui(|ui| {
+            if std::mem::take(&mut init) {
+                crate::theme::install_fonts(ui.ctx());
+                return;
+            }
+            let state = StoreState::Error("connection reset".into());
+            assert!(show_pending_list(ui, &state, &crate::theme::THEMES[0].palette));
+        });
+        h.run();
+        assert!(h.query_by_label("Couldn't load resources").is_some());
+        assert!(h.query_by_label("Kaleido will retry automatically.").is_some());
+        h.get_by_label("Error details").click();
+        h.run();
+        assert!(h.query_by_label("connection reset").is_some());
+    }
 
     #[test]
     fn denied_list_and_watch_explain_access_without_claiming_empty() {

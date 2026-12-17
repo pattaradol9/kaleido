@@ -42,10 +42,10 @@ fn queue() -> &'static Mutex<Queue> {
 /// until the next mouse move. Call once, before creating the tray or the menu bar.
 pub fn wake_on_events(ctx: &eframe::egui::Context) {
     let wake = ctx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         queue().lock().unwrap().menu.push_back(event.id);
         wake.request_repaint();
-    }));
+    })));
     let wake = ctx.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         queue().lock().unwrap().tray.push_back(event);

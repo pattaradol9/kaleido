@@ -61,7 +61,7 @@ impl Default for Editor {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            id: egui::Id::new(("yaml-editor", n)),
+            id: egui::Id::unique(("yaml-editor", n)),
             fetching: None,
             open: None,
             manual: false,
@@ -297,7 +297,7 @@ fn row(ui: &mut egui::Ui, item: &Item, selected: bool, p: &Palette) -> egui::Res
         rect.right_center() - egui::vec2(8.0, 0.0),
         Align2::RIGHT_CENTER,
         &item.detail,
-        FontId::proportional(11.5),
+        FontId::proportional(super::text::S),
         p.muted,
     );
     response

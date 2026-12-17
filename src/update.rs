@@ -379,8 +379,15 @@ fn verify_checksum(archive: &Path, expected: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(archive).context("couldn't read the download")?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).context("couldn't read the download")?;
-    let actual = format!("{:x}", hasher.finalize());
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buffer).context("couldn't read the download")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected) {
         anyhow::bail!("the download doesn't match GitHub's checksum, so it was thrown away");
     }
@@ -650,7 +657,7 @@ mod install_tests {
     fn downloads_verify_the_checksum_before_saving_the_installer() {
         let dir = scratch("download-good");
         let body = b"installer";
-        let (asset, server) = download_asset(body, body.len(), format!("{:x}", Sha256::digest(body)));
+        let (asset, server) = download_asset(body, body.len(), hex::encode(Sha256::digest(body)));
         let path = fetch(&asset, &dir).unwrap();
         server.join().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), body);
@@ -692,7 +699,7 @@ mod install_tests {
         header.set_cksum();
         builder.append_data(&mut header, member, body).unwrap();
         builder.into_inner().unwrap().finish().unwrap();
-        format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+        hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
     }
 
     fn elf() -> Vec<u8> {

@@ -153,9 +153,9 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, items: &[Item], p: &P
             spread: 0,
             color: egui::Color32::from_black_alpha(90),
         });
-    let area = egui::Modal::default_area(egui::Id::new("command-palette"))
+    let area = egui::Modal::default_area(egui::Id::unique("command-palette"))
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0));
-    let modal = egui::Modal::new(egui::Id::new("command-palette"))
+    let modal = egui::Modal::new(egui::Id::unique("command-palette"))
         .area(area)
         .frame(frame)
         .show(ctx, |ui| {

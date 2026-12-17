@@ -209,7 +209,7 @@ pub(super) fn drawer(ui: &mut egui::Ui, state: &mut SecurityState, report: &Scan
         .ctx()
         .data(|d| d.get_temp::<egui::Rect>(crate::ui::details::page_area_id()))
         .unwrap_or(ui.max_rect());
-    crate::ui::details::shell(ui.ctx(), area, egui::Id::new("security-cis-check"), p, |ui| {
+    crate::ui::details::shell(ui.ctx(), area, egui::Id::unique("security-cis-check"), p, |ui| {
         egui::Frame::new().inner_margin(margin(space::M)).show(ui, |ui| {
             detail(ui, check, &mut close, p);
         });

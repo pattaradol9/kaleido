@@ -70,7 +70,7 @@ pub const THEMES: &[Theme] = &[
             card: c(0x18191f),
             border: c(0x26282f),
             text: c(0xeceef3),
-            muted: c(0x8b8f9b),
+            muted: c(0xa2a7b4),
             accent: c(0x7178f8),
             on_accent: WHITE,
             ok: c(0x34d399),
@@ -869,7 +869,7 @@ pub fn apply(ctx: &egui::Context, theme: &Theme) {
     visuals.extreme_bg_color = if theme.dark { p.terminal_bg } else { p.card };
     visuals.text_edit_bg_color = Some(p.field());
     visuals.faint_bg_color = p.tint(p.text, p.bg, 0.025);
-    visuals.code_bg_color = p.card;
+    visuals.code.bg_color = p.card;
     visuals.override_text_color = Some(p.text);
     visuals.hyperlink_color = p.accent;
     visuals.selection.bg_fill = p.tint(p.accent, p.bg, 0.3);
@@ -1040,7 +1040,33 @@ pub fn terminal_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, terminal_family())
 }
 
-fn with_terminal_family(fonts: &mut egui::FontDefinitions) {
+/// Keep installed fallbacks ahead of bundled ones. Inter covers arrows and
+/// checkmarks missing from Open Sans and egui's icon font. The terminal
+/// inherits these fallbacks from the monospace chain.
+fn finish_font_families(fonts: &mut egui::FontDefinitions) {
+    for (name, bytes) in [
+        ("inter-symbols", INTER),
+        (
+            "thai",
+            include_bytes!("../assets/fonts/NotoSansThai-Regular.ttf").as_slice(),
+        ),
+    ] {
+        if fonts.font_data.contains_key(name) {
+            continue;
+        }
+        fonts
+            .font_data
+            .insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+            medium(),
+            semibold(),
+        ] {
+            fonts.families.entry(family).or_default().push(name.into());
+        }
+    }
+
     fonts.font_data.insert(
         "roboto-mono".into(),
         std::sync::Arc::new(egui::FontData::from_static(ROBOTO_MONO)),
@@ -1125,7 +1151,7 @@ fn font_definitions() -> egui::FontDefinitions {
 /// every machine: for the demo and UI tests.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = font_definitions();
-    with_terminal_family(&mut fonts);
+    finish_font_families(&mut fonts);
     ctx.set_fonts(fonts);
 }
 
@@ -1286,7 +1312,7 @@ fn fonts_with_system_fallbacks() -> egui::FontDefinitions {
             fonts.families.entry(family).or_default().push(name.into());
         }
     }
-    with_terminal_family(&mut fonts);
+    finish_font_families(&mut fonts);
     fonts
 }
 

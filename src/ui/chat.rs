@@ -2530,7 +2530,7 @@ pub fn page(
     let inset = ((own.width() - card_width) / 2.0).max(0.0);
     let mut clicked: Vec<(Choice, ToolCall)> = Vec::new();
     let mut asked: Vec<TranscriptAction> = Vec::new();
-    let transcript_id = egui::Id::new(("ai-chat-transcript", view.entry.id.as_str()));
+    let transcript_id = egui::Id::unique(("ai-chat-transcript", view.entry.id.as_str()));
     // The scrollbar reaches into the panel's right margin so it sits space::S short of the window
     // edge, while the content is pushed back by the same amount and keeps the inset width — the
     // same mechanics as [`super::scroll_within`], with the wider gap the chat wants. The page
@@ -2813,7 +2813,7 @@ pub fn page(
                     view.chat.input = crate::thai::ThaiBuffer::new(view.chat.messages[user_index].text.clone());
                     view.chat.messages.truncate(user_index);
                     view.chat.dirty = true;
-                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::unique((INPUT_ID, view.entry.id.as_str()))));
                 }
             }
         }
@@ -2844,7 +2844,7 @@ pub fn page(
     );
     let page = ui;
     let ui = &mut column_ui;
-    let input_id = egui::Id::new((INPUT_ID, view.entry.id.as_str()));
+    let input_id = egui::Id::unique((INPUT_ID, view.entry.id.as_str()));
     let running = busy(&view.chat);
     let pending = view.chat.messages.iter().any(|msg| msg.pending);
     // Enter sends unless Shift is held, which keeps a newline. The edit consumes the event and
@@ -2951,7 +2951,7 @@ pub fn page(
             // The text field, two rows tall until it grows to about eight rows, then it scrolls.
             let row = ui.text_style_height(&egui::TextStyle::Body);
             let edit = egui::ScrollArea::vertical()
-                .id_salt(egui::Id::new(("ai-chat-edit-scroll", view.entry.id.as_str())))
+                .id_salt(egui::Id::unique(("ai-chat-edit-scroll", view.entry.id.as_str())))
                 .max_height(row * 8.0)
                 .show(ui, |ui| {
                     ui.add(
@@ -3112,7 +3112,7 @@ fn setup_button(ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<Action>) {
 fn send_button(ui: &mut egui::Ui, p: &Palette, enabled: bool) -> egui::Response {
     let side = size::CONTROL;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Send"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Send"));
     let fill = if enabled {
         p.solid(p.accent, p.on_accent)
     } else {
@@ -3283,7 +3283,7 @@ fn history_button(ui: &mut egui::Ui, view: &mut ClusterView, p: &Palette) {
             let delete_rect = egui::Rect::from_center_size(delete_center, egui::vec2(DELETE_HIT, DELETE_HIT));
             let delete_response = ui.interact(
                 delete_rect,
-                egui::Id::new(("history-delete", &cluster_id, entry.id.as_str())),
+                egui::Id::unique(("history-delete", &cluster_id, entry.id.as_str())),
                 egui::Sense::click(),
             );
             let delete_color = if delete_response.hovered() { p.error } else { p.muted };
@@ -3425,7 +3425,7 @@ fn popover_header(ui: &mut egui::Ui, provider: Provider, p: &Palette) -> bool {
         12.0,
         p.muted,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, provider.name()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, provider.name()));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
@@ -3486,7 +3486,7 @@ fn popover_row(ui: &mut egui::Ui, model: &str, vision: bool, chosen: bool, p: &P
             p.muted,
         );
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, chosen, model));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, model));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
@@ -3579,7 +3579,7 @@ fn mode_switch(ui: &mut egui::Ui, top: f32, mode: ChatMode, p: &Palette, actions
                     color,
                 );
                 response.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, candidate.label())
+                    egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, candidate.label())
                 });
                 let response = response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -4172,7 +4172,7 @@ fn suggestion_row(ui: &mut egui::Ui, row: &[(super::Icon, &str, &str)], p: &Pale
         for ((icon, title, prompt), width) in row.iter().zip(widths) {
             if suggestion_pill(ui, *icon, title, width, p).clicked() {
                 view.chat.input = crate::thai::ThaiBuffer::new(*prompt);
-                ui.memory_mut(|mem| mem.request_focus(egui::Id::new((INPUT_ID, view.entry.id.as_str()))));
+                ui.memory_mut(|mem| mem.request_focus(egui::Id::unique((INPUT_ID, view.entry.id.as_str()))));
             }
         }
     });
@@ -4307,7 +4307,7 @@ fn markdown_theme(ui: &mut egui::Ui, p: &Palette) {
     // height, so it can never be as soft as CSS's rounded span; keeping the tint low is what stops
     // a sentence of identifiers from reading as a row of filled blocks. Monospace plus the size
     // step already says "code", so the fill only needs to hint at the tag.
-    style.visuals.code_bg_color = p.tint(p.text, p.panel, 0.05);
+    style.visuals.code.bg_color = p.tint(p.text, p.panel, 0.05);
     style.visuals.extreme_bg_color = p.tint(p.text, p.bg, 0.10);
     // Links and block quotes: links take the accent and egui underlines them; quotes fall back to
     // the muted color.
@@ -5021,7 +5021,7 @@ fn render_message(ui: &mut egui::Ui, index: usize, message: &ChatMessage, render
             );
             let row = ui.interact(
                 band,
-                egui::Id::new(("ai-chat-tool-row", &call.id)),
+                egui::Id::unique(("ai-chat-tool-row", &call.id)),
                 egui::Sense::click(),
             );
             // Only a row that opens a result card is a link; a call with no body stays a plain
@@ -5368,7 +5368,7 @@ fn reasoning_block(ui: &mut egui::Ui, reasoning: &str, key: u64, expanded: &mut 
         let left = ui.cursor().left();
         let top = ui.cursor().top();
         egui::ScrollArea::vertical()
-            .id_salt(egui::Id::new(("ai-chat-reasoning", key)))
+            .id_salt(egui::Id::unique(("ai-chat-reasoning", key)))
             .max_height(180.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -5425,7 +5425,7 @@ fn approval_card(
                 ARGS_PREVIEW_CAP,
             );
             egui::ScrollArea::vertical()
-                .id_salt(egui::Id::new(("ai-chat-args", &call.id)))
+                .id_salt(egui::Id::unique(("ai-chat-args", &call.id)))
                 .max_height(96.0)
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(preview).monospace().size(TEXT_SM).color(p.muted)).wrap());
@@ -5592,7 +5592,7 @@ fn result_card(ui: &mut egui::Ui, message: &ChatMessage, call: &ToolCall, p: &Pa
             // shrink horizontally, so it fills the card instead of hugging a short line: a shrunk
             // area puts its scroll bar somewhere in the middle of the card rather than at its edge.
             egui::ScrollArea::vertical()
-                .id_salt(egui::Id::new(("ai-chat-result", &call.id)))
+                .id_salt(egui::Id::unique(("ai-chat-result", &call.id)))
                 .auto_shrink([false, true])
                 .max_height(RESULT_BODY_MAX)
                 .show(ui, |ui| {
@@ -5665,7 +5665,7 @@ fn code_card(ui: &mut egui::Ui, block: &CodeBlock, p: &Palette) {
                 });
             });
             egui::ScrollArea::vertical()
-                .id_salt(egui::Id::new(("ai-chat-code", text_key(&block.code))))
+                .id_salt(egui::Id::unique(("ai-chat-code", text_key(&block.code))))
                 .auto_shrink([false, true])
                 .max_height(RESULT_BODY_MAX)
                 .show(ui, |ui| {

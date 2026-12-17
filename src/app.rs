@@ -328,6 +328,7 @@ pub struct ClusterView {
     pub network: ui::network::NetworkState,
     /// The cluster overview's figures, rebuilt only when the cluster's data changes.
     pub overview: Option<ui::overview::Summary>,
+    pub(crate) workloads: ui::overview::WorkloadCache,
     /// The Create menu's smart form, kept while closed so reopening it resumes the draft.
     pub smart_form: Option<ui::create::SmartForm>,
     /// The Create menu's app wizard, kept while closed like the smart form.
@@ -366,6 +367,7 @@ impl ClusterView {
             istio_dashboard: Default::default(),
             network: Default::default(),
             overview: None,
+            workloads: Default::default(),
             smart_form: None,
             wizard: None,
             chat,
@@ -386,6 +388,9 @@ impl ClusterView {
             self.details_view = view;
         }
         let previous = std::mem::replace(&mut self.page, page);
+        if self.page != Page::WorkloadsOverview {
+            self.workloads = Default::default();
+        }
         self.drop_left_row_caches();
         previous
     }
@@ -1830,7 +1835,9 @@ impl App {
     fn poll_background(&mut self, ctx: &egui::Context) {
         let mut istio_actions = Vec::new();
         let mut connected = Vec::new();
-        for view in self.clusters.values_mut() {
+        for (id, view) in &mut self.clusters {
+            view.dock
+                .release_hidden_logs(matches!(&self.screen,Screen::Cluster(active) if active==id));
             view.istio.poll_background(&view.entry.id, &mut istio_actions);
             if let ConnState::Connecting(task) = &view.state
                 && let Some(result) = task.take()
@@ -2034,7 +2041,7 @@ impl App {
         let mut close = false;
         let mut mcp_approved = false;
         let p = self.palette;
-        let modal = egui::Modal::new(egui::Id::new("dialog"))
+        let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(ui::dialog_frame(&p))
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .show(ctx, |ui| {
@@ -2807,7 +2814,7 @@ impl App {
             return;
         }
         let p = self.palette;
-        egui::Area::new(egui::Id::new("toasts"))
+        egui::Area::new(egui::Id::unique("toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -36.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {

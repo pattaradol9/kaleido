@@ -98,14 +98,39 @@ impl Helm {
     }
 
     pub async fn releases(self) -> Result<Vec<Release>> {
-        // Helm 3 needs `--all` to include failed and pending releases; Helm 4 lists every status
-        // by default and rejects the flag.
-        let text = match self
-            .run(&["list", "--all-namespaces", "--all", "--output", "json"])
-            .await
-        {
+        self.list_releases(None).await
+    }
+
+    /// An empty selection means all namespaces. A scoped request must never fall
+    /// back to reading Secrets across the cluster, even when one namespace fails.
+    pub async fn releases_in(self, namespaces: std::collections::BTreeSet<String>) -> Result<Vec<Release>> {
+        if namespaces.is_empty() {
+            return self.releases().await;
+        }
+        let mut releases = Vec::new();
+        for namespace in namespaces {
+            let rows = self
+                .list_releases(Some(&namespace))
+                .await
+                .with_context(|| format!("listing Helm releases in namespace {namespace}"))?;
+            releases.extend(rows);
+        }
+        releases.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(releases)
+    }
+
+    async fn list_releases(&self, namespace: Option<&str>) -> Result<Vec<Release>> {
+        let mut args = vec!["list"];
+        match namespace {
+            Some(ns) => args.extend(["--namespace", positional(ns, "namespace")?]),
+            None => args.push("--all-namespaces"),
+        }
+        // Helm 3 needs --all for failed and pending releases. Helm 4 rejects it.
+        args.extend(["--output", "json", "--all"]);
+        let text = match self.run(&args).await {
             Err(err) if err.to_string().contains("unknown flag: --all") => {
-                self.run(&["list", "--all-namespaces", "--output", "json"]).await?
+                args.pop();
+                self.run(&args).await?
             }
             other => other?,
         };
@@ -537,6 +562,43 @@ mod tests {
         );
         assert_eq!(split_chart("my-2fa-1.0.0"), ("my-2fa".into(), "1.0.0".into()));
         assert_eq!(split_chart("legacy-1.2"), ("legacy".into(), "1.2".into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helm_four_retry_keeps_the_namespace_scope() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("helm");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+echo "$*" >> "$0.log"
+case " $* " in
+    *" --all "*) echo "unknown flag: --all" >&2; exit 1 ;;
+esac
+printf '[{"name":"test","namespace":"%s"}]' "$3"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let helm = super::Helm {
+            binary: binary.to_string_lossy().into(),
+            entry: None,
+        };
+        let rows = helm
+            .clone()
+            .releases_in(["alpha".into(), "beta".into()].into())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.namespace.as_str()).collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+        let calls = || std::fs::read_to_string(binary.with_extension("log")).unwrap();
+        assert!(!calls().contains("--all-namespaces"));
+        helm.releases_in(Default::default()).await.unwrap();
+        assert!(calls().contains("--all-namespaces"));
     }
 
     #[cfg(unix)]

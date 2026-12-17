@@ -902,6 +902,10 @@ pub(crate) fn event_time(event: &Value) -> &str {
         .unwrap_or_default()
 }
 
+pub(crate) fn event_sort_key(event: &Value) -> std::cmp::Reverse<Option<jiff::Timestamp>> {
+    crate::k8s::util::newest_first(event_time(event))
+}
+
 /// A serialized result that would flood the model's context is replaced by a bounded preview.
 fn bound(value: Value) -> Value {
     let body = value.to_string();
@@ -1029,7 +1033,7 @@ async fn execute_inner(conn: &Arc<Connection>, opts: &ToolOptions, name: &str, a
                 .iter()
                 .filter_map(|object| serde_json::to_value(object).ok())
                 .collect();
-            events.sort_by_key(|event| std::cmp::Reverse(event_time(event).to_string()));
+            events.sort_by_cached_key(event_sort_key);
             const EVENT_CAP: usize = 50;
             let truncated = events.len() > EVENT_CAP;
             events.truncate(EVENT_CAP);
@@ -2055,10 +2059,33 @@ mod tests {
         assert_eq!(event_time(&old), "2026-11-14T08:00:00Z");
         assert_eq!(event_time(&scheduled), "2026-11-14T09:30:00.000000Z");
         assert_eq!(event_time(&bare), "2026-11-14T09:00:00Z");
-        let mut events = [old, bare, scheduled];
-        events.sort_by_key(|event| std::cmp::Reverse(event_time(event).to_string()));
-        assert_eq!(events[0]["eventTime"], "2026-11-14T09:30:00.000000Z");
-        assert_eq!(events[2]["lastTimestamp"], "2026-11-14T08:00:00Z");
+        let later = json!({"eventTime": "2026-11-14T09:30:00.500000Z"});
+        let same = json!({"lastTimestamp": "2026-11-14T10:30:00+01:00"});
+        let whole = json!({"lastTimestamp": "2026-11-14T09:30:00Z"});
+        let mut events = [
+            json!({}),
+            old,
+            bare,
+            scheduled,
+            same,
+            whole,
+            later,
+            json!({"eventTime": "invalid"}),
+        ];
+        events.sort_by_cached_key(event_sort_key);
+        assert_eq!(
+            events.each_ref().map(event_time),
+            [
+                "2026-11-14T09:30:00.500000Z",
+                "2026-11-14T09:30:00.000000Z",
+                "2026-11-14T10:30:00+01:00",
+                "2026-11-14T09:30:00Z",
+                "2026-11-14T09:00:00Z",
+                "2026-11-14T08:00:00Z",
+                "",
+                "invalid",
+            ]
+        );
     }
 
     #[test]

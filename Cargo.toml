@@ -1,6 +1,6 @@
 [package]
 name = "kaleido"
-version = "0.0.1-beta.5"
+version = "0.0.1-beta.6"
 edition = "2024"
 description = "A desktop Kubernetes IDE"
 license = "Apache-2.0"
@@ -22,19 +22,20 @@ egui_commonmark_backend = { path = "vendor/cm-backend" }
 kaleido-observe-proto = { path = "crates/proto" }
 anyhow = "1.0.104"
 axum = "0.8"
-rand = "0.9"
+rand = "0.10"
 tokio-util = "0.7"
 base64 = "0.23.1"
 dirs = "7.0.0"
-eframe = { version = "0.36", features = ["persistence"] }
+eframe = { version = "0.38", features = ["persistence"] }
 # `better_syntax_highlighting` pulls syntect (fancy-regex build) for chat code blocks.
-egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
-egui_extras = { version = "0.36", features = ["svg", "syntect"] }
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
+egui_extras = { version = "0.38", features = ["svg", "syntect"] }
 futures = "0.3.34"
 fs2 = "0.4"
-jiff = "0.2.38"
-k8s-openapi = { version = "0.28", features = ["latest"] }
-kube = { version = "4.2", features = ["runtime", "client", "ws"] }
+jiff = "1.1"
+k8s-openapi = { version = "0.29", features = ["latest"] }
+# Match ureq's TLS provider so rustls can select one automatically.
+kube = { version = "5.3", default-features = false, features = ["runtime", "rustls-tls", "aws-lc-rs", "ws"] }
 open = "5.4.4"
 portable-pty = "0.9.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -43,14 +44,15 @@ serde_yaml_ng = "0.10.0"
 tokio = { version = "1.53.3", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tray-icon = "0.26"
-rfd = "0.17"
+tray-icon = "0.28"
+rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Clipboard images for the chat composer: egui has no clipboard-image read API.
 arboard = "3"
-vt100 = "0.16.2"
+vt100 = "0.18"
 semver = "1.0.28"
-sha2 = "0.10"
+hex = "0.4"
+sha2 = "0.11"
 tar = "0.4"
 regex = "1"
 tree-sitter = "0.27"
@@ -61,16 +63,16 @@ rmcp = { version = "3.9.0", features = ["transport-io", "transport-streamable-ht
 flate2 = "1.1.10"
 ureq = { version = "3.4.2", features = ["json"] }
 # Unpacking the k6 releases Kaleido installs; their macOS and Windows archives are zip.
-zip = { version = "3", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 http = "1.5.0"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
+keyring = "4.2"
 toml_edit = "0.25"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 # The font parser egui itself uses (through epaint), to check a system font before handing it over.
-skrifa = "0.44"
+skrifa = "0.50"
 # glibc malloc keeps freed heap pages, so the RSS sits at the high-water mark after a peak;
 # mimalloc returns them to the OS, which the watch object churn and markdown caches need.
 mimalloc = "0.1"
@@ -80,7 +82,7 @@ mimalloc = "0.1"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+gtk = "0.19"
 
 # Dock-icon clicks come back to the app as NSApplication activation; winit does not report them.
 # The window controls are moved onto the app's own titlebar, which needs the views and buttons too.
@@ -106,7 +108,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSN
 [dev-dependencies]
 tempfile = "3"
 kaleido-observe-proto = { path = "crates/proto" }
-egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot", "eframe"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
