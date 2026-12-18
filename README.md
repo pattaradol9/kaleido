@@ -1,8 +1,17 @@
 # Kaleido
 
-A desktop Kubernetes IDE written in Rust (egui + kube-rs), rebuilt from the workflow of Lens Desktop.
-It is a functional reimplementation: Lens' shipped app was analysed with REA to map its features, and
-everything here is new Rust code. No Lens source code, assets or branding are reused.
+Kaleido is a desktop Kubernetes IDE built with Rust, egui and kube-rs. Monitor cluster health,
+inspect pods and trace requests between services in one workspace.
+
+[Install](#install) · [Explore features](#features) · [Build from source](#build-and-run)
+
+[![Cluster overview with CPU and memory trends, node utilization and busy pods](docs/screenshots/cluster-overview.png)](docs/screenshots/cluster-overview.png)
+
+| Pod details | Traffic capture |
+| :---: | :---: |
+| [![A running pod with container status, restart count and resource usage](docs/screenshots/pod-details.png)](docs/screenshots/pod-details.png) | [![Captured traffic with a selected HTTP request and its headers](docs/screenshots/traffic-capture.png)](docs/screenshots/traffic-capture.png) |
+
+*Screenshots use sample cluster data. Click any image to view it at full size.*
 
 ## Features
 
@@ -251,6 +260,11 @@ executables. A new style also needs an entry in `src/app_icon.rs`.
   or a software Vulkan driver such as Mesa's lavapipe. The screenshots are recorded on macOS, whose
   titlebar differs from the other platforms', so elsewhere the image comparisons report differences
   (the clicks, typing and other checks still hold); CI leaves the UI tests out for that reason.
+
+## Project background
+
+Kaleido reimplements the workflow of Lens Desktop. The shipped Lens app was analysed with REA
+to map its features. Kaleido uses new Rust code and reuses no Lens source code, assets or branding.
 
 ## License
 
