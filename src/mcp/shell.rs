@@ -181,6 +181,30 @@ mod tests {
     }
 
     #[test]
+    fn escapes_inside_double_quotes_stay_literal() {
+        // sh reads `\"`, `\\`, `\$` and `` \` `` as literal characters inside double quotes.
+        assert_eq!(words(r#"echo "a\"b""#), vec![vec!["echo", r#"a"b"#]]);
+        assert_eq!(words(r#"echo "a\\b""#), vec![vec!["echo", r"a\b"]]);
+        assert_eq!(words(r#"echo "\$HOME""#), vec![vec!["echo", "$HOME"]]);
+        assert_eq!(words(r#"echo "\`x\`""#), vec![vec!["echo", "`x`"]]);
+        // A backslash before any other character is kept as typed.
+        assert_eq!(words(r#"echo "a\nb""#), vec![vec!["echo", r"a\nb"]]);
+        assert!(segments(r#"echo "$HOME""#).is_err());
+        assert!(segments(r#"echo "`id`""#).is_err());
+        assert!(segments("echo \"\u{1}\"").is_err());
+    }
+
+    #[test]
+    fn control_characters_are_rejected_before_parsing() {
+        assert!(segments("echo a\nrm b").is_err());
+        assert!(segments("echo a\rb").is_err());
+        assert!(segments("echo\x7f").is_err());
+        // Tabs are ordinary separators, and text above ASCII is allowed.
+        assert_eq!(words("echo\ta"), vec![vec!["echo", "a"]]);
+        assert_eq!(words("echo café"), vec![vec!["echo", "café"]]);
+    }
+
+    #[test]
     fn plain_words_and_pipes_split_into_segments() {
         assert_eq!(words("kubectl get pods"), vec![vec!["kubectl", "get", "pods"]]);
         assert_eq!(

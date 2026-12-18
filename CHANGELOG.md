@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.1-beta.7 — 2026-12-19
+
+### Added
+- Istio install: choose an install profile and the ingress gateway's Service type (LoadBalancer, ClusterIP or NodePort). The wizard warns before a change that can interrupt traffic or replace the external IP.
+- Network: an agent can be upgraded to a newer image from the Network page.
+- Packet recordings report how many packets were missed before filtering when the capture fell behind.
+
+### Fixed
+- A packet capture with an address that isn't valid no longer captures all traffic. The request is refused with an error.
+- Local shell commands from MCP clients are checked the same way `sh` reads escaped `$` and backticks inside double quotes.
+
+### Security
+- Installing an update on Linux checks the exact copy that is written into a system folder. Before, the same user could replace the file between the check and the install.
+- On macOS, removing a file with administrator rights no longer builds the AppleScript from the file path.
+- The local MCP server compares its access token in constant time.
+
 ## 0.0.1-beta.6 — 2026-12-18
 
 ### Added

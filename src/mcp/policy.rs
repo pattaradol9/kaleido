@@ -231,4 +231,31 @@ mod tests {
                 .contains_key("shell_allowlist")
         );
     }
+
+    #[test]
+    fn loading_fails_closed_on_every_bad_file() {
+        let dir = std::env::temp_dir().join(format!("kaleido-policy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // No file yet: the safe default, which allows nothing.
+        let missing = dir.join("missing.json");
+        assert!(
+            !Policy::load_from(&missing)
+                .unwrap()
+                .permits_shell("kaleido_run_shell", &[vec!["ls".into()]])
+        );
+        // A file that can't be read at all is an error, not a silent default.
+        assert!(Policy::load_from(&dir).is_err());
+        // A future policy version is refused rather than half understood.
+        let future = dir.join("future.json");
+        let mut value = serde_json::to_value(Policy::default()).unwrap();
+        value["version"] = 2.into();
+        std::fs::write(&future, value.to_string()).unwrap();
+        assert!(
+            Policy::load_from(&future)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

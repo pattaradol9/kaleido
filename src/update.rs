@@ -343,16 +343,21 @@ fn is_writable(dir: &Path) -> bool {
 /// shows the system's password dialog. The archive is checked first; the script run as root is
 /// fixed, and the paths are passed as arguments rather than spliced into it.
 fn install_as_root(archive: &Path, expected: &str, cache: &Path, exe: &Path) -> Result<PathBuf> {
-    verify_checksum(archive, expected)?;
+    use sha2::{Digest, Sha256};
+    let binary = kaleido_from_archive(&read_verified_archive(archive, expected)?, MAX_BINARY)?;
+    // The root step can't trust this file: the same user can rewrite it until root reads it. So
+    // the binary's own hash goes with it, and root checks the copy it made before moving it in.
     let staged = cache.join("kaleido-new");
-    extract_binary(archive, &staged)?;
+    write_executable(&staged, &binary)?;
+    let binary_sha256 = hex::encode(Sha256::digest(&binary));
     let status = std::process::Command::new("pkexec")
         .arg("sh")
         .arg("-c")
-        .arg(r#"install -m 0755 "$1" "$2.new" && mv -f "$2.new" "$2""#)
+        .arg(ROOT_INSTALL)
         .arg("kaleido-update")
         .arg(&staged)
         .arg(exe)
+        .arg(&binary_sha256)
         .status();
     let _ = std::fs::remove_file(&staged);
     let status = status.context("couldn't ask for permission to update Kaleido (is pkexec installed?)")?;
@@ -361,6 +366,9 @@ fn install_as_root(archive: &Path, expected: &str, cache: &Path, exe: &Path) -> 
         // pkexec exits with 126 when the password dialog is dismissed or refused.
         Some(126) => anyhow::bail!("The update was cancelled, so Kaleido is unchanged."),
         Some(127) => anyhow::bail!("Couldn't get permission to update Kaleido. Download it instead."),
+        Some(ROOT_MISMATCH) => {
+            anyhow::bail!("The new Kaleido changed while it was being installed, so Kaleido is unchanged.")
+        }
         _ => anyhow::bail!(
             "Couldn't put the new Kaleido in {}. Download it instead.",
             exe.display()
@@ -368,11 +376,82 @@ fn install_as_root(archive: &Path, expected: &str, cache: &Path, exe: &Path) -> 
     }
 }
 
-fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
-    verify_checksum(archive, expected)?;
+/// Run as root with `$1` the staged file, `$2` the installed path and `$3` the binary's SHA-256.
+/// It copies the file into the target's folder, hashes that copy, and moves it in only on a match.
+const ROOT_INSTALL: &str = r#"set -eu
+install -m 0755 "$1" "$2.new"
+got=$(sha256sum "$2.new" | cut -d' ' -f1)
+if [ "$got" != "$3" ]; then rm -f "$2.new"; exit 3; fi
+mv -f "$2.new" "$2""#;
 
-    // Take the `kaleido` binary out of the tarball into a file next to the running one.
-    unpack_and_replace(archive, dir, exe)
+/// The exit status `ROOT_INSTALL` uses when the copy doesn't match.
+const ROOT_MISMATCH: i32 = 3;
+
+fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
+    let binary = kaleido_from_archive(&read_verified_archive(archive, expected)?, MAX_BINARY)?;
+    // Next to the running one, so the rename stays on one filesystem.
+    let staged = dir.join(".kaleido-update");
+    write_executable(&staged, &binary)?;
+    std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
+    Ok(exe.to_path_buf())
+}
+
+/// Reads the whole archive once and checks those exact bytes. Callers unpack these bytes, never
+/// the file again, so nothing can swap the download between the check and the unpack.
+fn read_verified_archive(archive: &Path, expected: &str) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(archive).context("couldn't read the download")?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        anyhow::bail!("the download doesn't match GitHub's checksum, so it was thrown away");
+    }
+    Ok(bytes)
+}
+
+/// Largest `kaleido` binary accepted from an archive. A bigger one is a bomb, not a release.
+const MAX_BINARY: u64 = 512 * 1024 * 1024;
+
+/// The `kaleido` binary inside a verified tarball, checked to be a Linux program.
+fn kaleido_from_archive(archive: &[u8], max: u64) -> Result<Vec<u8>> {
+    let mut tarball = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in tarball.entries().context("the download isn't a tarball")? {
+        let mut entry = entry.context("the download isn't a tarball")?;
+        let is_binary = entry.header().entry_type().is_file()
+            && entry
+                .path()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n == "kaleido"))
+                .unwrap_or(false);
+        if is_binary {
+            let mut binary = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, max + 1), &mut binary)
+                .context("couldn't unpack the new Kaleido")?;
+            anyhow::ensure!(
+                binary.len() as u64 <= max,
+                "the kaleido binary in the download is too large"
+            );
+            if !binary.starts_with(b"\x7fELF") {
+                anyhow::bail!("the file in the download isn't a Linux program");
+            }
+            return Ok(binary);
+        }
+    }
+    anyhow::bail!("the download has no kaleido binary in it");
+}
+
+/// Writes `bytes` to `path` and makes the file runnable. Only Linux gets here (see `install_now`).
+fn write_executable(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut out = std::fs::File::create(path).context("couldn't write the new Kaleido")?;
+    std::io::Write::write_all(&mut out, bytes).context("couldn't unpack the new Kaleido")?;
+    out.sync_all().context("couldn't finish writing the new Kaleido")?;
+    drop(out);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .context("couldn't make the new Kaleido runnable")?;
+    }
+    Ok(())
 }
 
 fn verify_checksum(archive: &Path, expected: &str) -> Result<()> {
@@ -390,55 +469,6 @@ fn verify_checksum(archive: &Path, expected: &str) -> Result<()> {
     let actual = hex::encode(hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected) {
         anyhow::bail!("the download doesn't match GitHub's checksum, so it was thrown away");
-    }
-    Ok(())
-}
-
-fn unpack_and_replace(archive: &Path, dir: &Path, exe: &Path) -> Result<PathBuf> {
-    let staged = dir.join(".kaleido-update");
-    extract_binary(archive, &staged)?;
-    std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
-    Ok(exe.to_path_buf())
-}
-
-/// Writes the `kaleido` binary from `archive` to `staged`, checked to be a Linux program and made
-/// runnable.
-fn extract_binary(archive: &Path, staged: &Path) -> Result<()> {
-    let mut found = false;
-    let file = std::fs::File::open(archive).context("couldn't read the download")?;
-    let mut tarball = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    for entry in tarball.entries().context("the download isn't a tarball")? {
-        let mut entry = entry.context("the download isn't a tarball")?;
-        let is_binary = entry.header().entry_type().is_file()
-            && entry
-                .path()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n == "kaleido"))
-                .unwrap_or(false);
-        if is_binary {
-            let mut out = std::fs::File::create(staged).context("couldn't write the new Kaleido")?;
-            std::io::copy(&mut entry, &mut out).context("couldn't unpack the new Kaleido")?;
-            out.sync_all().context("couldn't finish writing the new Kaleido")?;
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        let _ = std::fs::remove_file(staged);
-        anyhow::bail!("the download has no kaleido binary in it");
-    }
-    let mut magic = [0u8; 4];
-    std::io::Read::read_exact(&mut std::fs::File::open(staged)?, &mut magic).ok();
-    if magic != *b"\x7fELF" {
-        let _ = std::fs::remove_file(staged);
-        anyhow::bail!("the file in the download isn't a Linux program");
-    }
-    // Only Linux gets here (see `install_now`); the other platforms don't have Unix permissions.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
-            .context("couldn't make the new Kaleido runnable")?;
     }
     Ok(())
 }
@@ -708,6 +738,36 @@ mod install_tests {
         bytes
     }
 
+    /// Runs the root step's script exactly as pkexec would, minus the password dialog.
+    fn run_root_install(staged: &Path, exe: &Path, sha256: &str) -> std::process::ExitStatus {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(ROOT_INSTALL)
+            .arg("kaleido-update")
+            .arg(staged)
+            .arg(exe)
+            .arg(sha256)
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_root_step_only_installs_the_copy_it_was_given() {
+        let dir = scratch("root-install");
+        let staged = dir.join("staged");
+        let exe = dir.join("kaleido");
+        std::fs::write(&exe, b"old").unwrap();
+        std::fs::write(&staged, b"new-binary").unwrap();
+        // A file swapped after it was hashed must never reach the install path.
+        let expected = hex::encode(Sha256::digest(b"the-binary-we-checked"));
+        assert_eq!(run_root_install(&staged, &exe, &expected).code(), Some(ROOT_MISMATCH));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        assert!(!dir.join("kaleido.new").exists());
+        let expected = hex::encode(Sha256::digest(b"new-binary"));
+        assert!(run_root_install(&staged, &exe, &expected).success());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
+    }
+
     #[test]
     fn a_checked_tarball_replaces_the_binary() {
         let dir = scratch("replace");
@@ -746,6 +806,26 @@ mod install_tests {
         let sum = tarball(&archive, "README", b"hello");
         assert!(verify_and_replace(&archive, &sum, &dir, &exe).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_and_oversized_downloads_are_refused_before_anything_is_written() {
+        let dir = scratch("refuse");
+        assert!(read_verified_archive(&dir.join("missing.tar.gz"), &"0".repeat(64)).is_err());
+        // Not a tarball at all.
+        assert!(kaleido_from_archive(b"plain text", MAX_BINARY).is_err());
+        // A binary over the cap is refused, not truncated and installed.
+        let archive = dir.join("a.tar.gz");
+        let sum = tarball(&archive, "kaleido", &elf());
+        let bytes = read_verified_archive(&archive, &sum).unwrap();
+        assert!(
+            kaleido_from_archive(&bytes, 8)
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        assert_eq!(kaleido_from_archive(&bytes, MAX_BINARY).unwrap(), elf());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

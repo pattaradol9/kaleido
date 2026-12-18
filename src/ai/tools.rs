@@ -708,7 +708,10 @@ pub(crate) fn shell_split(line: &str) -> Vec<String> {
                     if inner == quote {
                         break;
                     }
-                    if inner == '\\' && quote == '"' && rest.peek().is_some_and(|&next| next == quote || next == '\\') {
+                    if inner == '\\'
+                        && quote == '"'
+                        && rest.peek().is_some_and(|&next| matches!(next, '"' | '\\' | '$' | '`'))
+                    {
                         word.push(rest.next().unwrap());
                     } else {
                         word.push(inner);

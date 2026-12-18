@@ -291,15 +291,22 @@ pub fn remove(path: &Path, configured: &str) -> Result<String> {
     Ok(format!("Removed {}", path.display()))
 }
 
+/// The macOS script that removes the file named by its first argument, with administrator rights.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const ADMIN_REMOVE_SCRIPT: &str = "on run argv\n\
+do shell script \"rm -f -- \" & quoted form of (item 1 of argv) with administrator privileges\n\
+end run";
+
 /// Deletes a file with administrator rights, through the system's own password dialog: polkit's
 /// `pkexec` on Linux, the standard authorisation prompt of `osascript` on macOS.
 fn remove_as_admin(path: &Path) -> Result<()> {
     let text = path.to_str().context("the path isn't text")?;
     let status = if cfg!(target_os = "macos") {
-        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-        let script =
-            format!("do shell script \"rm -f -- \" & quoted form of \"{escaped}\" with administrator privileges");
-        std::process::Command::new("osascript").args(["-e", &script]).output()
+        // The path goes in as an argument, never into the script text, so no quote or newline in
+        // a file name can change what AppleScript runs.
+        std::process::Command::new("osascript")
+            .args(["-e", ADMIN_REMOVE_SCRIPT, text])
+            .output()
     } else if cfg!(target_os = "linux") {
         std::process::Command::new("pkexec")
             .args(["rm", "-f", "--", text])
@@ -531,6 +538,13 @@ fn download_and_unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_admin_removal_script_takes_the_path_as_an_argument() {
+        // A file name with quotes or a newline must never be spliced into the script text.
+        assert!(ADMIN_REMOVE_SCRIPT.contains("(item 1 of argv)"));
+        assert!(ADMIN_REMOVE_SCRIPT.contains("with administrator privileges"));
+    }
 
     #[test]
     fn only_a_version_can_name_a_release() {
