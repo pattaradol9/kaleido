@@ -1273,6 +1273,61 @@ impl Mode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IngressService {
+    LoadBalancer,
+    ClusterIP,
+    NodePort,
+}
+
+impl IngressService {
+    pub const ALL: [Self; 3] = [Self::LoadBalancer, Self::ClusterIP, Self::NodePort];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LoadBalancer => "LoadBalancer",
+            Self::ClusterIP => "ClusterIP",
+            Self::NodePort => "NodePort",
+        }
+    }
+}
+
+pub const INGRESS_NAME: &str = "istio-ingressgateway";
+
+/// Target the standard ingress by name. A custom gateway may be first in the list.
+pub fn set_ingress(spec: &mut serde_json::Map<String, serde_json::Value>, service: IngressService) -> Result<()> {
+    use serde_json::json;
+    let gateways = spec
+        .entry("components")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("components must be a mapping")?
+        .entry("ingressGateways")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .context("ingressGateways must be a list")?;
+    let i = gateways
+        .iter()
+        .position(|g| g["name"] == INGRESS_NAME)
+        .unwrap_or_else(|| {
+            gateways.push(json!({"name":INGRESS_NAME}));
+            gateways.len() - 1
+        });
+    let gateway = gateways[i].as_object_mut().context("invalid gateway")?;
+    gateway.insert("enabled".into(), json!(true));
+    let svc = gateway
+        .entry("k8s")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("gateway k8s must be a mapping")?
+        .entry("service")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("gateway service must be a mapping")?;
+    svc.insert("type".into(), json!(service.name()));
+    Ok(())
+}
+
 /// What the wizard collects; [`Config::plan`] turns it into steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -1292,6 +1347,13 @@ pub struct Config {
     pub namespaces: Vec<String>,
     /// Tags that move to the new revision (canary) or back from the canary (abort).
     pub move_tags: Vec<String>,
+    /// An empty profile leaves the install configuration or Helm values in charge.
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub ingress: Option<IngressService>,
+    #[serde(default)]
+    pub ingress_release: Option<ReleaseRef>,
     /// Extra `-f` / `--set` flags for istioctl, as typed.
     pub istioctl_args: String,
     /// The IstioOperator istioctl installs with: the mesh's own settings, read from the cluster.
@@ -1307,9 +1369,11 @@ impl Config {
             .or_else(|| mesh.planes.first())
             .map(|p| p.revision.clone())
             .unwrap_or_else(|| DEFAULT_REVISION.into());
+        let driver = mesh.driver();
+        let profile = mesh.upgrade_profile(driver).to_string();
         let mut cfg = Self {
             mode: Mode::Canary,
-            driver: mesh.driver(),
+            driver,
             version: String::new(),
             revision: String::new(),
             tag: String::new(),
@@ -1318,6 +1382,9 @@ impl Config {
             from,
             retire_old: true,
             make_default: false,
+            profile,
+            ingress: None,
+            ingress_release: None,
             istioctl_args: String::new(),
             overlay: String::new(),
             cni: mesh.uses_cni(),
@@ -1448,6 +1515,67 @@ impl Config {
         .unwrap_or_else(|| self.version.clone())
     }
 
+    pub fn gateway_choices(&self, mesh: &Mesh) -> Vec<ReleaseRef> {
+        if self.mode == Mode::Canary {
+            mesh.gateways_on(&self.from)
+        } else {
+            mesh.gateways.clone()
+        }
+    }
+
+    fn install_overlay(&self) -> Result<String> {
+        let overlay = overlay_with_cni(&self.overlay, self.cni)?;
+        if self.profile.is_empty() && self.ingress.is_none() {
+            return Ok(overlay);
+        }
+        let mut doc: serde_json::Value = if overlay.is_empty() {
+            serde_json::json!({"apiVersion":"install.istio.io/v1alpha1","kind":"IstioOperator","spec":{}})
+        } else {
+            serde_yaml_ng::from_str(&overlay)?
+        };
+        let spec = doc["spec"].as_object_mut().context("spec must be a mapping")?;
+        if !self.profile.is_empty() {
+            spec.insert("profile".into(), self.profile.clone().into());
+        }
+        if let Some(service) = self.ingress {
+            set_ingress(spec, service)?;
+        }
+        Ok(serde_yaml_ng::to_string(&doc)?)
+    }
+
+    fn helm_overrides(&self, steps: &mut [Step], issues: &mut Vec<Issue>) {
+        let mut applied = false;
+        for step in steps {
+            let (name, release, set) = match &mut step.action {
+                Action::HelmUpgrade {
+                    chart, release, set, ..
+                }
+                | Action::HelmInstall {
+                    chart, release, set, ..
+                } => (chart, release, set),
+                _ => continue,
+            };
+            if name == &chart("istiod") && !self.profile.is_empty() {
+                if self.profile == "default" {
+                    // Chart defaults mean no profile. "default" isn't a Helm profile file.
+                    set.extend(["profile=".into(), "global.profile=".into()]);
+                } else {
+                    set.push(format!("profile={}", self.profile));
+                }
+            }
+            if name == &chart("gateway")
+                && self.ingress_release.as_ref() == Some(release)
+                && let Some(service) = self.ingress
+            {
+                set.push(format!("service.type={}", service.name()));
+                applied = true;
+            }
+        }
+        if self.ingress.is_some() && !applied {
+            issues.push(error("Choose an ingress gateway release on the selected revision."));
+        }
+    }
+
     pub fn plan(&self, mesh: &Mesh) -> Planned {
         let mut issues = Vec::new();
         let steps = self.steps(mesh, &mut issues);
@@ -1500,9 +1628,14 @@ impl Config {
                     && self.overlay.trim().is_empty()
                     && self.istioctl_args.trim().is_empty()
                 {
-                    issues.push(warn(
-                        "No install configuration was found. istioctl will install the default profile, which resets anything that was customised.",
-                    ));
+                    issues.push(warn(if self.profile.is_empty() {
+                        "No install configuration was found. istioctl will install the default profile, which resets anything that was customised.".to_string()
+                    } else {
+                        format!(
+                            "No install configuration was found. istioctl will apply only the {} profile, which resets anything that was customised.",
+                            self.profile
+                        )
+                    }));
                 }
                 if mesh.uses_cni() && !self.cni {
                     issues.push(error(format!(
@@ -1521,11 +1654,11 @@ impl Config {
                     ));
                 }
                 let overlay = if self.driver == Driver::Istioctl {
-                    match overlay_with_cni(&self.overlay, self.cni) {
+                    match self.install_overlay() {
                         Ok(overlay) => overlay,
                         Err(e) => {
                             issues.push(error(format!(
-                                "The install configuration is not valid YAML, so istio-cni cannot be set in it: {e:#}"
+                                "Cannot apply the install settings to the IstioOperator YAML: {e:#}"
                             )));
                             return Vec::new();
                         }
@@ -1603,18 +1736,29 @@ impl Config {
                     overlay,
                     base: mesh.base.clone(),
                     istiod: from.release.clone(),
-                    gateways: if self.mode == Mode::Canary {
-                        mesh.gateways_on(&self.from)
-                    } else {
-                        mesh.gateways.clone()
-                    },
+                    gateways: self.gateway_choices(mesh),
                     old_istiod: from.release.clone(),
                     istioctl_args: split_args(&self.istioctl_args),
                     make_default: self.mode == Mode::Canary && self.make_default,
                     cni: self.cni,
                     cni_release: mesh.cni.clone(),
                 };
-                plan(&input)
+                let mut steps = plan(&input);
+                if helm {
+                    self.helm_overrides(&mut steps, issues);
+                } else if (!self.profile.is_empty() && self.istioctl_args.contains("profile="))
+                    || (self.ingress.is_some() && self.istioctl_args.contains("ingressGateways"))
+                {
+                    issues.push(error(
+                        "Remove conflicting profile or ingress overrides from Extra flags.",
+                    ));
+                }
+                if self.ingress.is_some() {
+                    issues.push(warn(
+                        "Changing the ingress Service type can interrupt traffic or replace its external IP.",
+                    ));
+                }
+                steps
             }
             Mode::Promote => {
                 issues.extend(named("Tag", &self.tag));
@@ -1695,6 +1839,39 @@ pub struct NamespaceInfo {
     pub revision: Option<String>,
 }
 
+/// The Istio components running in the cluster, as far as their Deployments and DaemonSets show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Components {
+    pub ingress: bool,
+    pub egress: bool,
+    pub ztunnel: bool,
+    pub cni: bool,
+}
+
+impl Components {
+    pub fn is_empty(&self) -> bool {
+        !self.ingress && !self.egress && !self.ztunnel && !self.cni
+    }
+
+    /// The names of the components that are running, for the UI.
+    pub fn describe(&self) -> String {
+        let mut names = Vec::new();
+        if self.ingress {
+            names.push("istio-ingressgateway");
+        }
+        if self.egress {
+            names.push("istio-egressgateway");
+        }
+        if self.ztunnel {
+            names.push("ztunnel");
+        }
+        if self.cni {
+            names.push("istio-cni");
+        }
+        names.join(", ")
+    }
+}
+
 /// What runs in the cluster now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Mesh {
@@ -1708,9 +1885,40 @@ pub struct Mesh {
     pub base: Option<ReleaseRef>,
     pub gateways: Vec<ReleaseRef>,
     pub cni: Option<ReleaseRef>,
+    /// Deployments and DaemonSets of the Istio components.
+    pub components: Components,
 }
 
 impl Mesh {
+    /// The Istio profile whose components match what runs now, or `None` when nothing shows it.
+    pub fn detected_profile(&self) -> Option<&'static str> {
+        let c = self.components;
+        if c.ztunnel {
+            Some("ambient")
+        } else if c.egress {
+            Some("demo")
+        } else if c.ingress {
+            Some("default")
+        } else if c.cni || self.uses_cni() || !self.planes.is_empty() {
+            Some("minimal")
+        } else {
+            None
+        }
+    }
+
+    /// The profile to carry into an upgrade, or empty when no override should be set.
+    /// Helm has no `minimal` profile file; its chart defaults already install the control plane alone.
+    pub fn upgrade_profile(&self, driver: Driver) -> &'static str {
+        let Some(profile) = self.detected_profile() else {
+            return "";
+        };
+        match driver {
+            Driver::Istioctl => profile,
+            Driver::Helm if profile == "minimal" => "",
+            Driver::Helm => profile,
+        }
+    }
+
     /// The install method: Helm when a control plane belongs to a Helm release, else istioctl.
     pub fn driver(&self) -> Driver {
         if self.planes.iter().any(|p| p.release.is_some()) {
@@ -1929,8 +2137,81 @@ pub fn target_of(labels: &BTreeMap<String, String>) -> Option<Target> {
     }
 }
 
+/// The Istio components a Deployment or DaemonSet runs, read from its own labels (the operator
+/// marks them `operator.istio.io/component`, and the charts label `app`/`istio`).
+fn component_of(obj: &DynamicObject) -> Option<&'static str> {
+    let l = labels(obj);
+    let get = |key: &str| l.get(key).map(String::as_str).unwrap_or("");
+    match get("operator.istio.io/component") {
+        "IngressGateways" => return Some("ingress"),
+        "EgressGateways" => return Some("egress"),
+        "Cni" => return Some("cni"),
+        _ => {}
+    }
+    let name = obj.metadata.name.as_deref().unwrap_or("");
+    if get("app") == "ztunnel" || get("app.kubernetes.io/name") == "ztunnel" || name.starts_with("ztunnel") {
+        Some("ztunnel")
+    } else if get("istio") == "ingressgateway" || get("app") == "istio-ingressgateway" {
+        Some("ingress")
+    } else if get("istio") == "egressgateway" || get("app") == "istio-egressgateway" {
+        Some("egress")
+    } else if get("k8s-app") == "istio-cni-node"
+        || get("app.kubernetes.io/name") == "istio-cni"
+        || name == "istio-cni-node"
+    {
+        Some("cni")
+    } else {
+        None
+    }
+}
+
 /// Builds the picture of the mesh from the cluster's objects.
+///
+/// `workloads` holds the Deployments and DaemonSets: the Deployments also carry the control
+/// planes, and together they tell which gateways and istio-cni run.
 pub fn discover(
+    deployments: &[Arc<DynamicObject>],
+    webhooks: &[Arc<DynamicObject>],
+    namespaces: &[Arc<DynamicObject>],
+    pods: &[Arc<DynamicObject>],
+) -> Mesh {
+    discover_with_components(deployments, &[], webhooks, namespaces, pods)
+}
+
+/// [`discover`] with the DaemonSets too, for the istio-cni and ztunnel components.
+pub fn discover_with_components(
+    deployments: &[Arc<DynamicObject>],
+    daemonsets: &[Arc<DynamicObject>],
+    webhooks: &[Arc<DynamicObject>],
+    namespaces: &[Arc<DynamicObject>],
+    pods: &[Arc<DynamicObject>],
+) -> Mesh {
+    let mut mesh = discover_planes(deployments, webhooks, namespaces, pods);
+    let mut components = Components::default();
+    for obj in deployments.iter().chain(daemonsets.iter()) {
+        match component_of(obj) {
+            Some("ingress") => components.ingress = true,
+            Some("egress") => components.egress = true,
+            Some("ztunnel") => components.ztunnel = true,
+            Some("cni") => components.cni = true,
+            _ => {}
+        }
+    }
+    // A gateway pod whose Deployment labels don't say so still shows in the proxies.
+    for link in &mesh.proxies {
+        let lower = link.pod.to_ascii_lowercase();
+        if link.pod.contains("ingressgateway") || lower.contains("ingress-gateway") {
+            components.ingress = true;
+        }
+        if link.pod.contains("egressgateway") || lower.contains("egress-gateway") {
+            components.egress = true;
+        }
+    }
+    mesh.components = components;
+    mesh
+}
+
+fn discover_planes(
     deployments: &[Arc<DynamicObject>],
     webhooks: &[Arc<DynamicObject>],
     namespaces: &[Arc<DynamicObject>],
@@ -1972,6 +2253,7 @@ pub fn discover(
         base: None,
         gateways: Vec::new(),
         cni: None,
+        components: Components::default(),
     }
 }
 
@@ -2029,10 +2311,16 @@ const WATCHED: [&str; 4] = [
     "Pod",
 ];
 
+/// The DaemonSet watch the components are read from; not part of [`WATCHED`], whose indexes the
+/// mesh rebuild depends on.
+const DAEMONSETS: &str = "DaemonSet.apps";
+
 /// Changes whenever any object [`discover_in`] reads changes, so the mesh is rebuilt only then.
 pub fn fingerprint(conn: &Connection) -> u64 {
     WATCHED
         .iter()
+        .copied()
+        .chain(std::iter::once(DAEMONSETS))
         .filter_map(|key| conn.store(key))
         .map(|store| store.read().revision)
         .fold(0u64, |sum, revision| sum.wrapping_mul(31).wrapping_add(revision + 1))
@@ -2041,8 +2329,9 @@ pub fn fingerprint(conn: &Connection) -> u64 {
 /// [`discover`] over the connection's live stores.
 pub fn discover_in(conn: &Connection) -> Mesh {
     let list = |key: &str| conn.store(key).map(|s| s.list()).unwrap_or_default();
-    discover(
+    discover_with_components(
         &list(WATCHED[0]),
+        &list(DAEMONSETS),
         &list(WATCHED[1]),
         &list(WATCHED[2]),
         &list(WATCHED[3]),
@@ -3647,6 +3936,101 @@ mod tests {
 
     fn severities(p: &Planned) -> Vec<Severity> {
         p.issues.iter().map(|i| i.severity).collect()
+    }
+
+    #[test]
+    fn upgrade_picks_the_profile_the_running_components_show() {
+        let mut mesh = helm_mesh();
+        assert_eq!(mesh.driver(), Driver::Helm);
+        assert_eq!(mesh.detected_profile(), Some("minimal"));
+        assert_eq!(mesh.upgrade_profile(Driver::Helm), "");
+        assert_eq!(Config::new(&mesh).profile, "");
+
+        mesh.components.ingress = true;
+        assert_eq!(mesh.detected_profile(), Some("default"));
+        assert_eq!(Config::new(&mesh).profile, "default");
+
+        mesh.components.egress = true;
+        assert_eq!(mesh.detected_profile(), Some("demo"));
+        assert_eq!(Config::new(&mesh).profile, "demo");
+
+        mesh.components.ztunnel = true;
+        assert_eq!(mesh.detected_profile(), Some("ambient"));
+        assert_eq!(Config::new(&mesh).profile, "ambient");
+
+        let plain = discover(
+            &[istiod("istiod", None, "docker.io/istio/pilot:1.30.1", false)],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(plain.detected_profile(), Some("minimal"));
+        assert_eq!(Config::new(&plain).profile, "minimal");
+
+        let empty = Mesh::default();
+        assert_eq!(empty.detected_profile(), None);
+        assert_eq!(empty.upgrade_profile(Driver::Istioctl), "");
+        assert_eq!(Config::new(&empty).profile, "");
+    }
+
+    #[test]
+    fn upgrade_overrides_keep_other_gateways_and_settings() {
+        let mesh = helm_mesh();
+        for mode in [Mode::Canary, Mode::InPlace] {
+            let cfg = Config { mode, driver:Driver::Istioctl, version:"1.31.3".into(), revision:"1-31-3".into(),
+                profile:"minimal".into(), ingress:Some(IngressService::ClusterIP),
+                overlay:"spec:\n  components:\n    ingressGateways:\n      - name: internal\n        enabled: false\n      - name: istio-ingressgateway\n        k8s:\n          replicaCount: 3".into(),
+                ..Config::new(&mesh) };
+            let planned = cfg.plan(&mesh);
+            assert!(!planned.blocked(), "{:?}", planned.issues);
+            let yaml = planned
+                .steps
+                .iter()
+                .find_map(|s| match &s.action {
+                    Action::IstioctlApply { overlay, .. } => Some(overlay),
+                    _ => None,
+                })
+                .unwrap();
+            let doc: serde_json::Value = serde_yaml_ng::from_str(yaml).unwrap();
+            assert_eq!(doc["spec"]["profile"], "minimal");
+            let gateways = &doc["spec"]["components"]["ingressGateways"];
+            assert_eq!(gateways[0]["enabled"], false);
+            assert_eq!(gateways[1]["k8s"]["replicaCount"], 3);
+            assert_eq!(gateways[1]["k8s"]["service"]["type"], "ClusterIP");
+        }
+    }
+
+    #[test]
+    fn gateway_type_only_changes_the_chosen_helm_release() {
+        let mut mesh = helm_mesh();
+        mesh.gateways = vec![release("public", "istio-system"), release("other", "istio-system")];
+        let mut cfg = Config {
+            mode: Mode::InPlace,
+            version: "1.31.3".into(),
+            profile: "demo".into(),
+            ingress: Some(IngressService::NodePort),
+            ..Config::new(&mesh)
+        };
+        assert!(cfg.plan(&mesh).blocked());
+        cfg.ingress_release = Some(mesh.gateways[0].clone());
+        let plan = cfg.plan(&mesh);
+        assert!(!plan.blocked(), "{:?}", plan.issues);
+        let commands: Vec<_> = plan.steps.iter().map(|s| s.action.command()).collect();
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.contains("/istiod ") && c.contains("profile=demo"))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.starts_with("helm upgrade public ") && c.contains("service.type=NodePort"))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.starts_with("helm upgrade other ") && !c.contains("service.type"))
+        );
     }
 
     #[test]

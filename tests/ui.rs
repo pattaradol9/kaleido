@@ -944,6 +944,37 @@ fn screen_is_cluster(h: &Harness<'_, App>) -> bool {
 }
 
 #[test]
+fn catalog_full_rows_keep_the_page_gutter() {
+    for (width, columns) in [(1104.0, 3), (1440.0, 4), (1740.0, 5)] {
+        let mut h = harness(width, 720.0);
+        let entry = h.state().catalog.clusters[0].clone();
+        h.state_mut().catalog.clusters = (0..columns * 6)
+            .map(|i| {
+                let mut cluster = entry.clone();
+                cluster.id = format!("cluster-{i}");
+                cluster.context = format!("cluster-{i}");
+                cluster
+            })
+            .collect();
+        on_catalog(&mut h);
+        let name = format!("cluster-{}", columns - 1);
+        let y = h.get_by_label(&name).rect().center().y as u32;
+        let card = h.state().palette.card.to_array();
+        let image = h.render().expect("render catalog grid");
+        // Scan inward from the page background to the lighter card outline.
+        let right = (0..image.width())
+            .rev()
+            .find(|&x| image.get_pixel(x, y).0[0] > card[0])
+            .expect("right card border");
+        let gutter = (image.width() - right - 1) as f32 / h.ctx.pixels_per_point();
+        assert!(
+            (gutter - kaleido::ui::pad::PAGE_X).abs() <= 1.0,
+            "width {width}, right gutter {gutter}"
+        );
+    }
+}
+
+#[test]
 fn catalog_name_opens_on_one_click() {
     let mut h = harness(1440.0, 900.0);
     on_catalog(&mut h);
@@ -1745,7 +1776,7 @@ fn traffic_waits_for_a_capture_to_start() {
     view.network = NetworkState::fixed(status, None);
     go(&mut h, Page::Traffic);
     assert!(h.query_all_by_label_contains("Start capture").next().is_some());
-    assert!(h.query_all_by_label_contains("Uninstall").next().is_some());
+    assert!(h.query_all_by_label_contains("Agents").next().is_some());
     h.snapshot("traffic_idle");
 }
 
@@ -2883,24 +2914,38 @@ fn traffic_header_actions_align_at_every_window_size() {
         let mut h = harness(width, 900.0);
         go(&mut h, Page::Traffic);
         let syntax = h.get_by_label("Syntax").rect();
-        let uninstall = h.get_by_label("Uninstall").rect();
+        let agents = h.get_by_label("Agents").rect();
         assert!(
-            (syntax.width() - uninstall.width()).abs() < 0.1,
+            (syntax.width() - agents.width()).abs() < 0.1,
             "unequal actions at {width}"
         );
         assert!(
-            (syntax.right() - uninstall.right()).abs() < 0.1,
+            (syntax.right() - agents.right()).abs() < 0.1,
             "unaligned actions at {width}"
         );
-        assert!(syntax.right() <= width && uninstall.right() <= width);
+        assert!(syntax.right() <= width && agents.right() <= width);
         assert!(h.get_by_label("Pause capture").rect().left() > h.get_by_label("Capture session").rect().right());
         assert!(h.query_by_label("Filter traffic").is_some());
+        h.get_by_label("Agents").click();
+        settle(&mut h);
+        assert!(h.query_by_label("Agents by node").is_some());
+        assert!(h.get_by_label("Upgrade").rect().right() <= width);
+        assert!(h.query_by_label("3 of 3 nodes ready").is_some());
+        for node in ["node-a", "node-b", "node-c"] {
+            assert!(h.get_by_label(node).rect().right() <= width);
+        }
+        if width == 1440.0 {
+            h.snapshot("traffic_agents");
+        }
         h.get_by_label("Uninstall").click();
         settle(&mut h);
         assert!(h.get_by_label("Remove agent").rect().right() <= width);
         h.get_by_label("Cancel").click();
         settle(&mut h);
         assert!(h.query_by_label("Remove agent").is_none());
+        h.get_by_label("Back to traffic").click();
+        settle(&mut h);
+        assert!(h.query_by_label("Pause capture").is_some());
     }
 }
 
@@ -3555,4 +3600,99 @@ fn tool_result_card_fills_its_container() {
     });
     view.chat.expanded.insert(call.id, true);
     settle(&mut h);
+}
+
+#[test]
+fn shared_controls_align_with_their_row_labels() {
+    use kaleido::ui::size;
+    let mut h = harness(1440.0, 900.0);
+    go(&mut h, Page::Kind("Pod".into()));
+    let picker = h.get_by_label("All namespaces").rect();
+    for label in ["Terminal", "Port Forwarding", "Create"] {
+        let button = h.get_by_label(label).rect();
+        assert!((button.height() - size::CONTROL).abs() < 0.1);
+        assert!((button.center().y - picker.center().y).abs() < 0.75);
+    }
+    let search = h.get_by(|n| n.placeholder() == Some("Filter by name or label")).rect();
+    assert!((search.center().y - picker.center().y).abs() < 0.75);
+    go(&mut h, Page::Traffic);
+    for (label, control) in [
+        ("Capture session", "Pause capture"),
+        ("Quick filters", "Errors"),
+        ("Ask AI", "Suggest query"),
+    ] {
+        let a = h.get_by_label(label).rect();
+        let b = h.get_by_label(control).rect();
+        assert!(
+            (a.center().y - b.center().y).abs() < 0.75,
+            "{label}: {a:?}, {control}: {b:?}"
+        );
+    }
+}
+
+#[test]
+fn istio_profile_and_service_survive_back_navigation() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 1000.0);
+    let view = demo_view_mut(&mut h);
+    view.istio = IstioState::pinned(istio_mesh());
+    view.istio.open_wizard();
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_label("Continue").click();
+    settle(&mut h);
+    for (initial, choice) in [("minimal", "demo"), ("No service override", "ClusterIP")] {
+        h.get_by_role_and_label(Role::ComboBox, initial).click();
+        settle(&mut h);
+        h.get_by_role_and_label(Role::Button, choice).click();
+        settle(&mut h);
+    }
+    h.get_by_label("Back").click();
+    settle(&mut h);
+    h.get_by_label("Continue").click();
+    settle(&mut h);
+    for choice in ["demo", "ClusterIP"] {
+        assert!(h.query_by_role_and_label(Role::ComboBox, choice).is_some());
+    }
+    save_istio_preview(&mut h, "profile-upgrade");
+}
+
+#[test]
+fn istio_upgrade_auto_selects_the_detected_profile() {
+    use kaleido::k8s::istio::Components;
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 1000.0);
+    let mut mesh = istio_mesh();
+    mesh.components = Components {
+        ingress: true,
+        egress: true,
+        ..Default::default()
+    };
+    let view = h.state_mut().clusters.get_mut(kaleido::demo::CLUSTER_ID).unwrap();
+    view.istio = IstioState::pinned(mesh);
+    view.istio.open_wizard();
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_label("Continue").click();
+    settle(&mut h);
+    assert!(h.query_by_role_and_label(Role::ComboBox, "demo").is_some());
+    assert!(
+        h.query_by_label("Detected from the cluster (istio-ingressgateway, istio-egressgateway): the demo profile.")
+            .is_some()
+    );
+}
+
+#[test]
+fn istio_install_can_choose_the_ingress_service() {
+    use kaleido::ui::istio::IstioState;
+    let mut h = harness(1280.0, 900.0);
+    demo_view_mut(&mut h).istio = IstioState::pinned(Default::default());
+    go(&mut h, Page::IstioUpgrade);
+    h.get_by_role_and_label(Role::Button, "Install").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::ComboBox, "Profile / YAML default")
+        .click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "NodePort").click();
+    settle(&mut h);
+    assert!(h.query_by_role_and_label(Role::ComboBox, "NodePort").is_some());
+    save_istio_preview(&mut h, "profile-install");
 }

@@ -62,13 +62,29 @@ struct FilterKey {
     pair: Option<(String, String)>,
 }
 
+#[derive(Clone, Copy)]
+enum AgentAction {
+    Install,
+    Upgrade,
+    Uninstall,
+}
+
+impl AgentAction {
+    fn progress(self) -> &'static str {
+        match self {
+            Self::Install => "Installing the agent…",
+            Self::Upgrade => "Upgrading the agent…",
+            Self::Uninstall => "Removing the agent…",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct NetworkState {
     status: Option<Result<Status, String>>,
     status_task: Option<Task<Status>>,
     status_at: Option<Instant>,
-    /// Install or uninstall in progress, with its label.
-    busy: Option<(&'static str, Task<()>)>,
+    busy: Option<(AgentAction, Task<()>)>,
     /// When an uninstall was accepted. The agent's DaemonSet outlives that call for a moment, so
     /// the status is read again until it is gone, instead of taking the first answer for good.
     removing: Option<Instant>,
@@ -90,6 +106,12 @@ pub struct NetworkState {
     decrypt_tls: bool,
     /// Install the agent so it reads inside pods with a mesh sidecar.
     read_pods: bool,
+    manage: bool,
+    agent_list: Option<Result<Vec<observe::AgentInfo>, String>>,
+    agent_task: Option<Task<Vec<observe::AgentInfo>>>,
+    target_image: String,
+    confirm_upgrade: bool,
+    last_missed: u64,
     confirm_uninstall: bool,
     selected: Option<Arc<Traffic>>,
     side: Side,
@@ -341,10 +363,15 @@ pub fn show(
         if state.removing.is_some_and(|since| since.elapsed() >= REMOVAL_WAIT) {
             state.removing = None;
         }
-        let waiting = state.removing.is_some() || matches!(&state.status, Some(Ok(s)) if s.rolling_out());
+        let waiting =
+            state.manage || state.removing.is_some() || matches!(&state.status, Some(Ok(s)) if s.rolling_out());
         let due = state.status_at.is_none_or(|at| waiting && at.elapsed() >= STATUS_POLL);
         if state.status_task.is_none() && (state.status.is_none() || due) {
             refresh_status(state, &ctx, conn);
+            if state.manage && state.agent_task.is_none() {
+                let conn = conn.clone();
+                state.agent_task = Some(Task::spawn(&ctx, async move { observe::agents(&conn).await }));
+            }
         }
         if waiting {
             ctx.request_repaint_after(STATUS_POLL);
@@ -355,7 +382,7 @@ pub fn show(
         centered(ui, |ui| {
             ui.add(egui::Spinner::new());
             ui.add_space(space::S);
-            ui.label(RichText::new(*label).color(p.muted));
+            ui.label(RichText::new(label.progress()).color(p.muted));
         });
         return;
     }
@@ -382,6 +409,8 @@ pub fn show(
     };
 
     if !status.installed {
+        state.manage = false;
+        state.confirm_upgrade = false;
         state.want_start = false;
         state.removing = None;
         install_card(ui, state, conn, settings, &status, p);
@@ -396,6 +425,10 @@ pub fn show(
         });
         return;
     }
+    if state.manage {
+        manage_agents(ui, state, conn, &status, settings, p);
+        return;
+    }
     if state.want_start && status.ready > 0 && state.capture.is_none() && state.starting.is_none() {
         state.want_start = false;
         start_capture(state, &ctx, conn);
@@ -404,27 +437,6 @@ pub fn show(
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = space::M;
         toolbar(ui, state, conn, &status, p);
-        if state.confirm_uninstall {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Remove the traffic agent? This deletes the {NAMESPACE} namespace."
-                    ))
-                    .color(p.warning),
-                );
-                if super::danger_button(ui, "Remove agent", p).clicked() {
-                    state.confirm_uninstall = false;
-                    let conn = conn.clone();
-                    state.busy = Some((
-                        "Removing the agent…",
-                        Task::spawn(&ctx, async move { observe::uninstall(conn).await }),
-                    ));
-                }
-                if super::tool_button(ui, "Cancel", p).clicked() {
-                    state.confirm_uninstall = false;
-                }
-            });
-        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Filter traffic").semibold().color(p.text));
@@ -760,43 +772,16 @@ fn query_field(
     hint: &str,
     p: &Palette,
 ) -> (egui::text_edit::TextEditOutput, egui::Rect) {
-    let frame = egui::Frame::new()
-        .fill(super::field_fill(p))
-        .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(super::radius::M)
-        .inner_margin(super::margin_xy(space::M, 0.0))
-        .show(ui, |ui| {
-            ui.set_width(width - 2.0 * space::M - 2.0);
-            ui.set_height(super::size::CONTROL - 2.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = space::S;
-                super::glyph::show(ui, super::Icon::Search, 14.0, p.muted);
-                let clear = 16.0 + space::S;
-                let out = egui::TextEdit::singleline(text)
-                    .id(id)
-                    .event_filter(egui::EventFilter {
-                        tab: completion_open,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: completion_open,
-                    })
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text(RichText::new(hint).color(p.muted))
-                    .frame(egui::Frame::NONE)
-                    .desired_width((ui.available_width() - clear).max(40.0))
-                    .show(ui);
-                if text.is_empty() {
-                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                } else if super::mini_close(ui, "Clear the query", p) {
-                    text.clear();
-                }
-                out
+    super::search_edit(ui, text, hint, width, p, |edit| {
+        edit.id(id)
+            .event_filter(egui::EventFilter {
+                tab: completion_open,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: completion_open,
             })
-            .inner
-        });
-    let rect = frame.response.rect;
-    super::focus_ring(ui, rect, frame.inner.response.has_focus());
-    (frame.inner, rect)
+            .font(egui::TextStyle::Monospace)
+    })
 }
 
 /// The query bar under the capture controls: a field that takes the page's query language, the
@@ -861,7 +846,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
 
     let mut field_rect = egui::Rect::NOTHING;
     let mut example = None;
-    ui.horizontal(|ui| {
+    super::control_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = space::S;
         // Right to left: the button sits against the edge, and the field takes what is left.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -886,24 +871,28 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
 
     // The one-click quick filters directly under the field, with the guided builder as the last
     // chip of the row, so every easy path sits in one place.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
-        ui.label(RichText::new("Quick filters").size(12.0).color(p.muted));
-        for (label, term) in CHIPS {
-            let on = term_position(&state.query, term).is_some();
-            if chip(ui, label, on, p).on_hover_text(term).clicked() {
-                toggle_term(&mut state.query, term);
-                state.caret = state.query.chars().count();
-                state.reparse();
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), super::size::CONTROL_S),
+        Layout::left_to_right(Align::Center).with_main_wrap(true),
+        |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
+            ui.label(RichText::new("Quick filters").size(super::text::S).color(p.muted));
+            for (label, term) in CHIPS {
+                let on = term_position(&state.query, term).is_some();
+                if chip(ui, label, on, p).on_hover_text(term).clicked() {
+                    toggle_term(&mut state.query, term);
+                    state.caret = state.query.chars().count();
+                    state.reparse();
+                }
             }
-        }
-        if chip(ui, "Build filter", state.filter_builder_open, p)
-            .on_hover_text("Choose a field and value; Kaleido writes the term for you")
-            .clicked()
-        {
-            state.filter_builder_open = !state.filter_builder_open;
-        }
-    });
+            if chip(ui, "Build filter", state.filter_builder_open, p)
+                .on_hover_text("Choose a field and value; Kaleido writes the term for you")
+                .clicked()
+            {
+                state.filter_builder_open = !state.filter_builder_open;
+            }
+        },
+    );
     if state.filter_builder_open {
         let field_help = traffic_query::FIELDS
             .get(state.filter_builder_field)
@@ -1112,15 +1101,9 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         );
     }
 
-    ui.horizontal(|ui| {
+    super::control_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = space::S;
-        // The label sits in a slot as tall as the field, centred the same way its text is, so
-        // the two line up instead of the label riding the top of the row.
-        ui.allocate_ui_with_layout(
-            egui::vec2(0.0, super::size::CONTROL - 2.0),
-            Layout::left_to_right(Align::Center),
-            |ui| ui.label(RichText::new("Ask AI").semibold().color(p.accent)),
-        );
+        ui.label(RichText::new("Ask AI").semibold().color(p.accent));
         let field_width = (ui.available_width() - 124.0).max(120.0);
         let (response, _) = query_field(
             ui,
@@ -1311,16 +1294,29 @@ fn poll(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Connection>, a
             Err(error) => state.ai_error = Some(format!("AI query failed: {error:#}")),
         }
     }
+    if let Some(result) = task::poll(&mut state.agent_task) {
+        state.agent_list = Some(result.map_err(|e| format!("{e:#}")));
+    }
     if let Some(result) = task::poll(&mut state.status_task) {
+        if let Ok(next) = &result
+            && let Some(Ok(current)) = &state.status
+            && current.image != next.image
+        {
+            state.confirm_upgrade = false;
+            state.confirm_uninstall = false;
+            if state.target_image == current.image {
+                state.target_image = next.image.clone();
+            }
+        }
         state.status = Some(result.map_err(|e| format!("{e:#}")));
     }
     let finished = state.busy.as_ref().and_then(|(label, t)| t.take().map(|r| (*label, r)));
     if let Some((label, result)) = finished {
         state.busy = None;
-        let installing = label.starts_with("Installing");
-        match result {
-            Ok(()) if installing => actions.push(Action::Toast("Traffic agent installed".into(), false)),
-            Ok(()) => {
+        match (label, result) {
+            (AgentAction::Upgrade, Ok(())) => actions.push(Action::Toast("Agent rollout started".into(), false)),
+            (AgentAction::Install, Ok(())) => actions.push(Action::Toast("Traffic agent installed".into(), false)),
+            (AgentAction::Uninstall, Ok(())) => {
                 actions.push(Action::Toast("Traffic agent removed".into(), false));
                 state.capture = None;
                 state.starting = None;
@@ -1330,10 +1326,14 @@ fn poll(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Connection>, a
                 state.shown = None;
                 state.removing = Some(Instant::now());
             }
-            Err(err) => actions.push(Action::Toast(
-                format!("{} failed: {err:#}", if installing { "Install" } else { "Uninstall" }),
-                true,
-            )),
+            (operation, Err(err)) => {
+                let name = match operation {
+                    AgentAction::Install => "Install",
+                    AgentAction::Upgrade => "Upgrade",
+                    AgentAction::Uninstall => "Uninstall",
+                };
+                actions.push(Action::Toast(format!("{name} failed: {err:#}"), true));
+            }
         }
         state.status = None;
         state.status_task = None;
@@ -1368,7 +1368,10 @@ fn poll(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Connection>, a
     }
     if let Some(result) = task::poll(&mut state.rec_start) {
         match result {
-            Ok(recording) => state.recording = Some(recording),
+            Ok(recording) => {
+                state.last_missed = 0;
+                state.recording = Some(recording);
+            }
             Err(err) => actions.push(Action::Toast(format!("Couldn't start recording: {err:#}"), true)),
         }
     }
@@ -1402,6 +1405,20 @@ fn start_capture(state: &mut NetworkState, ctx: &egui::Context, conn: &Arc<Conne
 
 /// A line under the toolbar for what limits the capture and what is being recorded.
 fn session_line(ui: &mut egui::Ui, state: &mut NetworkState, ctx: &egui::Context, p: &Palette) {
+    if state.last_missed > 0 && state.recording.is_none() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Last pcap · {} records missed before filtering",
+                    state.last_missed
+                ))
+                .color(p.warning),
+            );
+            if super::tool_button(ui, "Dismiss", p).clicked() {
+                state.last_missed = 0;
+            }
+        });
+    }
     if state.scope.is_none() && state.recording.is_none() {
         return;
     }
@@ -1433,6 +1450,9 @@ fn session_line(ui: &mut egui::Ui, state: &mut NetworkState, ctx: &egui::Context
                 st.packets,
                 util::fmt_bytes(st.bytes as f64)
             );
+            if st.missed > 0 {
+                ui.label(RichText::new(format!("{} records missed before filtering", st.missed)).color(p.warning));
+            }
             match &st.error {
                 Some(err) => {
                     ui.add(egui::Label::new(RichText::new(format!("{text} · {err}")).size(12.0).color(p.error)).wrap());
@@ -1592,7 +1612,7 @@ fn install_card(
                         };
                         let conn = conn.clone();
                         state.busy = Some((
-                            "Installing the agent…",
+                            AgentAction::Install,
                             Task::spawn(&ctx, async move { observe::install(conn, opts).await }),
                         ));
                     }
@@ -1601,9 +1621,154 @@ fn install_card(
     });
 }
 
+fn manage_agents(
+    ui: &mut egui::Ui,
+    state: &mut NetworkState,
+    conn: &Arc<Connection>,
+    status: &Status,
+    settings: &Settings,
+    p: &Palette,
+) {
+    let ctx = ui.ctx().clone();
+    super::scroll_to_edge(ui, space::XL, |ui| {
+        ui.spacing_mut().item_spacing.y = space::M;
+        ui.horizontal_wrapped(|ui| {
+            if super::tool_button(ui, "Back to traffic", p).clicked() {
+                state.manage = false;
+                state.confirm_upgrade = false;
+                state.confirm_uninstall = false;
+                state.agent_task = None;
+            }
+            ui.label(RichText::new("Traffic agents").semibold().color(p.text));
+            ui.label(format!("{} of {} nodes ready", status.ready, status.desired));
+        });
+        super::card(ui, p, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("DaemonSet image").semibold());
+            ui.label(&status.image);
+            ui.label(RichText::new(format!("Configured image · {}", settings.observe_image())).color(p.muted));
+            if state.recording.is_some() || state.rec_pick.is_some() || state.rec_start.is_some() {
+                ui.label(RichText::new("Stop the pcap recording before changing the agent.").color(p.warning));
+                return;
+            }
+            ui.separator();
+            ui.label("Target image");
+            let width = ui.available_width();
+            if super::text_field(
+                ui,
+                &mut state.target_image,
+                "Registry, repository and tag or digest",
+                width,
+            )
+            .changed()
+            {
+                state.confirm_upgrade = false;
+            }
+            let target = state.target_image.trim().to_owned();
+            ui.horizontal_wrapped(|ui| {
+                if super::tool_button(ui, "Use configured image", p).clicked() {
+                    state.target_image = settings.observe_image();
+                    state.confirm_upgrade = false;
+                }
+                if ui
+                    .add_enabled(
+                        !state.fixed
+                            && !target.is_empty()
+                            && target != status.image
+                            && !target.contains(char::is_whitespace),
+                        super::Button::new("Upgrade", p).primary(),
+                    )
+                    .clicked()
+                {
+                    state.confirm_upgrade = true;
+                    state.confirm_uninstall = false;
+                }
+                if ui.add(super::Button::new("Uninstall", p).danger()).clicked() {
+                    state.confirm_uninstall = !state.confirm_uninstall;
+                    state.confirm_upgrade = false;
+                }
+            });
+            if state.confirm_upgrade {
+                ui.label(RichText::new(format!("Roll out {target} on all agent nodes? Only use a trusted image. Capture may have gaps during the rollout.")).color(p.warning));
+                ui.horizontal(|ui| {
+                    if ui.add(super::Button::new("Start rollout", p).primary()).clicked() {
+                        state.confirm_upgrade = false;
+                        state.busy = Some((
+                            AgentAction::Upgrade,
+                            Task::spawn(&ctx, observe::upgrade(conn.clone(), status.image.clone(), target)),
+                        ));
+                    }
+                    if super::tool_button(ui, "Cancel", p).clicked() {
+                        state.confirm_upgrade = false;
+                    }
+                });
+            }
+            if state.confirm_uninstall {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Remove the traffic agent? This deletes the {NAMESPACE} namespace."
+                        ))
+                        .color(p.warning),
+                    );
+                    if ui
+                        .add_enabled(!state.fixed, super::Button::new("Remove agent", p).danger())
+                        .clicked()
+                    {
+                        state.confirm_uninstall = false;
+                        let conn = conn.clone();
+                        state.busy = Some((
+                            AgentAction::Uninstall,
+                            Task::spawn(&ctx, async move { observe::uninstall(conn).await }),
+                        ));
+                    }
+                    if super::tool_button(ui, "Cancel", p).clicked() {
+                        state.confirm_uninstall = false;
+                    }
+                });
+            }
+        });
+        ui.label(RichText::new("Agents by node").semibold());
+        match &state.agent_list {
+            Some(Ok(agents)) if !agents.is_empty() => {
+                for agent in agents {
+                    ui.horizontal_wrapped(|ui| {
+                        let (label, color) = if agent.ready {
+                            ("Ready", p.ok)
+                        } else {
+                            ("Pending", p.pending)
+                        };
+                        super::pill(ui, label, color, p);
+                        ui.label(if agent.pod.node.is_empty() {
+                            "Unscheduled"
+                        } else {
+                            &agent.pod.node
+                        })
+                        .on_hover_text(&agent.pod.name);
+                        ui.label(RichText::new(&agent.image).color(p.muted));
+                    });
+                    ui.separator();
+                }
+            }
+            Some(Err(error)) => {
+                ui.label(RichText::new(error).color(p.error));
+            }
+            Some(Ok(_)) => {
+                ui.label("No agent pods found.");
+            }
+            None if state.fixed => {
+                ui.label("No live cluster connected.");
+            }
+            None => {
+                ui.spinner();
+            }
+        }
+    });
+}
+
 fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, status: &Status, p: &Palette) {
     let ctx = ui.ctx().clone();
-    ui.horizontal(|ui| {
+    super::control_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = space::S;
         let compact = ui.available_width() < 800.0;
         ui.label(RichText::new("Capture session").semibold().color(p.text));
@@ -1636,16 +1801,40 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add(super::Button::new("Uninstall", p).min_width(HEADER_ACTION_WIDTH))
-                .on_hover_text(format!("Remove the agent by deleting the {NAMESPACE} namespace"))
+                .add(super::Button::new("Agents", p).min_width(HEADER_ACTION_WIDTH))
+                .on_hover_text("View nodes, upgrade or uninstall the agent")
                 .clicked()
             {
-                state.confirm_uninstall = !state.confirm_uninstall;
+                state.manage = true;
+                state.status_at = None;
+                state.agent_list = if state.fixed {
+                    state.feed.as_ref().map(|feed| {
+                        Ok(feed
+                            .lock()
+                            .unwrap()
+                            .nodes
+                            .keys()
+                            .map(|node| observe::AgentInfo {
+                                pod: AgentPod {
+                                    name: format!("kaleido-agent-{node}"),
+                                    node: node.clone(),
+                                },
+                                image: status.image.clone(),
+                                ready: true,
+                            })
+                            .collect())
+                    })
+                } else {
+                    None
+                };
+                state.target_image = status.image.clone();
             }
             ui.add_space(space::M);
             if state.recording.is_some() {
-                if super::tool_button(ui, "Stop pcap", p).clicked() {
-                    state.recording = None;
+                if super::tool_button(ui, "Stop pcap", p).clicked()
+                    && let Some(recording) = state.recording.take()
+                {
+                    state.last_missed = recording.state.lock().unwrap().missed;
                 }
             } else {
                 let busy = state.rec_pick.is_some() || state.rec_start.is_some();

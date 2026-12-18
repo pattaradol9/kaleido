@@ -239,13 +239,61 @@ pub async fn uninstall(conn: Arc<Connection>) -> Result<()> {
     Ok(())
 }
 
+fn image_patch(set: &DaemonSet, expected: &str, target: &str) -> Result<Value> {
+    let labels = set.metadata.labels.as_ref().context("missing agent labels")?;
+    anyhow::ensure!(
+        labels.get(MANAGED_BY.0).map(String::as_str) == Some(MANAGED_BY.1)
+            && labels.get(APP_LABEL.0).map(String::as_str) == Some(APP_LABEL.1),
+        "not a Kaleido-managed agent"
+    );
+    let agent = set
+        .spec
+        .template
+        .spec
+        .as_ref()
+        .and_then(|s| s.containers.iter().find(|c| c.name == "agent"))
+        .context("missing agent container")?;
+    anyhow::ensure!(
+        agent.image.as_deref() == Some(expected),
+        "agent image changed, refresh and retry"
+    );
+    anyhow::ensure!(
+        !target.is_empty() && target != expected && !target.contains(char::is_whitespace),
+        "invalid or unchanged image"
+    );
+    let version = set
+        .metadata
+        .resource_version
+        .as_ref()
+        .context("missing resource version")?;
+    Ok(json!({"metadata":{"resourceVersion":version},
+        "spec":{"template":{"spec":{"containers":[{"name":"agent","image":target}]}}}}))
+}
+
+pub async fn upgrade(conn: Arc<Connection>, expected: String, target: String) -> Result<()> {
+    let namespaces: Api<Namespace> = Api::all(conn.client.clone());
+    anyhow::ensure!(
+        is_ours(&namespaces.get(NAMESPACE).await?),
+        "not a Kaleido-managed namespace"
+    );
+    let sets: Api<DaemonSet> = Api::namespaced(conn.client.clone(), NAMESPACE);
+    let patch = image_patch(&sets.get(DAEMONSET).await?, &expected, &target)?;
+    sets.patch(DAEMONSET, &PatchParams::default(), &Patch::Strategic(patch))
+        .await?;
+    Ok(())
+}
+
 pub async fn status(conn: Arc<Connection>) -> Result<Status> {
     let sets: Api<DaemonSet> = Api::namespaced(conn.client.clone(), NAMESPACE);
     let Some(set) = sets.get_opt(DAEMONSET).await? else {
         return Ok(Status::absent());
     };
     let status = set.status.unwrap_or_default();
-    let container = set.spec.template.spec.and_then(|s| s.containers.into_iter().next());
+    let container = set
+        .spec
+        .template
+        .spec
+        .and_then(|s| s.containers.into_iter().find(|c| c.name == "agent"));
     let flag = |name: &str| {
         container
             .as_ref()
@@ -271,25 +319,62 @@ pub struct AgentPod {
     pub node: String,
 }
 
-/// The agent pods that are running and ready.
-pub async fn agent_pods(conn: &Connection) -> Result<Vec<AgentPod>> {
+#[derive(Debug, Clone)]
+pub struct AgentInfo {
+    pub pod: AgentPod,
+    pub image: String,
+    pub ready: bool,
+}
+
+pub async fn agents(conn: &Connection) -> Result<Vec<AgentInfo>> {
     let pods: Api<Pod> = Api::namespaced(conn.client.clone(), NAMESPACE);
     let selector = format!("{}={}", APP_LABEL.0, APP_LABEL.1);
     let list = pods.list(&ListParams::default().labels(&selector)).await?;
-    Ok(list
-        .items
-        .into_iter()
-        .filter(|p| {
-            p.status
+    let mut agents = Vec::new();
+    for p in list.items {
+        if p.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
+        let Some(spec) = p.spec else { continue };
+        let Some(agent) = spec.containers.iter().find(|c| c.name == "agent") else {
+            continue;
+        };
+        let node = spec.node_name.unwrap_or_default();
+        let ready = !node.is_empty()
+            && p.status
                 .as_ref()
                 .and_then(|s| s.conditions.as_ref())
-                .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
-        })
-        .map(|p| AgentPod {
-            name: p.metadata.name.unwrap_or_default(),
-            node: p.spec.and_then(|s| s.node_name).unwrap_or_default(),
-        })
-        .collect())
+                .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+        agents.push(AgentInfo {
+            pod: AgentPod {
+                name: p.metadata.name.unwrap_or_default(),
+                node,
+            },
+            image: agent.image.clone().unwrap_or_default(),
+            ready,
+        });
+    }
+    agents.sort_by(|a, b| a.pod.node.cmp(&b.pod.node));
+    Ok(agents)
+}
+
+fn ready_agents(agents: Vec<AgentInfo>) -> Vec<AgentPod> {
+    let mut pods: Vec<_> = agents.into_iter().filter(|a| a.ready).map(|a| a.pod).collect();
+    pods.dedup_by(|a, b| a.node == b.node);
+    pods
+}
+
+pub async fn agent_pods(conn: &Connection) -> Result<Vec<AgentPod>> {
+    Ok(ready_agents(agents(conn).await?))
+}
+
+async fn rediscover(conn: &Connection, pod: &mut AgentPod) {
+    // Keep the old address on a transient list failure. A port-forward can still work.
+    if let Ok(pods) = agent_pods(conn).await
+        && let Some(replacement) = pods.into_iter().find(|p| p.node == pod.node)
+    {
+        *pod = replacement;
+    }
 }
 
 /// One captured exchange.
@@ -459,7 +544,13 @@ impl Capture {
 }
 
 /// Keeps one agent's stream flowing, reconnecting when it drops.
-async fn session(conn: Arc<Connection>, pod: AgentPod, ips: Vec<String>, feed: Arc<Mutex<Feed>>, ctx: egui::Context) {
+async fn session(
+    conn: Arc<Connection>,
+    mut pod: AgentPod,
+    ips: Vec<String>,
+    feed: Arc<Mutex<Feed>>,
+    ctx: egui::Context,
+) {
     let repaint = || ctx.request_repaint_after(Duration::from_millis(80));
     loop {
         let result = stream(&conn, &pod, &ips, &feed, &repaint).await;
@@ -470,6 +561,7 @@ async fn session(conn: Arc<Connection>, pod: AgentPod, ips: Vec<String>, feed: A
         feed.lock().unwrap().set_node(&pod.node, NodeState::Failed(message));
         repaint();
         tokio::time::sleep(Duration::from_secs(3)).await;
+        rediscover(&conn, &mut pod).await;
         feed.lock().unwrap().set_node(&pod.node, NodeState::Connecting);
     }
 }
@@ -500,7 +592,11 @@ async fn stream(
         };
         let mut feed = feed.lock().unwrap();
         match event {
-            Event::Hello { .. } => feed.set_node(&pod.node, NodeState::Capturing),
+            Event::Hello { version, .. } => {
+                feed.notes
+                    .insert((pod.node.clone(), "Version".into()), format!("Version: {version}"));
+                feed.set_node(&pod.node, NodeState::Capturing);
+            }
             Event::Http(h) => feed.push(Traffic::Http(*h)),
             Event::Dns(d) => feed.push(Traffic::Dns(*d)),
             Event::Query(q) => feed.push(Traffic::Query(*q)),
@@ -541,6 +637,7 @@ pub async fn resolver_when_ready(conn: &Connection) -> Resolver {
 /// What a pcap recording has written so far.
 #[derive(Default)]
 pub struct RecordingState {
+    pub missed: u64,
     pub packets: u64,
     pub bytes: u64,
     pub error: Option<String>,
@@ -609,7 +706,7 @@ impl Recording {
 
 async fn record(
     conn: Arc<Connection>,
-    pod: AgentPod,
+    mut pod: AgentPod,
     ips: Vec<String>,
     state: Arc<Mutex<RecordingState>>,
     ctx: egui::Context,
@@ -623,6 +720,7 @@ async fn record(
         state.lock().unwrap().error = Some(message);
         ctx.request_repaint();
         tokio::time::sleep(Duration::from_secs(3)).await;
+        rediscover(&conn, &mut pod).await;
     }
 }
 
@@ -638,15 +736,24 @@ async fn record_once(
     let socket = forwarder
         .take_stream(AGENT_PORT)
         .context("port-forward stream missing")?;
-    let (mut read, mut write) = tokio::io::split(socket);
+    let (read, mut write) = tokio::io::split(socket);
     let mut command = serde_json::to_string(&Command {
         ips: ips.to_vec(),
         pcap: true,
+        report_loss: true,
         ..Default::default()
     })?;
     command.push('\n');
     write.write_all(command.as_bytes()).await?;
 
+    receive_recording(read, state, ctx).await
+}
+
+async fn receive_recording(
+    mut read: impl tokio::io::AsyncRead + Unpin,
+    state: &Mutex<RecordingState>,
+    ctx: &egui::Context,
+) -> Result<()> {
     // The file header, or (if the agent refused) a line of JSON saying why.
     let mut header = [0u8; 24];
     read.read_exact(&mut header[..4]).await?;
@@ -676,6 +783,11 @@ async fn record_once(
     let mut record = [0u8; 16];
     loop {
         read.read_exact(&mut record).await?;
+        if let Some(missed) = kaleido_observe_proto::missed_records(&record) {
+            let mut st = state.lock().unwrap();
+            st.missed = st.missed.saturating_add(missed);
+            continue;
+        }
         let len = u32::from_le_bytes([record[8], record[9], record[10], record[11]]) as usize;
         if len > MAX_RECORD {
             bail!("the agent sent a damaged recording");
@@ -1014,6 +1126,64 @@ mod tests {
             ready,
             ..Status::absent()
         }
+    }
+
+    #[tokio::test]
+    async fn loss_markers_never_reach_the_pcap_file() {
+        let mut wire = vec![0; 24];
+        wire[..4].copy_from_slice(&PCAP_MAGIC);
+        wire.extend(kaleido_observe_proto::loss_marker(17));
+        let mut record = [0; 16];
+        record[8] = 1;
+        record[12] = 1;
+        wire.extend(record);
+        wire.push(42);
+        let state = Mutex::new(RecordingState::default());
+        let err = receive_recording(wire.as_slice(), &state, &egui::Context::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        let st = state.lock().unwrap();
+        assert_eq!((st.missed, st.packets, st.bytes), (17, 1, 41));
+    }
+
+    #[test]
+    fn upgrade_only_changes_the_managed_image() {
+        let opts = InstallOptions {
+            image: "repo:old".into(),
+            redact: true,
+            tls: true,
+            mesh: true,
+        };
+        let mut set: DaemonSet = serde_json::from_value(daemonset_manifest(&opts)).unwrap();
+        set.metadata.resource_version = Some("42".into());
+        let patch = image_patch(&set, "repo:old", "repo:new").unwrap();
+        assert_eq!(patch["metadata"]["resourceVersion"], "42");
+        assert_eq!(
+            patch["spec"]["template"]["spec"]["containers"],
+            json!([{"name":"agent","image":"repo:new"}])
+        );
+        assert!(image_patch(&set, "repo:stale", "repo:new").is_err());
+        set.metadata.labels = None;
+        assert!(image_patch(&set, "repo:old", "repo:new").is_err());
+    }
+
+    #[test]
+    fn one_ready_agent_per_node_during_rollout() {
+        let agent = |name: &str, ready| AgentInfo {
+            pod: AgentPod {
+                name: name.into(),
+                node: "node".into(),
+            },
+            image: String::new(),
+            ready,
+        };
+        let pods = ready_agents(vec![agent("old", false), agent("new", true), agent("duplicate", true)]);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].name, "new");
     }
 
     #[test]

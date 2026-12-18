@@ -583,17 +583,22 @@ const CARD_HEIGHT: f32 = 128.0;
 
 /// The grid of cluster cards, in kubeconfig order. Starring a card doesn't move it.
 fn grid(ui: &mut egui::Ui, app: &App, rows: &[ClusterEntry], p: &Palette, actions: &mut Vec<Action>) {
-    let gap = space::M;
+    let gap = super::CARD_GAP;
+    let page_width = ui.available_width();
     // The scroll bar sits in the page's gutter, like every other scrolling page.
-    super::scroll_to_edge(ui, space::XXL, |ui| {
+    super::scroll_to_edge(ui, super::pad::PAGE_X, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
         // As many cards per row as fit at a readable width; the row shares the width evenly.
-        let avail = ui.available_width();
+        let avail = ui.available_width().min(page_width);
         let cols = (((avail + gap) / (MIN_CARD + gap)).floor() as usize).max(1);
-        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(MAX_CARD);
+        let stride = ((avail + gap) / cols as f32).min(MAX_CARD + gap);
         for chunk in rows.chunks(cols) {
             ui.horizontal_top(|ui| {
-                for c in chunk {
+                // Anchor each right edge to the row so pixel rounding cannot accumulate.
+                let left = ui.cursor().left();
+                for (index, c) in chunk.iter().enumerate() {
+                    let right = left + stride * (index + 1) as f32 - gap;
+                    let card_w = right - ui.cursor().left();
                     ui.vertical(|ui| {
                         ui.set_width(card_w);
                         cluster_card(ui, app, c, card_w, p, actions);
@@ -636,7 +641,7 @@ fn cluster_card(ui: &mut egui::Ui, app: &App, c: &ClusterEntry, width: f32, p: &
             }
             ui.add_space(space::S);
             // Leave room for the star and the gap before it, or the card grows past its column.
-            let text_w = ui.available_width() - super::size::CONTROL - space::S;
+            let text_w = ui.available_width() - size::CONTROL - ui.spacing().item_spacing.x;
             // Set the width, not just the space: the star then sits in the same place on every card.
             ui.scope(|ui| {
                 ui.set_width(text_w);

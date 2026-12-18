@@ -19,6 +19,20 @@ pub const APP_LABEL: (&str, &str) = ("app.kubernetes.io/name", "kaleido-agent");
 /// Port the agent listens on, on the node's loopback only.
 pub const AGENT_PORT: u16 = 7788;
 
+/// A reserved record length that can never be a captured packet. The first eight
+/// bytes carry the number of missed records instead of the timestamp.
+pub fn loss_marker(missed: u64) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&missed.to_le_bytes());
+    bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes
+}
+
+pub fn missed_records(header: &[u8; 16]) -> Option<u64> {
+    (header[8..12] == u32::MAX.to_le_bytes() && header[12..] == [0; 4])
+        .then(|| u64::from_le_bytes(header[..8].try_into().unwrap()))
+}
+
 pub fn default_image() -> String {
     format!("{IMAGE_REPO}:{AGENT_VERSION}")
 }
@@ -37,6 +51,9 @@ pub struct Command {
     /// type RAW, so each record starts at the IP header) that runs until the client hangs up.
     #[serde(default)]
     pub pcap: bool,
+    /// Opt in to wire-only loss markers. Older agents ignore this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_loss: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -246,6 +263,13 @@ mod tests {
     fn command_defaults_to_all_traffic() {
         let cmd: Command = serde_json::from_str("{}").unwrap();
         assert!(cmd.ips.is_empty());
+        assert!(!cmd.report_loss);
+    }
+
+    #[test]
+    fn loss_markers_are_distinct_from_packets() {
+        assert_eq!(missed_records(&loss_marker(1 << 35)), Some(1 << 35));
+        assert_eq!(missed_records(&[0; 16]), None);
     }
 
     #[test]

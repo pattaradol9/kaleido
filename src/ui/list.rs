@@ -709,7 +709,7 @@ pub fn show(
                         .header(size::TABLE_HEADER, |mut header| {
                             header.col(|ui| {
                                 let mut on = all_checked;
-                                if super::checkbox_centered(ui, &mut on, p).changed() {
+                                if super::checkbox_centered(ui, &mut on, "Select all", p).changed() {
                                     check_all = Some(on);
                                 }
                             });
@@ -765,7 +765,14 @@ pub fn show(
                                     .is_some_and(|s| s.key == key && s.namespace == r.namespace && s.name == r.name);
                                 row.col(|ui| {
                                     let mut on = list.checked.contains(&id);
-                                    if super::checkbox_centered(ui, &mut on, p).changed() {
+                                    if super::checkbox_centered(
+                                        ui,
+                                        &mut on,
+                                        &format!("Select {}/{}", r.namespace, r.name),
+                                        p,
+                                    )
+                                    .changed()
+                                    {
                                         toggled.push((id.clone(), on));
                                     }
                                 });

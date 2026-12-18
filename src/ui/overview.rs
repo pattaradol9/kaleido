@@ -1137,7 +1137,14 @@ pub fn forwards(
                 let key = if saved.target == Target::Pod { "Pod" } else { "Service" };
                 if column == 0 {
                     let mut checked = selected.contains(saved);
-                    if super::checkbox_centered(ui, &mut checked, p).changed() {
+                    if super::checkbox_centered(
+                        ui,
+                        &mut checked,
+                        &format!("Select {}/{} port {}", saved.namespace, saved.name, saved.local_port),
+                        p,
+                    )
+                    .changed()
+                    {
                         selected.retain(|item| item != saved);
                         if checked {
                             selected.push(saved.clone());

@@ -9,7 +9,7 @@ use anyhow::Result;
 use kaleido_observe_proto::{AGENT_PORT, AGENT_VERSION, Command, Event};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::capture::Packets;
 use crate::engine::Engine;
@@ -39,7 +39,14 @@ pub struct Config {
     pub mesh: bool,
 }
 
+struct Subscription {
+    events: broadcast::Receiver<Arc<Event>>,
+    interfaces: Vec<String>,
+    ended: watch::Receiver<()>,
+}
+
 struct Running {
+    ended: watch::Receiver<()>,
     stop: Arc<AtomicBool>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -65,10 +72,23 @@ impl Hub {
     }
 
     /// Registers a client and starts capturing if it is the first. Returns the interfaces in use.
-    fn join(&self) -> Result<(broadcast::Receiver<Arc<Event>>, Vec<String>)> {
+    fn join(&self) -> Result<Subscription> {
         let mut state = self.state.lock().unwrap();
         let rx = self.events.subscribe();
-        if state.1.is_none() {
+        if let Some(running) = &state.1
+            && running.ended.has_changed().is_ok()
+        {
+            let ended = running.ended.clone();
+            state.0 += 1;
+            return Ok(Subscription {
+                events: rx,
+                interfaces: Vec::new(),
+                ended,
+            });
+        }
+        // A terminated worker may still have clients unwinding. Keep their reference count.
+        let (lifetime, ended) = watch::channel(());
+        {
             let packets = Packets::open()?;
             let interfaces = packets.interfaces.clone();
             let stop = Arc::new(AtomicBool::new(false));
@@ -80,15 +100,24 @@ impl Hub {
                 let (tls, mesh) = (self.config.tls, self.config.mesh);
                 let node = self.config.node.clone();
                 let redact = self.config.redact;
-                std::thread::spawn(move || run(packets, engine, tx, raw, (tls, mesh.then_some((node, redact))), stop))
+                std::thread::spawn(move || {
+                    let _lifetime = lifetime;
+                    run(packets, engine, tx, raw, (tls, mesh.then_some((node, redact))), stop)
+                })
             };
-            state.1 = Some(Running { stop, thread });
+            state.1 = Some(Running {
+                stop,
+                thread,
+                ended: ended.clone(),
+            });
             tracing::info!(?interfaces, "capture started");
-            state.0 = 1;
-            return Ok((rx, interfaces));
+            state.0 += 1;
+            Ok(Subscription {
+                events: rx,
+                interfaces,
+                ended,
+            })
         }
-        state.0 += 1;
-        Ok((rx, Vec::new()))
     }
 
     /// Unregisters a client and stops capturing when none are left.
@@ -237,11 +266,16 @@ pub async fn serve(hub: Arc<Hub>, bind: &str) -> Result<()> {
 
 async fn client(hub: Arc<Hub>, socket: TcpStream) -> Result<()> {
     let (read, mut write) = socket.into_split();
-    let mut lines = BufReader::new(read).lines();
-    let command: Command = match lines.next_line().await? {
-        Some(line) if !line.trim().is_empty() => serde_json::from_str(&line)?,
-        _ => Command::default(),
-    };
+    use tokio::io::AsyncReadExt as _;
+    let mut reader = BufReader::new(read);
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        (&mut reader).take(256 * 1024).read_line(&mut line),
+    )
+    .await??;
+    anyhow::ensure!(line.ends_with('\n'), "missing or oversized command");
+    let command: Command = serde_json::from_str(&line)?;
     let ips: Vec<String> = command.ips;
 
     if command.probe {
@@ -255,14 +289,21 @@ async fn client(hub: Arc<Hub>, socket: TcpStream) -> Result<()> {
     }
 
     if command.pcap {
-        return pcap_client(hub, write, lines, &ips).await;
+        let Ok(wanted) = parse_filter(&ips) else {
+            let error = Event::Error {
+                message: "Invalid IP address in capture filter".into(),
+            };
+            write.write_all(error.to_line().as_bytes()).await?;
+            return Ok(());
+        };
+        return pcap_client(hub, write, reader, &wanted, command.report_loss).await;
     }
 
     let joined = {
         let hub = hub.clone();
         tokio::task::spawn_blocking(move || hub.join()).await?
     };
-    let (mut rx, interfaces) = match joined {
+    let mut subscription = match joined {
         Ok(joined) => joined,
         Err(err) => {
             let event = Event::Error {
@@ -272,7 +313,7 @@ async fn client(hub: Arc<Hub>, socket: TcpStream) -> Result<()> {
             return Ok(());
         }
     };
-    let result = stream(&hub, &mut rx, &mut write, &mut lines, &ips, interfaces).await;
+    let result = stream(&hub, &mut subscription, &mut write, &mut reader, &ips).await;
     let hub2 = hub.clone();
     let _ = tokio::task::spawn_blocking(move || hub2.leave()).await;
     result
@@ -301,9 +342,29 @@ pub fn pcap_record(raw: &Raw) -> Vec<u8> {
     r
 }
 
+fn parse_filter(ips: &[String]) -> Result<Vec<IpAddr>, std::net::AddrParseError> {
+    ips.iter().map(|ip| ip.parse()).collect()
+}
+
+// Only the network header is needed. Snaplen can truncate the payload, and
+// raw captures also include fragments and protocols other than TCP and UDP.
+fn endpoints(data: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    match data.first()? >> 4 {
+        4 => Some((
+            IpAddr::from(<[u8; 4]>::try_from(data.get(12..16)?).ok()?),
+            IpAddr::from(<[u8; 4]>::try_from(data.get(16..20)?).ok()?),
+        )),
+        6 => Some((
+            IpAddr::from(<[u8; 16]>::try_from(data.get(8..24)?).ok()?),
+            IpAddr::from(<[u8; 16]>::try_from(data.get(24..40)?).ok()?),
+        )),
+        _ => None,
+    }
+}
+
 /// Whether a packet touches one of `ips` (or `ips` is empty).
 pub fn raw_wanted(raw: &Raw, ips: &[IpAddr]) -> bool {
-    ips.is_empty() || crate::packet::parse(&raw.data).is_some_and(|p| ips.contains(&p.src) || ips.contains(&p.dst))
+    ips.is_empty() || endpoints(&raw.data).is_some_and(|(src, dst)| ips.contains(&src) || ips.contains(&dst))
 }
 
 /// Streams a pcap file until the client hangs up. A refusal is a line of JSON instead of the header,
@@ -311,38 +372,43 @@ pub fn raw_wanted(raw: &Raw, ips: &[IpAddr]) -> bool {
 async fn pcap_client(
     hub: Arc<Hub>,
     mut write: tokio::net::tcp::OwnedWriteHalf,
-    mut lines: tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
-    ips: &[String],
+    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    wanted: &[IpAddr],
+    report_loss: bool,
 ) -> Result<()> {
-    let wanted: Vec<IpAddr> = ips.iter().filter_map(|ip| ip.parse().ok()).collect();
     let joined = {
         let hub = hub.clone();
         tokio::task::spawn_blocking(move || hub.join()).await?
     };
-    if let Err(err) = joined {
-        let event = Event::Error {
-            message: err.to_string(),
-        };
-        write.write_all(event.to_line().as_bytes()).await?;
-        return Ok(());
-    }
+    let mut ended = match joined {
+        Ok(subscription) => subscription.ended,
+        Err(err) => {
+            let event = Event::Error {
+                message: err.to_string(),
+            };
+            write.write_all(event.to_line().as_bytes()).await?;
+            return Ok(());
+        }
+    };
     let mut rx = hub.raw.subscribe();
     hub.raw_clients.fetch_add(1, Ordering::Relaxed);
     let result = async {
         write.write_all(&pcap_header()).await?;
         loop {
             tokio::select! {
-                line = lines.next_line() => {
-                    if line?.is_none() { return anyhow::Ok(()); }
-                }
+                _ = ended.changed() => return anyhow::Ok(()),
+                _ = reader.fill_buf() => return Ok(()),
                 raw = rx.recv() => match raw {
                     Ok(raw) => {
-                        if raw_wanted(&raw, &wanted) {
+                        if raw_wanted(&raw, wanted) {
                             write.write_all(&pcap_record(&raw)).await?;
                         }
                     }
-                    // A slow reader loses packets, which a capture file can't note; carry on.
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        if report_loss {
+                            write.write_all(&kaleido_observe_proto::loss_marker(missed)).await?;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
@@ -357,25 +423,23 @@ async fn pcap_client(
 
 async fn stream(
     hub: &Hub,
-    rx: &mut broadcast::Receiver<Arc<Event>>,
+    subscription: &mut Subscription,
     write: &mut tokio::net::tcp::OwnedWriteHalf,
-    lines: &mut tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     ips: &[String],
-    interfaces: Vec<String>,
 ) -> Result<()> {
     let hello = Event::Hello {
         node: hub.config.node.clone(),
         version: AGENT_VERSION.into(),
-        interfaces,
+        interfaces: std::mem::take(&mut subscription.interfaces),
     };
     write.write_all(hello.to_line().as_bytes()).await?;
     loop {
         tokio::select! {
             // The client hanging up (or sending anything) is the signal to stop.
-            line = lines.next_line() => {
-                if line?.is_none() { return Ok(()); }
-            }
-            event = rx.recv() => {
+            _ = reader.fill_buf() => return Ok(()),
+            _ = subscription.ended.changed() => return Ok(()),
+            event = subscription.events.recv() => {
                 match event {
                     Ok(event) => {
                         if wanted(&event, ips) {
@@ -479,6 +543,64 @@ mod tests {
         assert!(raw_wanted(&raw, &[]));
         assert!(raw_wanted(&raw, &["10.0.0.2".parse().unwrap()]));
         assert!(!raw_wanted(&raw, &["10.0.0.9".parse().unwrap()]));
+    }
+
+    #[tokio::test]
+    async fn worker_exit_closes_a_quiet_recording() {
+        use tokio::io::AsyncReadExt as _;
+        let hub = Hub::new(Config {
+            node: "test".into(),
+            redact: true,
+            tls: false,
+            mesh: false,
+        });
+        let (lifetime, ended) = watch::channel(());
+        hub.state.lock().unwrap().1 = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            ended,
+            thread: std::thread::spawn(|| {}),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(client(hub.clone(), peer));
+        socket.write_all(b"{\"pcap\":true}\n").await.unwrap();
+        let mut header = [0; 24];
+        socket.read_exact(&mut header).await.unwrap();
+        assert_eq!(header.as_slice(), pcap_header());
+        drop(lifetime);
+        tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(hub.raw_clients.load(Ordering::Relaxed), 0);
+        assert!(hub.state.lock().unwrap().1.is_none());
+    }
+
+    #[test]
+    fn invalid_addresses_never_broaden_a_capture() {
+        assert!(parse_filter(&["bad".into()]).is_err());
+        assert!(parse_filter(&["::1".into(), "bad".into()]).is_err());
+        assert!(parse_filter(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scoped_capture_keeps_truncated_packets() {
+        let mut data = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2]);
+        data[2..4].copy_from_slice(&32000u16.to_be_bytes());
+        data.resize(SNAPLEN, 0);
+        let mut raw = Raw {
+            ts_us: 0,
+            data,
+            full_len: 32000,
+        };
+        assert!(raw_wanted(&raw, &["10.0.0.1".parse().unwrap()]));
+        raw.data[0] = 0x60;
+        raw.data[4..6].copy_from_slice(&31960u16.to_be_bytes());
+        raw.data[24..40].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        assert!(raw_wanted(&raw, &["::1".parse().unwrap()]));
+        assert!(!raw_wanted(&raw, &["::2".parse().unwrap()]));
     }
 
     #[test]

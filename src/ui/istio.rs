@@ -14,8 +14,8 @@ use crate::app::{Action, ClusterView};
 use crate::k8s::conn::Connection;
 use crate::k8s::helm::{Chart, Helm, Release};
 use crate::k8s::istio::{
-    self, Action as StepAction, Config, Driver, Istioctl, Mesh, Mode, NamespaceInfo, Planned, REPO_NAME, ReleaseRef,
-    Severity, Step,
+    self, Action as StepAction, Config, Driver, IngressService, Istioctl, Mesh, Mode, NamespaceInfo, Planned,
+    REPO_NAME, ReleaseRef, Severity, Step,
 };
 use crate::k8s::istio_history::{self, Record, StepState};
 use crate::settings::Settings;
@@ -760,8 +760,76 @@ const INSTALL_PROFILES: &[(&str, &str)] = &[
     ("preview", "experimental features"),
     ("openshift", "OpenShift"),
     ("remote", "remote cluster"),
-    ("external", "external control plane"),
+    ("stable", "stable features"),
 ];
+
+fn profiles(helm: bool, upgrade: bool, keep: &str) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    if upgrade {
+        items.push(("".into(), "Use install configuration".into()));
+    }
+    for &(name, detail) in INSTALL_PROFILES {
+        if helm && matches!(name, "minimal" | "empty" | "openshift") {
+            continue;
+        }
+        // Switching mesh architecture or removing the control plane is not a version upgrade.
+        // The detected profile stays on the list, so an ambient mesh can keep upgrading as ambient.
+        if upgrade && matches!(name, "empty" | "remote" | "ambient") && name != keep {
+            continue;
+        }
+        items.push((name.into(), detail.into()));
+    }
+    items
+}
+
+fn profile_picker(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    helm: bool,
+    upgrade: bool,
+    keep: &str,
+    width: f32,
+    p: &Palette,
+) {
+    let mut items = profiles(helm, upgrade, keep);
+    let chosen = items.iter().position(|(name, _)| name == value);
+    if upgrade {
+        items[0] = ("No override".into(), String::new());
+    }
+    let label = if value.is_empty() {
+        "No override"
+    } else {
+        value.as_str()
+    };
+    if let Some(i) = super::select_menu(ui, label, width, &items, chosen, p) {
+        *value = if upgrade && i == 0 {
+            String::new()
+        } else {
+            items[i].0.clone()
+        };
+    }
+}
+
+fn ingress_picker(ui: &mut egui::Ui, value: &mut Option<IngressService>, fallback: &str, width: f32, p: &Palette) {
+    let mut items = vec![(fallback.to_string(), String::new())];
+    items.extend(IngressService::ALL.map(|service| {
+        (
+            service.name().to_owned(),
+            match service {
+                IngressService::LoadBalancer => "Cloud load balancer",
+                IngressService::ClusterIP => "Internal only",
+                IngressService::NodePort => "Port on each node",
+            }
+            .to_string(),
+        )
+    }));
+    let selected = value
+        .and_then(|t| IngressService::ALL.iter().position(|v| *v == t))
+        .map_or(0, |i| i + 1);
+    if let Some(i) = super::select_menu(ui, &items[selected].0, width, &items, Some(selected), p) {
+        *value = i.checked_sub(1).map(|i| IngressService::ALL[i]);
+    }
+}
 
 const OPERATOR_TEMPLATE: &str = "apiVersion: install.istio.io/v1alpha1
 kind: IstioOperator
@@ -793,6 +861,7 @@ enum Method {
 struct Snap {
     method: Method,
     profile: String,
+    ingress: Option<IngressService>,
     revision: String,
     cni: bool,
     platform: Option<&'static str>,
@@ -802,6 +871,7 @@ struct Snap {
 struct InstallForm {
     method: Method,
     profile: String,
+    ingress: Option<IngressService>,
     revision: String,
     /// Set once the revision was typed, so a version choice no longer rewrites it.
     revision_edited: bool,
@@ -836,6 +906,7 @@ impl Default for InstallForm {
         Self {
             method: Method::default(),
             profile: "default".into(),
+            ingress: None,
             revision: String::new(),
             revision_edited: false,
             filled_from: String::new(),
@@ -941,6 +1012,7 @@ impl InstallForm {
         Snap {
             method: self.method,
             profile: self.profile.clone(),
+            ingress: self.ingress,
             revision: self.revision.trim().to_string(),
             cni: self.cni_on(),
             platform: self
@@ -970,6 +1042,26 @@ impl InstallForm {
                 root.entry("kind").or_insert_with(|| json!("IstioOperator"));
                 let spec = child(root, "spec")?;
                 spec.insert("profile".into(), json!(snap.profile));
+                if let Some(service) = snap.ingress {
+                    istio::set_ingress(spec, service).map_err(|e| e.to_string())?;
+                } else if self.snap.as_ref().is_some_and(|old| old.ingress.is_some())
+                    && let Some(gateways) = spec
+                        .get_mut("components")
+                        .and_then(|v| v["ingressGateways"].as_array_mut())
+                {
+                    gateways.retain_mut(|g| {
+                        if g["name"] != istio::INGRESS_NAME {
+                            return true;
+                        }
+                        if let Some(svc) = g.pointer_mut("/k8s/service").and_then(Value::as_object_mut) {
+                            svc.remove("type");
+                        }
+                        *g != json!({"name":istio::INGRESS_NAME,"enabled":true,"k8s":{"service":{}}})
+                    });
+                    if gateways.is_empty() {
+                        child(spec, "components")?.remove("ingressGateways");
+                    }
+                }
                 if snap.revision.is_empty() {
                     spec.remove("revision");
                 } else {
@@ -1053,6 +1145,19 @@ impl InstallForm {
             }
             Method::Helm => (doc.clone(), doc["pilot"]["cni"]["enabled"].as_bool()),
         };
+        if self.method == Method::Istioctl {
+            self.ingress = spec["components"]["ingressGateways"]
+                .as_array()
+                .and_then(|gs| {
+                    gs.iter()
+                        .find(|g| g["name"] == istio::INGRESS_NAME && g["enabled"] != false)
+                })
+                .and_then(|g| {
+                    IngressService::ALL
+                        .into_iter()
+                        .find(|t| g["k8s"]["service"]["type"] == t.name())
+                });
+        }
         self.profile = spec["profile"].as_str().unwrap_or("default").to_string();
         self.revision = spec["revision"].as_str().unwrap_or("").to_string();
         let auto = revision_for(&self.version());
@@ -1091,6 +1196,9 @@ impl InstallForm {
         }
         if self.method == Method::Istioctl && doc["kind"] != "IstioOperator" {
             return Err("The manifest must be an IstioOperator (kind: IstioOperator).".into());
+        }
+        if self.method == Method::Istioctl && self.snap.as_ref() != Some(&self.snapshot()) {
+            return Err("Check the IstioOperator components before installing.".into());
         }
         Ok(self.doc.clone())
     }
@@ -1158,6 +1266,17 @@ impl InstallForm {
                     " && {helm} upgrade --install {name} {repo}/istiod -n {ns} --version {version} -f {} --wait",
                     file("values.yaml")
                 ));
+                if let Some(service) = self.ingress {
+                    command.push_str(&format!(
+                        " && {helm} install {} {repo}/gateway -n {ns} --version {version} --set service.type={}",
+                        istio::INGRESS_NAME,
+                        service.name()
+                    ));
+                    if !revision.is_empty() {
+                        command.push_str(&format!(" --set revision={revision}"));
+                    }
+                    command.push_str(" --wait");
+                }
                 if ambient {
                     command.push_str(&format!(
                         " && {helm} upgrade --install ztunnel {repo}/ztunnel -n {ns} --version {version} --wait"
@@ -1181,7 +1300,6 @@ fn d_insert(ctx: &egui::Context, id: egui::Id, state: Arc<Mutex<InstallForm>>) {
 /// The left side of the install dialog: what to install.
 fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Palette) {
     let gap = space::M;
-    let col = ((width - gap * 2.0) / 3.0).floor();
     let half = ((width - gap) / 2.0).floor();
     let field = |ui: &mut egui::Ui, title: &str, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
         ui.vertical(|ui| {
@@ -1194,13 +1312,19 @@ fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Pal
     super::section(ui, "Version", p);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        field(ui, "Install with", col, &mut |ui| {
+        field(ui, "Install with", half, &mut |ui| {
             let selected = usize::from(form.method == Method::Helm);
             if let Some(i) = super::segmented(ui, &["istioctl", "Helm"], selected, p) {
                 form.method = if i == 0 { Method::Istioctl } else { Method::Helm };
+                if !profiles(form.method == Method::Helm, false, "")
+                    .iter()
+                    .any(|(name, _)| *name == form.profile)
+                {
+                    form.profile = "default".into();
+                }
             }
         });
-        field(ui, "Istio version", col, &mut |ui| match form.method {
+        field(ui, "Istio version", half, &mut |ui| match form.method {
             Method::Istioctl => {
                 let loading = form.tools.loading();
                 let items: Vec<(String, String)> = form
@@ -1213,7 +1337,7 @@ fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Pal
                     None if loading => "Looking for istioctl…".into(),
                     None => "No istioctl found".into(),
                 };
-                if let Some(i) = super::select_menu(ui, &shown, col, &items, Some(form.tool), p) {
+                if let Some(i) = super::select_menu(ui, &shown, half, &items, Some(form.tool), p) {
                     form.tool = i;
                     form.tool_path = form.tools()[i].path.clone();
                 }
@@ -1234,23 +1358,38 @@ fn install_fields(ui: &mut egui::Ui, form: &mut InstallForm, width: f32, p: &Pal
                     "No versions".into()
                 };
                 let chosen = form.charts().iter().position(|c| c.version == form.chart);
-                if let Some(i) = super::select_menu(ui, &shown, col, &items, chosen, p) {
+                if let Some(i) = super::select_menu(ui, &shown, half, &items, chosen, p) {
                     form.chart = items[i].0.clone();
                 }
             }
         });
-        field(ui, "Profile", col, &mut |ui| {
-            let items: Vec<(String, String)> = INSTALL_PROFILES
-                .iter()
-                .map(|(n, d)| ((*n).to_string(), (*d).to_string()))
-                .collect();
-            let chosen = INSTALL_PROFILES.iter().position(|(n, _)| *n == form.profile);
-            let shown = form.profile.clone();
-            if let Some(i) = super::select_menu(ui, &shown, col, &items, chosen, p) {
-                form.profile = INSTALL_PROFILES[i].0.to_string();
-            }
+    });
+    ui.add_space(space::S);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        field(ui, "Profile", half, &mut |ui| {
+            profile_picker(ui, &mut form.profile, form.method == Method::Helm, false, "", half, p);
+        });
+        field(ui, "Ingress service", half, &mut |ui| {
+            let fallback = if form.method == Method::Helm {
+                "No gateway"
+            } else {
+                "Profile / YAML default"
+            };
+            ingress_picker(ui, &mut form.ingress, fallback, half, p);
         });
     });
+    if let Some(service) = form.ingress {
+        let hint = if form.method == Method::Helm {
+            format!(
+                "Install a separate istio-ingressgateway release in istio-system with service.type={}.",
+                service.name()
+            )
+        } else {
+            format!("Enable istio-ingressgateway with a {} Service.", service.name())
+        };
+        ui.add(egui::Label::new(RichText::new(hint).size(super::text::S).color(p.muted)).wrap());
+    }
     if form.method == Method::Istioctl && form.tools().is_empty() && !form.tools.loading() {
         ui.add_space(space::XS);
         ui.label(
@@ -2166,6 +2305,10 @@ fn install_config_source<'a>(w: &Wizard, mesh: &'a Mesh) -> Option<&'a istio::Co
 
 fn set_mode(cfg: &mut Config, mesh: &Mesh, mode: Mode) {
     cfg.mode = mode;
+    if cfg.driver == Driver::Helm {
+        cfg.ingress = None;
+        cfg.ingress_release = None;
+    }
     match mode {
         Mode::Promote => {
             if cfg.tag.is_empty() {
@@ -2348,8 +2491,13 @@ fn mesh_summary(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
             let drivers = [Driver::Helm, Driver::Istioctl];
             let labels = drivers.map(Driver::label);
             let selected = drivers.iter().position(|d| *d == w.cfg.driver).unwrap_or(0);
-            if let Some(index) = super::segmented(ui, &labels, selected, p) {
+            if let Some(index) = super::segmented(ui, &labels, selected, p)
+                && w.cfg.driver != drivers[index]
+            {
                 w.cfg.driver = drivers[index];
+                w.cfg.profile = mesh.upgrade_profile(w.cfg.driver).to_string();
+                w.cfg.ingress = None;
+                w.cfg.ingress_release = None;
             }
             let note = if w.cfg.driver == detected {
                 format!("Detected in this cluster: {}", detected.label())
@@ -2414,6 +2562,9 @@ fn settings_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, p:
         ui.add(egui::Label::new(RichText::new(w.cfg.mode.summary()).color(p.muted).size(12.0)).wrap());
 
         basics(ui, w, mesh, helm, &ctx, p);
+        if matches!(w.cfg.mode, Mode::InPlace | Mode::Canary) {
+            upgrade_components(ui, &mut w.cfg, mesh, p);
+        }
         if matches!(w.cfg.mode, Mode::Canary | Mode::Abort) {
             tags_section(ui, w, mesh, p);
         }
@@ -2761,6 +2912,10 @@ fn basics(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, ctx: &egu
                     let mut from = w.cfg.from.clone();
                     if revision_select(ui, &mut from, mesh, None, p) {
                         w.cfg.from = from;
+                        if w.cfg.driver == Driver::Helm {
+                            w.cfg.ingress = None;
+                            w.cfg.ingress_release = None;
+                        }
                         w.cfg.reset_selection(mesh);
                     }
                 } else {
@@ -2807,6 +2962,81 @@ fn basics(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, ctx: &egu
                 if revision_select(ui, &mut from, mesh, Some(&w.cfg.revision.clone()), p) {
                     w.cfg.from = from;
                     w.cfg.reset_selection(mesh);
+                }
+            });
+        }
+    });
+}
+
+/// What the running components say about the profile, shown beside the picker.
+fn profile_detected(mesh: &Mesh, driver: Driver) -> String {
+    let c = mesh.components;
+    if c.is_empty() && mesh.planes.is_empty() {
+        return "No component could be read from the cluster, so no profile is detected.".into();
+    }
+    let found = if c.is_empty() {
+        "istiod only".to_string()
+    } else {
+        c.describe()
+    };
+    match mesh.detected_profile() {
+        Some(profile) if mesh.upgrade_profile(driver).is_empty() => format!(
+            "Detected from the cluster ({found}): the {profile} profile. The Helm chart has no {profile} profile, so no override keeps its values."
+        ),
+        Some(profile) => format!("Detected from the cluster ({found}): the {profile} profile."),
+        None => format!("Detected in the cluster: {found}. They match no named profile; pick one to keep it."),
+    }
+}
+
+fn upgrade_components(ui: &mut egui::Ui, cfg: &mut Config, mesh: &Mesh, p: &Palette) {
+    let helm = cfg.driver == Driver::Helm;
+    let gateways = cfg.gateway_choices(mesh);
+    super::section(ui, "Profile and ingress", p);
+    super::card_rows(ui, p, |ui| {
+        let hint = if helm {
+            "No override uses the saved istiod values."
+        } else {
+            "No override uses the install YAML or istioctl defaults. Change it if the detected profile doesn't match what you have."
+        };
+        setting(ui, "Profile", hint, p, |ui| {
+            profile_picker(
+                ui,
+                &mut cfg.profile,
+                helm,
+                true,
+                mesh.upgrade_profile(cfg.driver),
+                ui.available_width(),
+                p,
+            );
+            ui.label(
+                RichText::new(profile_detected(mesh, cfg.driver))
+                    .color(p.muted)
+                    .size(super::text::S),
+            );
+        });
+        if helm && gateways.is_empty() {
+            setting(ui, "Ingress service", "", p, |ui| {
+                ui.label("No Helm gateway on this revision.");
+            });
+            return;
+        }
+        let hint = if helm {
+            "Only the selected gateway release changes Service type."
+        } else {
+            "Choosing a type enables istio-ingressgateway. No override follows the profile and YAML."
+        };
+        setting(ui, "Ingress service", hint, p, |ui| {
+            ingress_picker(ui, &mut cfg.ingress, "No service override", ui.available_width(), p);
+        });
+        if helm && cfg.ingress.is_some() {
+            setting(ui, "Gateway release", "", p, |ui| {
+                let items: Vec<_> = gateways.iter().map(|g| (g.name.clone(), g.namespace.clone())).collect();
+                let selected = gateways.iter().position(|g| Some(g) == cfg.ingress_release.as_ref());
+                let shown = selected
+                    .map(|i| format!("{}/{}", gateways[i].namespace, gateways[i].name))
+                    .unwrap_or_else(|| "Choose gateway".into());
+                if let Some(i) = super::select_menu(ui, &shown, ui.available_width(), &items, selected, p) {
+                    cfg.ingress_release = Some(gateways[i].clone());
                 }
             });
         }
@@ -3016,10 +3246,15 @@ fn install_config(ui: &mut egui::Ui, w: &mut Wizard, p: &Palette) {
         setting(
             ui,
             "Extra flags",
-            "Added to the command, for what the cluster doesn't keep, such as the profile",
+            "Extra flags take precedence over the install YAML",
             p,
             |ui| {
-                super::text_field(ui, &mut w.cfg.istioctl_args, "e.g. --set profile=default", 320.0);
+                super::text_field(
+                    ui,
+                    &mut w.cfg.istioctl_args,
+                    "e.g. --set meshConfig.accessLogFile=/dev/stdout",
+                    320.0,
+                );
             },
         );
     });
@@ -3590,6 +3825,52 @@ mod tests {
     use kube::api::DynamicObject;
     use serde_json::json;
 
+    #[test]
+    fn an_ambient_mesh_can_keep_its_profile_in_the_upgrade_picker() {
+        let names = |helm, keep| {
+            profiles(helm, true, keep)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert!(!names(false, "").contains(&"ambient".to_string()));
+        assert!(names(false, "ambient").contains(&"ambient".to_string()));
+        assert!(names(true, "ambient").contains(&"ambient".to_string()));
+        assert!(!names(true, "minimal").contains(&"minimal".to_string()));
+    }
+
+    #[test]
+    fn ingress_selection_tracks_yaml_and_helm_install() {
+        let mut form = InstallForm {
+            profile: "minimal".into(),
+            ingress: Some(IngressService::ClusterIP),
+            ..Default::default()
+        };
+        form.sync();
+        let yaml: serde_json::Value = serde_yaml_ng::from_str(&form.manifest().unwrap()).unwrap();
+        assert_eq!(
+            yaml["spec"]["components"]["ingressGateways"][0]["k8s"]["service"]["type"],
+            "ClusterIP"
+        );
+        form.doc = form.doc.replace("ClusterIP", "NodePort");
+        form.sync();
+        assert_eq!(form.ingress, Some(IngressService::NodePort));
+        form.ingress = None;
+        form.sync();
+        assert!(!form.manifest().unwrap().contains("ingressGateways"));
+        form.method = Method::Helm;
+        form.profile = "demo".into();
+        form.chart = "1.31.4".into();
+        form.revision = "canary".into();
+        form.sync();
+        assert!(!form.command("istioctl", "helm", None).contains("/gateway "));
+        form.ingress = Some(IngressService::LoadBalancer);
+        form.sync();
+        let command = form.command("istioctl", "helm", None);
+        assert!(command.contains("istio-release/gateway -n istio-system --version 1.31.4 --set service.type=LoadBalancer --set revision=canary"));
+        assert!(!form.doc.contains("service.type"));
+    }
+
     fn object(value: serde_json::Value) -> Arc<DynamicObject> {
         Arc::new(serde_json::from_value(value).unwrap())
     }
@@ -3639,6 +3920,19 @@ mod tests {
     fn a_canary_run_is_saved_with_its_plan_and_can_be_picked_up_again() {
         let mesh = before_canary();
         let mut record = canary_record(&mesh);
+        record.config.profile = "minimal".into();
+        record.config.ingress = Some(IngressService::NodePort);
+        record.planned = record.config.plan(&mesh);
+        let saved = serde_json::to_string(&record).unwrap();
+        let restored = Wizard::restore(&serde_json::from_str(&saved).unwrap(), &mesh);
+        assert_eq!(restored.cfg.ingress, Some(IngressService::NodePort));
+        assert_eq!(restored.cfg.profile, "minimal");
+        let mut old = serde_json::to_value(&record.config).unwrap();
+        for key in ["profile", "ingress", "ingress_release"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: Config = serde_json::from_value(old).unwrap();
+        assert!(legacy.profile.is_empty() && legacy.ingress.is_none());
         assert_eq!(record.cluster, "cluster-a");
         assert_eq!(record.steps.len(), record.planned.steps.len());
 

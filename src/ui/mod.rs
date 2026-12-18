@@ -780,7 +780,7 @@ pub fn data_table_with_selection(
                         if index == 0
                             && let Some(checked) = select_all.as_deref_mut()
                         {
-                            checkbox_centered(ui, checked, p).on_hover_text("Select all");
+                            checkbox_centered(ui, checked, "Select all", p).on_hover_text("Select all");
                             return;
                         }
                         caption(ui, title, p);
@@ -814,10 +814,21 @@ pub fn link(ui: &mut egui::Ui, text: &str, p: &Palette) -> bool {
     .clicked()
 }
 
+/// Reserve the whole control height before laying out the first label. A normal
+/// horizontal row starts at the interaction minimum and grows as buttons arrive.
+pub fn control_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), size::CONTROL),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add,
+    )
+    .inner
+}
+
 /// A page's row of buttons (Refresh and the like) with the gap that keeps it clear of the content
 /// below it. Every page with such a row goes through here, so the gap is the same everywhere.
 pub fn toolbar<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let result = ui.horizontal(add).inner;
+    let result = control_row(ui, add);
     ui.add_space(space::M);
     result
 }
@@ -972,6 +983,18 @@ pub fn field_fill(p: &Palette) -> egui::Color32 {
 /// A search field `width` wide with a drawn magnifier and a clear button. Returns the text
 /// edit's response.
 pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32, p: &Palette) -> egui::Response {
+    search_edit(ui, text, hint, width, p, |edit| edit).0.response.response
+}
+
+/// Search and query inputs share the same frame, text alignment and clear-button slot.
+fn search_edit(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    p: &Palette,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> (egui::text_edit::TextEditOutput, egui::Rect) {
     let frame = egui::Frame::new()
         .fill(field_fill(p))
         .stroke(Stroke::new(1.0, p.border))
@@ -994,13 +1017,15 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
                 // would push the button past the field's edge for a frame, widening a menu or
                 // panel sized to its content.
                 let clear = MINI_CLOSE + space::S;
-                let edit = ui.add(
+                let edit = configure(
                     egui::TextEdit::singleline(text)
                         .hint_text(hint)
                         .align(egui::Align2::LEFT_CENTER)
                         .frame(egui::Frame::NONE)
+                        .min_size(egui::vec2(0.0, size::CONTROL - 2.0))
                         .desired_width((ui.available_width() - clear).max(40.0)),
-                );
+                )
+                .show(ui);
                 if text.is_empty() {
                     ui.allocate_exact_size(egui::vec2(MINI_CLOSE, MINI_CLOSE), egui::Sense::hover());
                 } else if mini_close(ui, "Clear", p) {
@@ -1011,8 +1036,8 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
             .inner
         });
     let edit = frame.inner;
-    focus_ring(ui, frame.response.rect, edit.has_focus());
-    edit
+    focus_ring(ui, frame.response.rect, edit.response.has_focus());
+    (edit, frame.response.rect)
 }
 
 /// The outline a focused field gets: the same stroke egui gives a focused [`egui::TextEdit`].
@@ -1163,7 +1188,11 @@ impl<'p> Button<'p> {
 impl egui::Widget for Button<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let p = self.p;
-        let (height, pad, font) = (size::CONTROL, space::M, egui::FontId::new(13.0, crate::theme::medium()));
+        let (height, pad, font) = (
+            size::CONTROL,
+            space::M,
+            egui::FontId::new(text::M, crate::theme::medium()),
+        );
         let (base, border, text) = match self.variant {
             Variant::Secondary => (p.tint(p.text, p.panel, 0.06), p.border, p.text),
             Variant::Primary => (p.solid(p.accent, p.on_accent), Color32::TRANSPARENT, p.on_accent),
@@ -1471,12 +1500,12 @@ pub fn number_field_with<N: egui::emath::Numeric>(
     .inner
 }
 
-/// A square checkbox that fills with the accent colour when checked. egui's own one takes the
-/// widget corner radius, which turns its small box into a circle.
-/// A label-less checkbox centred in the width it is given, for a table's selection column.
-pub fn checkbox_centered(ui: &mut egui::Ui, checked: &mut bool, p: &Palette) -> egui::Response {
+/// A table selection checkbox with a name for assistive technologies.
+pub fn checkbox_centered(ui: &mut egui::Ui, checked: &mut bool, name: &str, p: &Palette) -> egui::Response {
     ui.add_space(((ui.available_width() - CHECKBOX_BOX) / 2.0).max(0.0));
-    checkbox(ui, checked, "", p)
+    let response = checkbox(ui, checked, "", p);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *checked, name));
+    response
 }
 
 const CHECKBOX_BOX: f32 = 15.0;
@@ -1529,8 +1558,11 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, p: &Palette)
         ui.painter()
             .layout_no_wrap(label.to_string(), egui::TextStyle::Body.resolve(ui.style()), p.text)
     });
-    let text_width = galley.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-    let size = egui::vec2(BOX + text_width, ui.spacing().interact_size.y);
+    let text_width = galley.as_ref().map_or(0.0, |g| g.size().x + space::S);
+    let height = galley
+        .as_ref()
+        .map_or(ui.spacing().interact_size.y, |g| size::CONTROL_S.max(g.size().y));
+    let size = egui::vec2(BOX + text_width, height);
     let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
     if response.clicked() {
         *checked = !*checked;
@@ -1543,7 +1575,7 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, p: &Palette)
         let b = paint_check_box(painter, rect.left(), rect.center().y, *checked, response.hovered(), p);
         if let Some(galley) = galley {
             painter.galley(
-                egui::pos2(b.right() + 8.0, rect.center().y - galley.size().y / 2.0),
+                egui::pos2(b.right() + space::S, rect.center().y - galley.size().y / 2.0),
                 galley,
                 p.text,
             );

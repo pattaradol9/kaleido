@@ -2335,7 +2335,7 @@ impl App {
                                     if *editing {
                                         header.col(|ui| {
                                             let mut all = remove.iter().all(|selected| *selected);
-                                            if ui::checkbox_centered(ui, &mut all, &p).changed() {
+                                            if ui::checkbox_centered(ui, &mut all, "Select all", &p).changed() {
                                                 remove.fill(all);
                                             }
                                         });
@@ -2352,7 +2352,15 @@ impl App {
                                         let forward = &group.forwards[i];
                                         if *editing {
                                             row.col(|ui| {
-                                                ui::checkbox_centered(ui, &mut remove[i], &p);
+                                                ui::checkbox_centered(
+                                                    ui,
+                                                    &mut remove[i],
+                                                    &format!(
+                                                        "Select {}/{} port {}",
+                                                        forward.namespace, forward.name, forward.local_port
+                                                    ),
+                                                    &p,
+                                                );
                                             });
                                         }
                                         let kind = if forward.target == Target::Pod {

@@ -1137,9 +1137,11 @@ fn font_definitions() -> egui::FontDefinitions {
         ("open-sans-medium", 500.0, medium()),
         ("open-sans-semibold", 600.0, semibold()),
     ] {
-        fonts
-            .font_data
-            .insert(name.into(), std::sync::Arc::new(variable_font(OPEN_SANS, weight)));
+        // Open Sans leaves more space above its capitals than below the baseline.
+        // Move the ink only, preserving the line box, caret and fallback font metrics.
+        let mut font = variable_font(OPEN_SANS, weight);
+        font.tweak.y_offset = -1.0;
+        fonts.font_data.insert(name.into(), std::sync::Arc::new(font));
         let mut chain = vec![name.to_string()];
         chain.extend(fallbacks.iter().cloned());
         fonts.families.insert(family, chain);
