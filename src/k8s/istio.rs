@@ -356,6 +356,10 @@ impl Default for PlanInput {
     }
 }
 
+fn default_system_namespace() -> String {
+    SYSTEM_NAMESPACE.into()
+}
+
 /// What one step does when it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
@@ -392,6 +396,8 @@ pub enum Action {
         tag: String,
         revision: String,
         version: String,
+        #[serde(default = "default_system_namespace")]
+        namespace: String,
     },
     /// Points namespaces at a revision or tag and drops `istio-injection`.
     Relabel { namespaces: Vec<String>, target: String },
@@ -481,10 +487,15 @@ impl Action {
                 all.push("-y".into());
                 shell_line("istioctl", &all)
             }
-            Action::HelmTag { tag, revision, version } => {
+            Action::HelmTag {
+                tag,
+                revision,
+                version,
+                namespace,
+            } => {
                 let revision = chart_revision(revision);
                 format!(
-                    "helm template istiod {REPO_NAME}/istiod --version {version} -s templates/revision-tags-mwc.yaml --set revisionTags={{{tag}}} --set revision={revision} -n {SYSTEM_NAMESPACE} | kubectl apply -f -"
+                    "helm template istiod {REPO_NAME}/istiod --version {version} -s templates/revision-tags-mwc.yaml --set revisionTags={{{tag}}} --set revision={revision} -n {namespace} | kubectl apply -f -"
                 )
             }
             Action::Relabel { namespaces, target } => per_namespace(namespaces, limit, |ns| {
@@ -728,7 +739,7 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
                 Action::HelmInstall {
                     release: ReleaseRef {
                         name: format!("istiod-{revision}"),
-                        namespace,
+                        namespace: namespace.clone(),
                     },
                     values: None,
                     chart: chart("istiod"),
@@ -745,6 +756,7 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
                         tag: input.tag.clone(),
                         revision: revision.clone(),
                         version: version.clone(),
+                        namespace: namespace.clone(),
                     },
                 ));
             }
@@ -780,11 +792,15 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
             }
         }
     }
+    let tag_namespace = input
+        .istiod
+        .as_ref()
+        .map_or(SYSTEM_NAMESPACE, |r| r.namespace.as_str());
     for tag in &input.move_tags {
         steps.push(destructive(
             &format!("Move tag {tag} to {revision}"),
             "Namespaces on this tag get the new revision the next time their pods are created, with no relabelling.",
-            move_tag_action(input.driver, tag, &revision, &version),
+            move_tag_action(input.driver, tag, &revision, &version, tag_namespace),
         ));
     }
     if !input.relabel.is_empty() {
@@ -797,7 +813,8 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
             },
         ));
     }
-    restart_and_verify(input, &mut steps);
+    // Upgrade gateways before restart_and_verify so gateway pods inside selected namespaces
+    // move to the target version before wait_for_namespaces checks proxy versions.
     if input.driver == Driver::Helm {
         for gateway in &input.gateways {
             steps.push(destructive(
@@ -813,18 +830,25 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
             ));
         }
     }
+    restart_and_verify(input, &mut steps);
     if let Some(old) = input.old_revision.as_deref().filter(|o| *o != revision) {
         steps.extend(retire(input, old));
     }
     // After the old control plane is gone: while both exist, two of them would inject the
     // namespaces on `istio-injection=enabled`.
     if input.make_default {
-        steps.extend(make_default(input.driver, &revision, &version, input.base.as_ref()));
+        steps.extend(make_default(
+            input.driver,
+            &revision,
+            &version,
+            input.base.as_ref(),
+            tag_namespace,
+        ));
     }
     steps
 }
 
-fn make_default(driver: Driver, revision: &str, version: &str, base: Option<&ReleaseRef>) -> Vec<Step> {
+fn make_default(driver: Driver, revision: &str, version: &str, base: Option<&ReleaseRef>, namespace: &str) -> Vec<Step> {
     let why = "Namespaces labelled istio-injection=enabled are injected by the default revision.";
     let title = format!("Make {revision} the default revision");
     match driver {
@@ -846,14 +870,14 @@ fn make_default(driver: Driver, revision: &str, version: &str, base: Option<&Rel
             steps.push(step(
                 &format!("{title}: injection"),
                 why,
-                move_tag_action(driver, DEFAULT_REVISION, revision, version),
+                move_tag_action(driver, DEFAULT_REVISION, revision, version, namespace),
             ));
             steps
         }
         Driver::Istioctl => vec![step(
             &title,
             why,
-            move_tag_action(driver, DEFAULT_REVISION, revision, version),
+            move_tag_action(driver, DEFAULT_REVISION, revision, version, namespace),
         )],
     }
 }
@@ -1092,12 +1116,17 @@ fn uninstall_args(release: &ReleaseRef) -> Vec<String> {
 }
 
 /// Points `tag` at `revision`, creating it when it doesn't exist.
-fn move_tag_action(driver: Driver, tag: &str, revision: &str, version: &str) -> Action {
+fn move_tag_action(driver: Driver, tag: &str, revision: &str, version: &str, namespace: &str) -> Action {
     match driver {
         Driver::Helm => Action::HelmTag {
             tag: tag.into(),
             revision: revision.into(),
             version: version.into(),
+            namespace: if namespace.is_empty() {
+                SYSTEM_NAMESPACE.into()
+            } else {
+                namespace.into()
+            },
         },
         Driver::Istioctl => Action::Cli(
             Tool::Istioctl,
@@ -1115,10 +1144,22 @@ fn move_tag_action(driver: Driver, tag: &str, revision: &str, version: &str) -> 
 
 /// Moves `tag` to another revision and restarts what it serves: the promote step of a canary.
 pub fn plan_promote(driver: Driver, tag: &str, revision: &str, version: &str, namespaces: &[String]) -> Vec<Step> {
+    plan_promote_in(driver, tag, revision, version, SYSTEM_NAMESPACE, namespaces)
+}
+
+/// Like [`plan_promote`], targeting a control plane in `namespace`.
+pub fn plan_promote_in(
+    driver: Driver,
+    tag: &str,
+    revision: &str,
+    version: &str,
+    namespace: &str,
+    namespaces: &[String],
+) -> Vec<Step> {
     let mut steps = vec![destructive(
         &format!("Move tag {tag} to {revision}"),
         "Namespaces labelled with the tag follow it, with no relabelling.",
-        move_tag_action(driver, tag, revision, version),
+        move_tag_action(driver, tag, revision, version, namespace),
     )];
     let input = PlanInput {
         namespaces: namespaces.to_vec(),
@@ -1131,12 +1172,16 @@ pub fn plan_promote(driver: Driver, tag: &str, revision: &str, version: &str, na
 /// Backs out of a canary: namespaces return to the old revision, restart, and the canary is removed.
 pub fn plan_abort(input: &PlanInput, back_to: &str) -> Vec<Step> {
     let revision = &input.revision;
+    let tag_namespace = input
+        .istiod
+        .as_ref()
+        .map_or(SYSTEM_NAMESPACE, |r| r.namespace.as_str());
     let mut steps = Vec::new();
     for tag in &input.move_tags {
         steps.push(destructive(
             &format!("Move tag {tag} back to {back_to}"),
             "Namespaces on this tag return to the old control plane the next time their pods are created.",
-            move_tag_action(input.driver, tag, back_to, &input.target_version),
+            move_tag_action(input.driver, tag, back_to, &input.target_version, tag_namespace),
         ));
     }
     if !input.relabel.is_empty() {
@@ -1149,7 +1194,8 @@ pub fn plan_abort(input: &PlanInput, back_to: &str) -> Vec<Step> {
             },
         ));
     }
-    restart_and_verify(input, &mut steps);
+    // Move gateways back before restart_and_verify so gateway pods inside selected namespaces
+    // return to the old version before wait_for_namespaces checks proxy versions.
     if input.driver == Driver::Helm {
         for gateway in &input.gateways {
             steps.push(destructive(
@@ -1165,6 +1211,7 @@ pub fn plan_abort(input: &PlanInput, back_to: &str) -> Vec<Step> {
             ));
         }
     }
+    restart_and_verify(input, &mut steps);
     let removals_from = steps.len();
     match input.driver {
         Driver::Helm => {
@@ -1459,6 +1506,31 @@ pub fn namespaces_on(mesh: &Mesh, revision: &str) -> Vec<String> {
         .collect()
 }
 
+fn istioctl_conflicts(args: &[String], check_profile: bool, check_ingress: bool) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let value = match arg.as_str() {
+            "--set" | "-s" => iter.next().map(String::as_str),
+            a if a.starts_with("--set=") => a.strip_prefix("--set="),
+            a if a.starts_with("-s=") => a.strip_prefix("-s="),
+            a if check_profile && (a == "--profile" || a.starts_with("--profile=")) => return true,
+            _ => None,
+        };
+        if let Some(kv) = value
+            && let Some((key, _)) = kv.split_once('=')
+        {
+            let key = key.trim();
+            if check_profile && key == "profile" {
+                return true;
+            }
+            if check_ingress && (key == "components.ingressGateways" || key.starts_with("components.ingressGateways[") || key.starts_with("components.ingressGateways.")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Splits flags as a shell would, so `-f "my file.yaml" --set a=b` is three arguments and a value.
 pub fn split_args(text: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -1744,11 +1816,10 @@ impl Config {
                     cni_release: mesh.cni.clone(),
                 };
                 let mut steps = plan(&input);
+                let parsed_args = split_args(&self.istioctl_args);
                 if helm {
                     self.helm_overrides(&mut steps, issues);
-                } else if (!self.profile.is_empty() && self.istioctl_args.contains("profile="))
-                    || (self.ingress.is_some() && self.istioctl_args.contains("ingressGateways"))
-                {
+                } else if istioctl_conflicts(&parsed_args, !self.profile.is_empty(), self.ingress.is_some()) {
                     issues.push(error(
                         "Remove conflicting profile or ingress overrides from Extra flags.",
                     ));
@@ -1769,7 +1840,21 @@ impl Config {
                 if mesh.tags.get(&self.tag) == Some(&self.revision) {
                     issues.push(warn(format!("Tag {} already points at {}", self.tag, self.revision)));
                 }
-                plan_promote(self.driver, &self.tag, &self.revision, &to.version, &self.namespaces)
+                if helm && to.version.is_empty() {
+                    issues.push(error(format!(
+                        "Could not read the version of control plane {}. Helm needs a chart version to move tags.",
+                        to.revision
+                    )));
+                    return Vec::new();
+                }
+                plan_promote_in(
+                    self.driver,
+                    &self.tag,
+                    &self.revision,
+                    &to.version,
+                    &to.namespace,
+                    &self.namespaces,
+                )
             }
             Mode::Abort => {
                 if self.revision == self.from {
@@ -1780,8 +1865,15 @@ impl Config {
                     issues.push(error("Choose the canary revision to remove"));
                     return Vec::new();
                 }
-                if mesh.plane(&self.from).is_none() {
+                let Some(back_to) = mesh.plane(&self.from) else {
                     issues.push(error("Choose the revision to return to"));
+                    return Vec::new();
+                };
+                if helm && back_to.version.is_empty() {
+                    issues.push(error(format!(
+                        "Could not read the version of control plane {}. Helm needs a chart version to move tags or gateways back.",
+                        back_to.revision
+                    )));
                     return Vec::new();
                 }
                 let remaining = tags_of(mesh, &self.revision)
@@ -1808,7 +1900,7 @@ impl Config {
                     namespaces: self.namespaces.clone(),
                     relabel: self.relabel(mesh),
                     move_tags: self.move_tags.clone(),
-                    target_version: mesh.plane(&self.from).map(|p| p.version.clone()).unwrap_or_default(),
+                    target_version: back_to.version.clone(),
                     istiod: canary_release,
                     gateways: mesh.gateways_on(&self.revision),
                     ..PlanInput::default()
@@ -1981,8 +2073,7 @@ impl Mesh {
         revision_in_use(revision, &self.tags, &namespaces, &proxies)
     }
 
-    /// Fills in the Helm releases: the base chart and gateways, and the release behind each
-    /// control plane that the Deployment's annotations didn't name.
+    /// Fills in the Helm releases for the base chart, istio-cni, and gateways in proxy namespaces.
     pub fn with_releases(mut self, releases: &[Release]) -> Self {
         let chart_of = |r: &Release| split_chart(&r.chart).0;
         let as_ref = |r: &Release| ReleaseRef {
@@ -2703,6 +2794,23 @@ impl Istioctl {
         }
     }
 
+    /// Returns a human-readable warning when no matching `istioctl` is available for `target_version`.
+    pub async fn check_version(&self, target_version: &str) -> Option<String> {
+        if target_version.trim().is_empty() || parse_version(target_version).is_none() {
+            return None;
+        }
+        let binary = match self.program_for(target_version).await {
+            Ok(b) => b,
+            Err(e) => return Some(e.to_string()),
+        };
+        let Some(client) = super::istioctl::probe(std::path::Path::new(&binary)).await else {
+            return Some(format!(
+                "Could not run `{binary}` to check its version. Verify the path in Preferences > Helm."
+            ));
+        };
+        client_mismatch(&client, target_version)
+    }
+
     /// Like [`run`](Self::run), but runs the `istioctl` of the version being installed (found by
     /// itself unless Preferences names one), and checks that commands which install or upgrade
     /// really come from it, as the docs require.
@@ -2750,7 +2858,15 @@ pub fn client_mismatch(client: &str, target: &str) -> Option<String> {
 }
 
 /// The Istio chart repository, added (or pointed at the right URL) when the machine doesn't have it.
+/// Verified results are cached per Helm binary when `refresh` is false, avoiding repeated
+/// `helm repo list` subprocesses across steps of the same upgrade.
 pub async fn ensure_repo(helm: &Helm, refresh: bool) -> Result<()> {
+    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let cache = VERIFIED.get_or_init(Default::default);
+    if !refresh && cache.lock().is_ok_and(|set| set.contains(&helm.binary)) {
+        return Ok(());
+    }
     let repos = helm.clone().repos().await?;
     let current = repos
         .iter()
@@ -2765,6 +2881,9 @@ pub async fn ensure_repo(helm: &Helm, refresh: bool) -> Result<()> {
         helm.clone()
             .exec(vec!["repo".into(), "update".into(), REPO_NAME.into()])
             .await?;
+    }
+    if let Ok(mut set) = cache.lock() {
+        set.insert(helm.binary.clone());
     }
     Ok(())
 }
@@ -2851,11 +2970,21 @@ pub async fn run_step(
                     .await
             }
         }
-        Action::HelmTag { tag, revision, version } => {
+        Action::HelmTag {
+            tag,
+            revision,
+            version,
+            namespace,
+        } => {
             ensure_repo(&helm, false).await?;
+            let ns = if namespace.is_empty() {
+                SYSTEM_NAMESPACE.to_string()
+            } else {
+                namespace
+            };
             let yaml = helm
                 .template(
-                    SYSTEM_NAMESPACE.into(),
+                    ns.clone(),
                     "istiod".into(),
                     format!("{REPO_NAME}/istiod"),
                     version,
@@ -2866,7 +2995,7 @@ pub async fn run_step(
                     ],
                 )
                 .await?;
-            Ok(ops::apply_yaml(conn, yaml, SYSTEM_NAMESPACE.into()).await?.join("\n"))
+            Ok(ops::apply_yaml(conn, yaml, ns).await?.join("\n"))
         }
         Action::Relabel { namespaces, target } => {
             let mut lines = Vec::new();
@@ -2962,12 +3091,7 @@ pub async fn run_planned_step(
             std::time::Duration::from_secs(600),
             std::time::Duration::from_secs(2),
             || async {
-                let deployments = conn
-                    .api(WATCHED[0], None)
-                    .context("the cluster does not serve Deployments")?
-                    .list(&ListParams::default())
-                    .await?
-                    .items;
+                let deployments = list_istiod_deployments(&conn).await?;
                 let webhooks = conn
                     .api(WATCHED[1], None)
                     .context("the cluster does not serve MutatingWebhookConfigurations")?
@@ -2994,21 +3118,35 @@ pub async fn run_planned_step(
     Ok(output)
 }
 
+async fn list_istiod_deployments(conn: &Connection) -> Result<Vec<DynamicObject>> {
+    let api = conn
+        .api(WATCHED[0], None)
+        .context("the cluster does not serve Deployments")?;
+    let filtered = api
+        .list(&ListParams::default().labels("app=istiod"))
+        .await?
+        .items;
+    if !filtered.is_empty() {
+        return Ok(filtered);
+    }
+    Ok(api.list(&ListParams::default()).await?.items)
+}
+
 async fn wait_for_control_plane(conn: Arc<Connection>, target: &str, resolve_tag: bool) -> Result<()> {
     wait_until_ready(
         std::time::Duration::from_secs(600),
         std::time::Duration::from_secs(2),
         || async {
-            let deployments = conn
-                .api(WATCHED[0], None)
-                .context("the cluster does not serve Deployments")?
-                .list(&ListParams::default())
-                .await?
-                .items;
+            let deployments = list_istiod_deployments(&conn).await?;
+            let webhook_params = if resolve_tag {
+                ListParams::default().labels(TAG_LABEL)
+            } else {
+                ListParams::default()
+            };
             let webhooks = conn
                 .api(WATCHED[1], None)
                 .context("the cluster does not serve MutatingWebhookConfigurations")?
-                .list(&ListParams::default())
+                .list(&webhook_params)
                 .await?
                 .items;
             let revision = webhooks
@@ -3104,13 +3242,16 @@ where
     Fut: std::future::Future<Output = Result<Vec<String>>>,
 {
     let mut pending = Vec::new();
+    let mut delay = interval;
+    let max_delay = interval.saturating_mul(5).min(std::time::Duration::from_secs(10)).max(interval);
     let result = tokio::time::timeout(timeout, async {
         loop {
             pending = check().await?;
             if pending.is_empty() {
                 return Ok::<_, anyhow::Error>(());
             }
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2).min(max_delay);
         }
     })
     .await;
@@ -3125,16 +3266,44 @@ where
 
 /// A restart request alone is not completion. Wait for the controllers, ready pods, and
 /// sidecar versions before another step is allowed to retire their old control plane.
+/// Already-ready namespaces are skipped on subsequent ticks, and remaining namespaces are
+/// checked with bounded concurrency to avoid overwhelming the API server.
 async fn wait_for_namespaces(conn: Arc<Connection>, namespaces: &[String], target: &str) -> Result<String> {
+    const MAX_CONCURRENCY: usize = 8;
+    let remaining = std::sync::Arc::new(tokio::sync::Mutex::new(namespaces.to_vec()));
     wait_until_ready(
         std::time::Duration::from_secs(600),
         std::time::Duration::from_secs(2),
-        || async {
-            let mut pending = Vec::new();
-            for namespace in namespaces {
-                pending.extend(namespace_pending(&conn, namespace, target).await?);
+        || {
+            let conn = conn.clone();
+            let remaining = remaining.clone();
+            async move {
+                let batch_list = remaining.lock().await.clone();
+                let mut still_pending_ns = Vec::new();
+                let mut pending = Vec::new();
+                for chunk in batch_list.chunks(MAX_CONCURRENCY) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for ns in chunk {
+                        let ns = ns.clone();
+                        let conn = conn.clone();
+                        let target = target.to_string();
+                        set.spawn(async move {
+                            let res = namespace_pending(&conn, &ns, &target).await;
+                            (ns, res)
+                        });
+                    }
+                    while let Some(joined) = set.join_next().await {
+                        let (ns, res) = joined.context("namespace readiness task failed")?;
+                        let ns_pending = res?;
+                        if !ns_pending.is_empty() {
+                            still_pending_ns.push(ns);
+                            pending.extend(ns_pending);
+                        }
+                    }
+                }
+                *remaining.lock().await = still_pending_ns;
+                Ok(pending)
             }
-            Ok(pending)
         },
     )
     .await?;
@@ -3629,9 +3798,9 @@ mod tests {
                 "helm install istiod-1-31-3 istio-release/istiod -n istio-system --version 1.31.3 --set revision=1-31-3 --wait --wait-for-jobs --timeout 10m",
                 "helm template istiod istio-release/istiod --version 1.31.3 -s templates/revision-tags-mwc.yaml --set revisionTags={prod-canary} --set revision=1-31-3 -n istio-system | kubectl apply -f -",
                 "kubectl label namespace shop istio-injection- istio.io/rev=prod-canary --overwrite",
+                "helm upgrade istio-ingress istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>' --set revision=1-31-3 --wait --wait-for-jobs --timeout 10m",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
-                "helm upgrade istio-ingress istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>' --set revision=1-31-3 --wait --wait-for-jobs --timeout 10m",
                 "helm uninstall istiod -n istio-system --ignore-not-found --wait --timeout 10m",
             ]
         );
@@ -3724,9 +3893,9 @@ mod tests {
             commands(&plan_abort(&input, "default")),
             vec![
                 "kubectl label namespace shop istio.io/rev- istio-injection=enabled --overwrite",
+                "helm upgrade istio-ingress-1-31-3 istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>' --set revision= --wait --wait-for-jobs --timeout 10m",
                 "kubectl rollout restart deployment,statefulset,daemonset -n shop",
                 "istioctl proxy-status",
-                "helm upgrade istio-ingress-1-31-3 istio-release/gateway -n istio-ingress --version 1.31.3 -f '<current values>' --set revision= --wait --wait-for-jobs --timeout 10m",
                 "helm uninstall istiod-1-31-3 -n istio-system --ignore-not-found --wait --timeout 10m",
             ]
         );
@@ -4410,9 +4579,10 @@ mod tests {
             tag: "stable".into(),
             revision: "default".into(),
             version: "1.30.3".into(),
+            namespace: SYSTEM_NAMESPACE.into(),
         };
         assert!(
-            to_default.command().contains("--set revision= -n"),
+            to_default.command().contains("--set revision= -n istio-system"),
             "{}",
             to_default.command()
         );
@@ -4420,8 +4590,9 @@ mod tests {
             tag: "stable".into(),
             revision: "1-31-3".into(),
             version: "1.31.3".into(),
+            namespace: "custom-istio".into(),
         };
-        assert!(to_rev.command().contains("--set revision=1-31-3 -n"));
+        assert!(to_rev.command().contains("--set revision=1-31-3 -n custom-istio"));
         assert_eq!(chart_revision("default"), "");
         assert_eq!(chart_revision("1-31-3"), "1-31-3");
     }
@@ -4892,5 +5063,278 @@ esac
             assert_eq!(output, reviewed);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn istioctl_conflict_check_parses_flags_instead_of_substrings() {
+        assert!(!istioctl_conflicts(
+            &split_args("-f /tmp/profile=custom.yaml --set meshConfig.accessLogFile=/dev/stdout"),
+            true,
+            true
+        ));
+        assert!(istioctl_conflicts(&split_args("--set profile=demo"), true, false));
+        assert!(istioctl_conflicts(&split_args("-s profile=minimal"), true, false));
+        assert!(istioctl_conflicts(&split_args("--profile=ambient"), true, false));
+        assert!(istioctl_conflicts(&split_args("--profile default"), true, false));
+        assert!(istioctl_conflicts(
+            &split_args("--set=components.ingressGateways[0].enabled=true"),
+            false,
+            true
+        ));
+        assert!(!istioctl_conflicts(
+            &split_args("--set components.egressGateways[0].enabled=true"),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn helm_abort_and_promote_require_a_known_target_version() {
+        let mut mesh = helm_mesh();
+        mesh.planes[0].version.clear();
+        mesh.planes.push(ControlPlane {
+            revision: "1-31-3".into(),
+            namespace: "istio-system".into(),
+            version: "1.31.3".into(),
+            ready: 2,
+            replicas: 2,
+            release: Some(release("istiod-1-31-3", "istio-system")),
+        });
+        let abort = Config {
+            mode: Mode::Abort,
+            driver: Driver::Helm,
+            revision: "1-31-3".into(),
+            from: "default".into(),
+            ..Config::new(&mesh)
+        };
+        assert!(abort.plan(&mesh).blocked());
+        let promote = Config {
+            mode: Mode::Promote,
+            driver: Driver::Helm,
+            tag: "prod".into(),
+            revision: "default".into(),
+            ..Config::new(&mesh)
+        };
+        assert!(promote.plan(&mesh).blocked());
+    }
+
+    #[test]
+    fn helm_tag_deserializes_without_namespace_and_defaults_to_istio_system() {
+        let json = serde_json::json!({
+            "HelmTag": {
+                "tag": "stable",
+                "revision": "1-31-4",
+                "version": "1.31.4"
+            }
+        });
+        let action: Action = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            action,
+            Action::HelmTag {
+                tag: "stable".into(),
+                revision: "1-31-4".into(),
+                version: "1.31.4".into(),
+                namespace: SYSTEM_NAMESPACE.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn plan_promote_in_uses_the_control_plane_namespace() {
+        let steps = plan_promote_in(Driver::Helm, "stable", "1-31-4", "1.31.4", "mesh-cp", &["shop".into()]);
+        assert!(steps[0].action.command().contains("-n mesh-cp"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_repo_caches_verified_helm_binary_when_refresh_is_false() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kaleido-repo-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count_file = dir.join("calls");
+        let binary = dir.join("helm");
+        let script = format!(
+            "#!/bin/sh\necho x >> '{}'\nif [ \"$1\" = \"repo\" ] && [ \"$2\" = \"list\" ]; then\n  echo '[{{\"name\":\"{REPO_NAME}\",\"url\":\"{REPO_URL}\"}}]' \nfi\n",
+            count_file.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helm = Helm {
+            binary: binary.to_string_lossy().into(),
+            entry: None,
+        };
+        ensure_repo(&helm, false).await.unwrap();
+        let after_first = std::fs::read_to_string(&count_file).unwrap().lines().count();
+        ensure_repo(&helm, false).await.unwrap();
+        let after_second = std::fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(after_first, after_second, "second non-refresh call should hit cache");
+        ensure_repo(&helm, true).await.unwrap();
+        let after_refresh = std::fs::read_to_string(&count_file).unwrap().lines().count();
+        assert!(after_refresh > after_second, "refresh=true should bypass cache");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn istioctl_check_version_reports_mismatch_missing_and_empty_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kaleido-ic-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("istioctl");
+        let script = "#!/bin/sh\necho '{\"clientVersion\":{\"version\":\"1.30.4\"}}'\n";
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = Istioctl {
+            binary: binary.to_string_lossy().into(),
+            auto: false,
+            entry: None,
+        };
+        assert!(cli.check_version("").await.is_none());
+        assert!(cli.check_version("not-a-version").await.is_none());
+        assert!(cli.check_version("1.30.9").await.is_none());
+        assert!(cli.check_version("1.31.4").await.unwrap().contains("1.30.4"));
+        let missing = Istioctl {
+            binary: dir.join("missing").to_string_lossy().into(),
+            auto: false,
+            entry: None,
+        };
+        assert!(missing.check_version("1.31.4").await.unwrap().contains("Could not run"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn workload_ready_and_replica_failure_handle_all_workload_kinds() {
+        let sts: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": "db", "generation": 2},
+            "spec": {"replicas": 2},
+            "status": {
+                "observedGeneration": 2,
+                "currentRevision": "rev-1",
+                "updateRevision": "rev-1",
+                "updatedReplicas": 2,
+                "readyReplicas": 2
+            }
+        }))
+        .unwrap();
+        assert!(workload_ready("StatefulSet.apps", &sts));
+        assert!(replica_failure("StatefulSet.apps", &sts).is_none());
+
+        let ds: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": "agent", "generation": 1},
+            "status": {
+                "observedGeneration": 1,
+                "desiredNumberScheduled": 3,
+                "updatedNumberScheduled": 3,
+                "numberReady": 3,
+                "numberAvailable": 3
+            }
+        }))
+        .unwrap();
+        assert!(workload_ready("DaemonSet.apps", &ds));
+        assert!(!workload_ready("Job.batch", &ds));
+
+        let failed_dep: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "generation": 1},
+            "spec": {"replicas": 1},
+            "status": {
+                "observedGeneration": 1,
+                "conditions": [
+                    {"type": "ReplicaFailure", "status": "True", "message": "quota exceeded"}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            replica_failure("Deployment.apps", &failed_dep).as_deref(),
+            Some("quota exceeded")
+        );
+    }
+
+    #[test]
+    fn status_json_reports_outdated_proxies_and_enum_labels_are_readable() {
+        let mut mesh = helm_mesh();
+        mesh.proxies.push(Proxy {
+            namespace: "shop".into(),
+            pod: "web-1".into(),
+            version: "1.29.0".into(),
+            revision: "default".into(),
+            cni: false,
+        });
+        let report = status_json(&mesh);
+        assert_eq!(report["outdated_proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(report["outdated_proxies"][0]["version"], "1.29.0");
+        assert_eq!(report["truncated"], false);
+
+        assert_eq!(Strategy::InPlace.label(), "In-place");
+        assert_eq!(Strategy::Canary.label(), "Canary");
+        assert_eq!(Driver::Helm.label(), "Helm");
+        assert_eq!(Driver::Istioctl.label(), "istioctl");
+        for mode in Mode::ALL {
+            assert!(!mode.label().is_empty());
+            assert!(!mode.summary().is_empty());
+        }
+        assert!(Mode::Abort.unavailable(&mesh).is_some());
+        assert_eq!(IngressService::LoadBalancer.name(), "LoadBalancer");
+        assert_eq!(IngressService::ClusterIP.name(), "ClusterIP");
+        assert_eq!(IngressService::NodePort.name(), "NodePort");
+    }
+
+    #[test]
+    fn overlay_with_cni_handles_empty_yaml_and_preserves_header_comments() {
+        assert_eq!(overlay_with_cni("", false).unwrap(), "");
+        let created = overlay_with_cni("", true).unwrap();
+        assert!(created.contains("enabled: true"));
+        let commented = "# keep me\napiVersion: install.istio.io/v1alpha1\nkind: IstioOperator\nspec: {}\n";
+        let updated = overlay_with_cni(commented, true).unwrap();
+        assert!(updated.starts_with("# keep me\n"));
+        assert!(updated.contains("enabled: true"));
+        assert!(overlay_with_cni("not: [valid", true).is_err());
+    }
+
+    #[test]
+    fn join_output_and_removal_action_cover_all_branches() {
+        assert_eq!(join_output(b"out\n", b""), "out");
+        assert_eq!(join_output(b"", b"err\n"), "err");
+        assert_eq!(join_output(b"out", b"err"), "out\nerr");
+
+        let helm_plane = ControlPlane {
+            revision: "1-31-4".into(),
+            namespace: "istio-system".into(),
+            version: "1.31.4".into(),
+            ready: 1,
+            replicas: 1,
+            release: Some(release("istiod-1-31-4", "istio-system")),
+        };
+        assert!(removal_action(&helm_plane).command().starts_with("helm uninstall"));
+
+        let ic_plane = ControlPlane {
+            release: None,
+            ..helm_plane
+        };
+        assert_eq!(
+            removal_action(&ic_plane).command(),
+            "istioctl uninstall --revision 1-31-4 -y"
+        );
+
+        let single_mesh = Mesh {
+            planes: vec![ic_plane.clone()],
+            ..Mesh::default()
+        };
+        assert!(removal_blocker(&single_mesh, &ic_plane).is_some());
+    }
+
+    #[test]
+    fn is_not_found_detects_kube_404_and_ignores_other_errors() {
+        let not_found = anyhow::Error::new(kube::Error::Api(Box::new(
+            kube::core::Status::failure("not found", "NotFound").with_code(404),
+        )));
+        assert!(is_not_found(&not_found));
+        assert!(!is_not_found(&anyhow::anyhow!("boom")));
     }
 }

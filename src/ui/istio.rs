@@ -47,6 +47,8 @@ pub struct IstioState {
     uninstall: Loadable<String>,
     /// The uninstall confirmation is open.
     confirm_uninstall: bool,
+    /// The saved history run whose deletion waits for a second click.
+    confirm_delete_history: Option<String>,
     /// The mesh is fixed instead of read from the cluster, for tests.
     pinned: bool,
 }
@@ -67,7 +69,7 @@ impl IstioState {
         if let Some(w) = self.wizard.as_mut() {
             poll_runs(w, &mut self.releases, actions);
         }
-        sync_history(&mut self.history, self.wizard.as_ref(), cluster, !self.pinned);
+        sync_history(&mut self.history, self.wizard.as_mut(), cluster, !self.pinned);
         for (revision, load) in self.removals.iter_mut() {
             if load.poll() {
                 match &load.value {
@@ -180,6 +182,14 @@ struct Wizard {
     cancelled: bool,
     cancel_requested: bool,
     confirm_cancel: bool,
+    confirm_delete: bool,
+    /// Cached `istioctl` version check result for `istioctl_check_for`.
+    istioctl_check: Loadable<Option<String>>,
+    istioctl_check_for: Option<String>,
+    /// Cached preview plan for Settings, keyed by `(cfg, mesh_key)`.
+    cached_plan: Option<(Config, Option<(u64, u64)>, Planned)>,
+    /// Set when the run state changes so `sync_history` skips cloning on idle frames.
+    history_dirty: bool,
     /// Steps the user opened or closed by hand. The rest follow the run: the step in progress, or
     /// one that failed, is open; the others are a single line.
     expanded: BTreeMap<usize, bool>,
@@ -228,6 +238,11 @@ impl Wizard {
             cancelled: false,
             cancel_requested: false,
             confirm_cancel: false,
+            confirm_delete: false,
+            istioctl_check: Loadable::default(),
+            istioctl_check_for: None,
+            cached_plan: None,
+            history_dirty: true,
             expanded: BTreeMap::new(),
             focused: None,
         }
@@ -262,6 +277,7 @@ impl Wizard {
         self.confirm_cancel = false;
         self.cancel_requested = self.busy();
         self.cancelled = !self.cancel_requested;
+        self.history_dirty = true;
     }
 
     /// Every planned step has completed successfully.
@@ -326,6 +342,7 @@ impl Wizard {
             })
             .collect();
         w.planned = Some(record.planned.clone());
+        w.history_dirty = false;
         w
     }
 }
@@ -342,11 +359,15 @@ fn action_changes_mesh(action: &StepAction) -> bool {
 }
 
 /// Saves the active run whenever it changes, and forgets it when it has no plan (after Back).
-fn sync_history(history: &mut Vec<Record>, wizard: Option<&Wizard>, cluster: &str, persist: bool) {
+fn sync_history(history: &mut Vec<Record>, wizard: Option<&mut Wizard>, cluster: &str, persist: bool) {
     let Some(w) = wizard else { return };
+    if !w.history_dirty {
+        return;
+    }
     match w.record(cluster) {
         Some(record) => {
             if history.iter().find(|r| r.id == record.id) == Some(&record) {
+                w.history_dirty = false;
                 return;
             }
             if persist && let Err(err) = istio_history::save(&record) {
@@ -357,6 +378,7 @@ fn sync_history(history: &mut Vec<Record>, wizard: Option<&Wizard>, cluster: &st
                 Some(saved) => *saved = record,
                 None => history.push(record),
             }
+            w.history_dirty = false;
         }
         None => {
             if history.iter().any(|r| r.id == w.id) {
@@ -365,6 +387,7 @@ fn sync_history(history: &mut Vec<Record>, wizard: Option<&Wizard>, cluster: &st
                 }
                 history.retain(|r| r.id != w.id);
             }
+            w.history_dirty = false;
         }
     }
 }
@@ -379,6 +402,7 @@ fn poll_runs(w: &mut Wizard, releases: &mut Loadable<Vec<Release>>, actions: &mu
     for (i, run) in w.runs.iter_mut().enumerate() {
         let title = titles.get(i).map(String::as_str).unwrap_or("Step");
         if run.load.poll() {
+            w.history_dirty = true;
             match &run.load.value {
                 Some(Ok(out)) => {
                     run.done = true;
@@ -391,6 +415,7 @@ fn poll_runs(w: &mut Wizard, releases: &mut Loadable<Vec<Release>>, actions: &mu
             }
         }
         if run.check.poll() {
+            w.history_dirty = true;
             match &run.check.value {
                 Some(Ok(_)) => actions.push(Action::Toast(format!("{title}: re-checked"), false)),
                 Some(Err(e)) => actions.push(Action::Toast(
@@ -404,6 +429,7 @@ fn poll_runs(w: &mut Wizard, releases: &mut Loadable<Vec<Release>>, actions: &mu
     if w.cancel_requested && !w.busy() {
         w.cancel_requested = false;
         w.cancelled = true;
+        w.history_dirty = true;
         actions.push(Action::Toast(
             "Upgrade cancelled; existing cluster changes were kept".into(),
             false,
@@ -452,7 +478,7 @@ pub fn show(
     state.poll_background(&cluster, actions);
 
     let releases_available = state.pinned || matches!(state.releases.value, Some(Ok(_)));
-    if !releases_available {
+    if !releases_available && state.wizard.is_none() {
         state.wizard_open = false;
     }
     // With nothing installed the page is only the first-install guide: no upgrade or its history.
@@ -462,6 +488,7 @@ pub fn show(
         state.history_open = false;
     }
 
+    let mesh_key = state.key;
     let IstioState {
         mesh,
         releases,
@@ -474,12 +501,14 @@ pub fn show(
         confirm_removal,
         uninstall,
         confirm_uninstall,
+        confirm_delete_history,
         ..
     } = state;
 
     if *wizard_open && let Some(w) = wizard.as_mut() {
         let mut close = false;
         let mut open_history = false;
+        let mut delete = false;
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
@@ -490,6 +519,7 @@ pub fn show(
                     ui,
                     w,
                     mesh,
+                    mesh_key,
                     &helm,
                     &istioctl,
                     conn,
@@ -497,14 +527,33 @@ pub fn show(
                     actions,
                     &mut close,
                     &mut open_history,
+                    &mut delete,
                 );
             });
         });
-        if close || open_history {
+        if delete {
+            let id = w.id.clone();
+            if !state.pinned && history.iter().any(|r| r.id == id)
+                && let Err(err) = istio_history::remove(&id)
+            {
+                tracing::warn!("deleting an Istio upgrade: {err:#}");
+            }
+            history.retain(|r| r.id != id);
+            *wizard = None;
             *wizard_open = false;
-        }
-        if open_history {
-            *history_open = true;
+            actions.push(Action::Toast("Upgrade deleted".into(), false));
+        } else {
+            if close || open_history {
+                *wizard_open = false;
+            }
+            // Discard an unstarted draft on Close so the toolbar returns to Upgrade
+            // instead of getting stuck on Resume upgrade.
+            if close && w.planned.is_none() {
+                *wizard = None;
+            }
+            if open_history {
+                *history_open = true;
+            }
         }
     }
 
@@ -539,7 +588,7 @@ pub fn show(
             "Upgrade"
         };
         let can_start =
-            releases_available && (!mesh.planes.is_empty() || active_unfinished || saved.is_some()) && !*wizard_open;
+            (releases_available || active_unfinished) && (!mesh.planes.is_empty() || active_unfinished || saved.is_some()) && !*wizard_open;
         if ui
             .add_enabled(can_start, super::Button::new(label, p).primary())
             .on_disabled_hover_text(if !releases_available {
@@ -683,7 +732,15 @@ pub fn show(
     let mut history_requests: Vec<HistoryRequest> = Vec::new();
     super::scroll_to_edge(ui, space::XL, |ui| {
         if *history_open {
-            history_section(ui, history, &cluster, mesh, &mut history_requests, p);
+            history_section(
+                ui,
+                history,
+                &cluster,
+                mesh,
+                confirm_delete_history,
+                &mut history_requests,
+                p,
+            );
         } else {
             control_planes(
                 ui,
@@ -713,6 +770,21 @@ pub fn show(
         *confirm_removal = None;
     }
     for request in history_requests {
+        if let HistoryRequest::Delete(id) = request {
+            if !state.pinned && history.iter().any(|r| r.id == id)
+                && let Err(err) = istio_history::remove(&id)
+            {
+                tracing::warn!("deleting an Istio upgrade: {err:#}");
+            }
+            history.retain(|r| r.id != id);
+            if wizard.as_ref().is_some_and(|w| w.id == id) {
+                *wizard = None;
+                *wizard_open = false;
+            }
+            *confirm_delete_history = None;
+            actions.push(Action::Toast("Upgrade deleted".into(), false));
+            continue;
+        }
         if !releases_available {
             actions.push(Action::Toast(
                 "Load Helm releases before opening an upgrade".into(),
@@ -740,6 +812,7 @@ pub fn show(
                 *wizard_open = true;
                 continue;
             }
+            HistoryRequest::Delete(_) => unreachable!("handled above"),
         };
         if busy {
             actions.push(Action::Toast("A step is still running; wait for it first".into(), true));
@@ -748,7 +821,7 @@ pub fn show(
         *wizard = Some(Wizard::restore(&record, mesh));
         *wizard_open = true;
     }
-    sync_history(&mut state.history, state.wizard.as_ref(), &cluster, !state.pinned);
+    sync_history(&mut state.history, state.wizard.as_mut(), &cluster, !state.pinned);
 }
 
 const INSTALL_PROFILES: &[(&str, &str)] = &[
@@ -2020,6 +2093,8 @@ enum HistoryRequest {
     Open(Record),
     /// Start a run that moves the canary's namespaces back to the old control plane.
     Downgrade(Record),
+    /// Remove a saved run from Upgrade history.
+    Delete(String),
 }
 
 /// The runs this cluster has made, newest first, with how far each got and what can be done with it.
@@ -2028,6 +2103,7 @@ fn history_section(
     history: &[Record],
     cluster: &str,
     mesh: &Mesh,
+    confirm_delete: &mut Option<String>,
     requests: &mut Vec<HistoryRequest>,
     p: &Palette,
 ) {
@@ -2051,7 +2127,7 @@ fn history_section(
         ("Upgrade", None),
         ("Steps", Some(90.0)),
         ("Status", Some(120.0)),
-        ("", Some(240.0)),
+        ("", Some(310.0)),
     ];
     super::card(ui, p, |ui| {
         super::data_table(ui, "istio-history", &headers, runs.len(), p, |ui, row, column| {
@@ -2085,21 +2161,37 @@ fn history_section(
                 }
                 _ => {
                     ui.horizontal(|ui| {
-                        let label = if record.terminal() { "Open" } else { "Resume" };
-                        if ui.add(super::Button::new(label, p)).clicked() {
-                            requests.push(HistoryRequest::Open(record.clone()));
-                        }
-                        if matches!(record.config.mode, Mode::Canary | Mode::InPlace) {
-                            let reason = downgrade_blocker(record, mesh);
-                            let button = ui.add_enabled(reason.is_none(), super::Button::new("Downgrade", p));
-                            let button = match &reason {
-                                Some(reason) => button.on_disabled_hover_text(reason.clone()),
-                                None => button.on_hover_text(
-                                    "Moves the namespaces back to the old control plane and removes the new one",
-                                ),
-                            };
-                            if button.clicked() {
-                                requests.push(HistoryRequest::Downgrade(record.clone()));
+                        if confirm_delete.as_deref() == Some(record.id.as_str()) {
+                            if ui.add(super::Button::new("Confirm", p).danger()).clicked() {
+                                requests.push(HistoryRequest::Delete(record.id.clone()));
+                            }
+                            if ui.add(super::Button::new("Cancel", p)).clicked() {
+                                *confirm_delete = None;
+                            }
+                        } else {
+                            let label = if record.terminal() { "Open" } else { "Resume" };
+                            if ui.add(super::Button::new(label, p)).clicked() {
+                                requests.push(HistoryRequest::Open(record.clone()));
+                            }
+                            if matches!(record.config.mode, Mode::Canary | Mode::InPlace) {
+                                let reason = downgrade_blocker(record, mesh);
+                                let button = ui.add_enabled(reason.is_none(), super::Button::new("Downgrade", p));
+                                let button = match &reason {
+                                    Some(reason) => button.on_disabled_hover_text(reason.clone()),
+                                    None => button.on_hover_text(
+                                        "Moves the namespaces back to the old control plane and removes the new one",
+                                    ),
+                                };
+                                if button.clicked() {
+                                    requests.push(HistoryRequest::Downgrade(record.clone()));
+                                }
+                            }
+                            if ui
+                                .add_enabled(!record.running(), super::Button::new("Delete", p).danger())
+                                .on_disabled_hover_text("A step is still running; wait for it first")
+                                .clicked()
+                            {
+                                *confirm_delete = Some(record.id.clone());
                             }
                         }
                     });
@@ -2168,7 +2260,11 @@ fn downgrade_wizard(record: &Record, mesh: &Mesh) -> Wizard {
         .collect();
     w.cfg.move_tags = istio::tags_of(mesh, &c.revision)
         .into_iter()
-        .filter(|tag| c.move_tags.contains(tag))
+        .filter(|tag| {
+            c.move_tags.contains(tag)
+                || (!c.tag.is_empty() && tag == &c.tag)
+                || (c.make_default && tag == istio::DEFAULT_REVISION)
+        })
         .collect();
     w.parent = Some(record.id.clone());
     w.overlay_edited = true;
@@ -2182,6 +2278,7 @@ fn wizard_ui(
     ui: &mut egui::Ui,
     w: &mut Wizard,
     mesh: &Mesh,
+    mesh_key: Option<(u64, u64)>,
     helm: &Helm,
     istioctl: &Istioctl,
     conn: &Arc<Connection>,
@@ -2189,9 +2286,11 @@ fn wizard_ui(
     actions: &mut Vec<Action>,
     close: &mut bool,
     show_history: &mut bool,
+    delete: &mut bool,
 ) {
     w.versions.poll();
     load_install_config(w, mesh, conn, &ui.ctx().clone());
+    check_istioctl_version(w, mesh, istioctl, conn.is_offline(), &ui.ctx().clone());
     ui.horizontal(|ui| {
         ui.label(RichText::new("Upgrade Istio").semibold().size(super::text::L));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2200,6 +2299,14 @@ fn wizard_ui(
             }
             if ui.add(super::Button::new("History", p)).clicked() {
                 *show_history = true;
+            }
+            if ui
+                .add_enabled(!w.busy(), super::Button::new("Delete", p).danger())
+                .on_disabled_hover_text("A step is still running; wait for it first")
+                .clicked()
+            {
+                w.confirm_cancel = false;
+                w.confirm_delete = true;
             }
         });
     });
@@ -2214,6 +2321,40 @@ fn wizard_ui(
     };
     stepper(ui, &["Method", "Settings", "Review", "Run"], page, p);
     ui.separator();
+    if w.confirm_delete {
+        let impact = w.cancellation_impact();
+        super::card(ui, p, |ui| {
+            ui.label(RichText::new("Delete this upgrade?").semibold());
+            if impact.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        "This discards this upgrade and removes it from Upgrade history. No cluster changes are made.",
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        "Existing cluster changes will remain; deleting only removes this upgrade record from Kaleido. These steps have completed or may have partially applied:",
+                    )
+                    .wrap(),
+                );
+                for title in impact {
+                    ui.add(egui::Label::new(format!("• {title}")).wrap());
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.add(super::Button::new("Confirm delete", p).danger()).clicked() {
+                    w.confirm_delete = false;
+                    *delete = true;
+                }
+                if ui.add(super::Button::new("Keep upgrade", p)).clicked() {
+                    w.confirm_delete = false;
+                }
+            });
+        });
+        return;
+    }
     if w.confirm_cancel {
         super::card(ui, p, |ui| {
             ui.label(RichText::new("Cancel this upgrade?").semibold());
@@ -2252,14 +2393,61 @@ fn wizard_ui(
     if page == 0 {
         method_page(ui, w, mesh, p);
     } else if page == 1 {
-        if settings_page(ui, w, mesh, helm, p) {
-            w.review_plan = Some(w.cfg.plan(mesh));
+        if settings_page(ui, w, mesh, mesh_key, helm, p) {
+            w.review_plan = Some(
+                w.cached_plan
+                    .as_ref()
+                    .filter(|(cfg, key, _)| *key == mesh_key && *cfg == w.cfg)
+                    .map(|(_, _, planned)| planned.clone())
+                    .unwrap_or_else(|| w.cfg.plan(mesh)),
+            );
             w.review_values = Loadable::default();
         }
     } else if page == 2 {
         review_page(ui, w, mesh, helm, conn.is_offline(), p);
     } else {
         steps(ui, w, mesh, helm, istioctl, conn, p, actions, show_history);
+    }
+}
+
+/// Probes the local `istioctl` binary against the selected target version when using the
+/// `istioctl` driver, so version mismatches warn on Settings and Review before running.
+fn check_istioctl_version(
+    w: &mut Wizard,
+    mesh: &Mesh,
+    istioctl: &Istioctl,
+    offline: bool,
+    ctx: &egui::Context,
+) {
+    w.istioctl_check.poll();
+    if offline || w.planned.is_some() || w.cfg.driver != Driver::Istioctl {
+        return;
+    }
+    let target = w.cfg.target_version(mesh);
+    if target.trim().is_empty() || istio::parse_version(&target).is_none() {
+        return;
+    }
+    let key = format!("{}:{}:{}", istioctl.auto, istioctl.binary, target);
+    if w.istioctl_check_for.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    w.istioctl_check_for = Some(key);
+    let ic = istioctl.clone();
+    w.istioctl_check.start(ctx, async move { Ok(ic.check_version(&target).await) });
+}
+
+fn istioctl_warning(w: &Wizard, mesh: &Mesh) -> Option<String> {
+    if w.cfg.driver != Driver::Istioctl {
+        return None;
+    }
+    let target = w.cfg.target_version(mesh);
+    let key_suffix = format!(":{target}");
+    if !w.istioctl_check_for.as_deref().is_some_and(|k| k.ends_with(&key_suffix)) {
+        return None;
+    }
+    match &w.istioctl_check.value {
+        Some(Ok(Some(msg))) => Some(msg.clone()),
+        _ => None,
     }
 }
 
@@ -2552,9 +2740,27 @@ fn method_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, p: &Palette) {
 
 /// Page 2: the details of the chosen method, and what it will do. Returns true once the user asks
 /// for the steps.
-fn settings_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, p: &Palette) -> bool {
+fn settings_page(
+    ui: &mut egui::Ui,
+    w: &mut Wizard,
+    mesh: &Mesh,
+    mesh_key: Option<(u64, u64)>,
+    helm: &Helm,
+    p: &Palette,
+) -> bool {
     let ctx = ui.ctx().clone();
-    let planned = w.cfg.plan(mesh);
+    let needs_plan = w
+        .cached_plan
+        .as_ref()
+        .is_none_or(|(cfg, key, _)| *key != mesh_key || *cfg != w.cfg);
+    if needs_plan {
+        w.cached_plan = Some((w.cfg.clone(), mesh_key, w.cfg.plan(mesh)));
+    }
+    let planned = w
+        .cached_plan
+        .as_ref()
+        .map(|(_, _, p)| p.clone())
+        .unwrap_or_default();
     let extra = 18.0 * planned.issues.len() as f32;
     body(ui, "istio-config-scroll", extra, |ui| {
         ui.add_space(space::S);
@@ -2601,6 +2807,16 @@ fn settings_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, p:
             egui::Label::new(
                 RichText::new(format!("{mark}  {}", issue.message))
                     .color(color)
+                    .size(12.0),
+            )
+            .wrap(),
+        );
+    }
+    if let Some(warning) = istioctl_warning(w, mesh) {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("!  {warning}"))
+                    .color(p.warning)
                     .size(12.0),
             )
             .wrap(),
@@ -2842,6 +3058,9 @@ fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offl
         for issue in &plan.issues {
             ui.add(egui::Label::new(RichText::new(&issue.message).color(p.warning)).wrap());
         }
+        if let Some(warning) = istioctl_warning(w, mesh) {
+            ui.add(egui::Label::new(RichText::new(format!("!  {warning}")).color(p.warning)).wrap());
+        }
     });
     let mut proceed = false;
     footer(
@@ -2873,6 +3092,7 @@ fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offl
         } else {
             w.runs = plan.steps.iter().map(|_| StepRun::default()).collect();
             w.planned = Some(plan);
+            w.history_dirty = true;
         }
     }
 }
@@ -3552,6 +3772,7 @@ fn steps(
         w.runs.clear();
         w.expanded.clear();
         w.focused = None;
+        w.history_dirty = true;
         return;
     }
     if cancel {
@@ -3575,6 +3796,7 @@ fn steps(
                 &ctx,
                 istio::recheck_restart(conn.clone(), namespaces.clone(), w.cfg.target_version(mesh)),
             );
+            w.history_dirty = true;
         }
     }
 
@@ -3585,6 +3807,7 @@ fn steps(
         w.runs[i]
             .load
             .start(&ctx, istio::run_planned_step(step, version, h, ic, cn));
+        w.history_dirty = true;
     }
 }
 
@@ -4243,5 +4466,116 @@ mod tests {
         assert_eq!(w.runs[1].output, "installed; existing revision remains");
         assert!(w.runs[2..].iter().all(|r| !r.done && !r.load.loading()));
         assert!(w.record("cluster-a").unwrap().cancelled);
+    }
+
+    #[test]
+    fn downgrade_wizard_includes_new_tag_and_default_tag_from_make_default() {
+        let mesh = istio::discover(
+            &[istiod("1-30-4", "1.30.4"), istiod("1-31-4", "1.31.4")],
+            &[
+                Arc::new(serde_json::from_value(serde_json::json!({
+                    "apiVersion": "admissionregistration.k8s.io/v1",
+                    "kind": "MutatingWebhookConfiguration",
+                    "metadata": {
+                        "name": "istio-revision-tag-stable",
+                        "labels": {
+                            "istio.io/tag": "stable",
+                            "istio.io/rev": "1-31-4"
+                        }
+                    }
+                })).unwrap()),
+                Arc::new(serde_json::from_value(serde_json::json!({
+                    "apiVersion": "admissionregistration.k8s.io/v1",
+                    "kind": "MutatingWebhookConfiguration",
+                    "metadata": {
+                        "name": "istio-revision-tag-default",
+                        "labels": {
+                            "istio.io/tag": "default",
+                            "istio.io/rev": "1-31-4"
+                        }
+                    }
+                })).unwrap()),
+            ],
+            &[shop("1-31-4")],
+            &[],
+        );
+        let mut record = canary_record(&before_canary());
+        record.config.tag = "stable".into();
+        record.config.make_default = true;
+        record.config.move_tags.clear();
+        let w = downgrade_wizard(&record, &mesh);
+        assert!(w.cfg.move_tags.contains(&"stable".to_string()));
+        assert!(w.cfg.move_tags.contains(&"default".to_string()));
+        assert!(
+            !w.review_plan.as_ref().unwrap().blocked(),
+            "downgrade plan should not be blocked by missing tags: {:?}",
+            w.review_plan
+        );
+    }
+
+    #[test]
+    fn sync_history_skips_clean_wizard_and_removes_when_unplanned() {
+        let mesh = before_canary();
+        let mut w = Wizard::restore(&canary_record(&mesh), &mesh);
+        let mut history = Vec::new();
+        // Restored wizard starts clean, so sync_history is a no-op until dirtied.
+        sync_history(&mut history, Some(&mut w), "cluster-a", false);
+        assert!(history.is_empty());
+
+        w.history_dirty = true;
+        sync_history(&mut history, Some(&mut w), "cluster-a", false);
+        assert_eq!(history.len(), 1);
+        assert!(!w.history_dirty);
+
+        // Going back to review drops `planned` and marks dirty -> removes from history.
+        w.review_plan = w.planned.take();
+        w.history_dirty = true;
+        sync_history(&mut history, Some(&mut w), "cluster-a", false);
+        assert!(history.is_empty());
+        assert!(!w.history_dirty);
+    }
+
+    #[test]
+    fn upgrade_label_and_downgrade_blocker_cover_all_modes() {
+        let mesh = before_canary();
+        let mut rec = canary_record(&mesh);
+        assert!(upgrade_label(&rec).contains("Canary upgrade to 1.31.4"));
+        rec.config.mode = Mode::InPlace;
+        assert!(upgrade_label(&rec).contains("In-place upgrade to 1.31.4"));
+        assert!(downgrade_blocker(&rec, &mesh).is_some());
+        rec.config.mode = Mode::Promote;
+        rec.config.tag = "stable".into();
+        assert!(upgrade_label(&rec).contains("Move tag stable to 1-31-4"));
+        rec.config.mode = Mode::Abort;
+        assert!(upgrade_label(&rec).contains("Move back to 1-30-4 from 1-31-4"));
+        rec.config.mode = Mode::Canary;
+        assert!(downgrade_blocker(&rec, &mesh).unwrap().contains("1-31-4"));
+        rec.config.from = "missing".into();
+        assert!(downgrade_blocker(&rec, &mesh).unwrap().contains("missing"));
+    }
+
+    #[test]
+    fn freeze_review_values_errors_when_release_values_are_missing() {
+        let mut plan = Planned {
+            steps: vec![Step {
+                title: "Upgrade".into(),
+                why: String::new(),
+                destructive: true,
+                retires: None,
+                action: StepAction::HelmUpgrade {
+                    release: ReleaseRef {
+                        name: "istiod".into(),
+                        namespace: "istio-system".into(),
+                    },
+                    chart: "istio-release/istiod".into(),
+                    version: "1.31.4".into(),
+                    set: vec![],
+                    values: None,
+                },
+            }],
+            issues: vec![],
+        };
+        let err = freeze_review_values(&mut plan, &ReviewValues::default()).unwrap_err();
+        assert!(err.to_string().contains("istio-system/istiod"));
     }
 }

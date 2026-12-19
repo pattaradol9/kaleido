@@ -601,4 +601,111 @@ mod tests {
         assert_eq!(scan_in(places).await.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn managed_paths_and_program_name_are_under_kaleido_istioctl() {
+        assert!(managed_dir().ends_with("kaleido/istioctl"));
+        assert!(shim_dir().ends_with("kaleido/istioctl/bin"));
+        assert!(shim().ends_with(format!("kaleido/istioctl/bin/{}", program())));
+        let _ = installed();
+        let _ = active();
+        let _ = candidates();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn references_and_remove_protect_pointed_binaries_and_delete_unreferenced_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kaleido-istioctl-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(program());
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!is_managed(&bin));
+        let refs = references(&bin, &bin.to_string_lossy());
+        assert!(refs.iter().any(|r| r.contains("Preferences")));
+        assert!(remove(&bin, &bin.to_string_lossy()).is_err());
+
+        assert!(references(&bin, "").is_empty());
+        let msg = remove(&bin, "").unwrap();
+        assert!(msg.contains("Removed"));
+        assert!(!bin.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_and_unpack_verifies_checksum_and_extracts_istioctl() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("kaleido-istioctl-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_tarball = |entry_name: &str, payload: &[u8]| -> Vec<u8> {
+            let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, entry_name, payload).unwrap();
+            let gz = tar.into_inner().unwrap();
+            gz.finish().unwrap()
+        };
+
+        let archive = dir.join("istioctl.tar.gz.part");
+        let payload = b"#!/bin/sh\necho ok\n";
+        let bytes = make_tarball("istio-1.31.3/bin/istioctl", payload);
+        let expected = hex::encode(Sha256::digest(&bytes));
+
+        // Checksum mismatch fails and does not create target binary.
+        let bad_resp = ureq::http::Response::new(ureq::Body::builder().data(bytes.clone()));
+        let err = download_and_unpack(bad_resp, &archive, &"0".repeat(64), &dir).unwrap_err();
+        assert!(err.to_string().contains("checksum"));
+        assert!(!dir.join(program()).exists());
+
+        // Matching checksum extracts istioctl with runnable permissions.
+        let ok_resp = ureq::http::Response::new(ureq::Body::builder().data(bytes));
+        let out = download_and_unpack(ok_resp, &archive, &expected, &dir).unwrap();
+        assert_eq!(out, dir.join(program()));
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+
+        // Tarball without istioctl returns a clear error.
+        let empty_tar = make_tarball("README.md", b"hello");
+        let empty_hash = hex::encode(Sha256::digest(&empty_tar));
+        let empty_resp = ureq::http::Response::new(ureq::Body::builder().data(empty_tar));
+        let err = download_and_unpack(empty_resp, &archive, &empty_hash, &dir).unwrap_err();
+        assert!(err.to_string().contains("no istioctl"));
+
+        // Non-tarball bytes return a clear error.
+        let garbage = b"not a tarball".to_vec();
+        let garbage_hash = hex::encode(Sha256::digest(&garbage));
+        let garbage_resp = ureq::http::Response::new(ureq::Body::builder().data(garbage));
+        assert!(download_and_unpack(garbage_resp, &archive, &garbage_hash, &dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_handles_failing_and_invalid_json_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kaleido-istioctl-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fail_bin = dir.join("fail");
+        std::fs::write(&fail_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe(&fail_bin).await.is_none());
+
+        let bad_json = dir.join("badjson");
+        std::fs::write(&bad_json, "#!/bin/sh\necho 'not-json'\n").unwrap();
+        std::fs::set_permissions(&bad_json, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe(&bad_json).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

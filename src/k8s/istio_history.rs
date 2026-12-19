@@ -213,12 +213,38 @@ mod tests {
     #[test]
     fn progress_counts_only_successful_steps() {
         let mut r = record("c");
-        assert_eq!((r.settled(), r.finished(), r.failed()), (1, false, true));
+        assert_eq!((r.settled(), r.finished(), r.failed(), r.running(), r.terminal()), (1, false, true, false, false));
+        r.steps[1].running = true;
+        assert!(r.running());
+        r.steps[1].running = false;
         r.steps[1].skipped = true;
         assert!(!r.finished(), "a skipped prerequisite must remain resumable");
         assert_eq!(r.settled(), 1);
+        r.cancelled = true;
+        assert!(r.terminal());
+        r.cancelled = false;
         r.steps[1].done = true;
         assert!(r.finished());
+        assert!(r.terminal());
+    }
+
+    #[test]
+    fn invalid_history_file_is_moved_aside_and_missing_remove_is_noop() {
+        let dir = std::env::temp_dir().join(format!("kaleido-history-err-{}-{}", std::process::id(), id_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("istio-upgrades.json");
+        std::fs::write(&file, b"{not valid json").unwrap();
+        assert!(load_from(&file).is_empty());
+        assert!(!file.exists());
+        assert!(file.with_extension("json.invalid").exists());
+
+        // Missing file and removing unknown id are harmless.
+        assert!(load_from(&file).is_empty());
+        save_to(&file, &record("keep")).unwrap();
+        remove_from(&file, "missing").unwrap();
+        assert_eq!(load_from(&file).len(), 1);
+        assert!(path().ends_with("istio-upgrades.json"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn id_suffix() -> u128 {
