@@ -1,7 +1,7 @@
 //! The Configure tab of the details drawer: a form for what people change most on a workload
-//! (replicas, images, environment and resources) and on config objects (config map and secret
-//! values, quotas, autoscaler limits and disruption budgets), sent as one merge patch, so a
-//! routine change doesn't need a trip through the YAML editor.
+//! (replicas, images, command, args, environment and resources) and on config objects (config map
+//! and secret values, quotas, autoscaler limits and disruption budgets), sent as one merge patch,
+//! so a routine change doesn't need a trip through the YAML editor.
 
 use super::margin_xy;
 use std::collections::BTreeSet;
@@ -44,7 +44,7 @@ pub fn edit_hint(key: &str) -> &'static str {
         "VerticalPodAutoscaler.autoscaling.k8s.io" => "Change the update mode and container bounds",
         "PriorityClass.scheduling.k8s.io" => "Change the default flag and description",
         k if k.contains("WebhookConfiguration") => "Change failure policy and timeouts",
-        _ => "Change replicas, images, environment and resources",
+        _ => "Change replicas, images, command, args, environment and resources",
     }
 }
 
@@ -182,6 +182,8 @@ struct Form {
 struct ContainerForm {
     name: String,
     image: String,
+    command: Vec<String>,
+    args: Vec<String>,
     env: Vec<EnvVar>,
     requests: Resources,
     limits: Resources,
@@ -217,6 +219,16 @@ impl Form {
             .map(|c| ContainerForm {
                 name: vstr(c, "/name").to_string(),
                 image: vstr(c, "/image").to_string(),
+                command: varr(c, "/command")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect(),
+                args: varr(c, "/args")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect(),
                 env: varr(c, "/env")
                     .iter()
                     .map(|e| EnvVar {
@@ -244,6 +256,19 @@ impl ContainerForm {
         let Some(spec) = c.as_object_mut() else { return c };
         if self.image != base.image {
             spec.insert("image".into(), json!(self.image.trim()));
+        }
+        for (field, value, old) in [
+            ("command", &self.command, &base.command),
+            ("args", &self.args, &base.args),
+        ] {
+            if value == old {
+                continue;
+            }
+            if value.is_empty() {
+                spec.remove(field);
+            } else {
+                spec.insert(field.into(), json!(value));
+            }
         }
         if self.env != base.env {
             let env: Vec<Value> = self
@@ -391,6 +416,15 @@ impl Editor {
         for c in &self.form.containers {
             if c.image.trim().is_empty() {
                 out.push(format!("{}: the image can't be empty", c.name));
+            }
+            let base_c = self.base.containers.iter().find(|b| b.name == c.name);
+            for (what, items, old_items) in [
+                ("command", &c.command, base_c.map(|b| &b.command)),
+                ("args", &c.args, base_c.map(|b| &b.args)),
+            ] {
+                if old_items != Some(items) && items.iter().any(|s| s.is_empty()) {
+                    out.push(format!("{}: a {what} item is empty", c.name));
+                }
             }
             let mut seen = std::collections::BTreeSet::new();
             for e in &c.env {
@@ -597,7 +631,7 @@ fn footer(
 
 fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette) {
     config_form::style(ui, p);
-    let base = editor.base.clone();
+    let base = &editor.base;
     if let Some(replicas) = &mut editor.form.replicas {
         section(ui, "Replicas", p);
         ui.horizontal(|ui| {
@@ -645,6 +679,34 @@ fn body(ui: &mut egui::Ui, editor: &mut Editor, obj: &DynamicObject, p: &Palette
         if was.is_some_and(|w| w.image != c.image) {
             changed_mark(ui, response.rect, p);
         }
+
+        ui.add_space(space::M);
+        string_list_section(
+            ui,
+            ListCopy {
+                title: "Command",
+                add: "Add command",
+                hint: "e.g. /bin/sh",
+            },
+            &mut c.command,
+            was.map(|w| w.command.as_slice()),
+            (ci, "command"),
+            p,
+        );
+
+        ui.add_space(space::M);
+        string_list_section(
+            ui,
+            ListCopy {
+                title: "Args",
+                add: "Add argument",
+                hint: "e.g. --port=8080",
+            },
+            &mut c.args,
+            was.map(|w| w.args.as_slice()),
+            (ci, "args"),
+            p,
+        );
 
         ui.add_space(space::M);
         label(ui, "Resources", p);
@@ -934,6 +996,57 @@ pub(super) fn label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.add_space(space::XXS);
 }
 
+struct ListCopy<'a> {
+    title: &'a str,
+    add: &'a str,
+    hint: &'a str,
+}
+
+/// An editable array of strings (used for container `command` and `args`).
+fn string_list_section(
+    ui: &mut egui::Ui,
+    copy: ListCopy<'_>,
+    items: &mut Vec<String>,
+    old_items: Option<&[String]>,
+    id: impl std::hash::Hash + Copy + std::fmt::Debug,
+    p: &Palette,
+) {
+    label(ui, &format!("{} ({})", copy.title, items.len()), p);
+    let mut remove = None;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = space::S;
+        for (i, item) in items.iter_mut().enumerate() {
+            let changed = old_items.is_none_or(|o| o.get(i) != Some(item));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                let field_width = (ui.available_width() - size::CONTROL - space::S).max(100.0);
+                let response = ui.add(
+                    egui::TextEdit::multiline(item)
+                        .id_salt((id, i))
+                        .hint_text(copy.hint)
+                        .font(egui::FontId::monospace(super::text::S))
+                        .margin(super::margin_xy(space::M, space::S))
+                        .desired_rows(1)
+                        .desired_width(field_width),
+                );
+                if changed {
+                    changed_mark(ui, response.rect, p);
+                }
+                if super::icon_button(ui, Icon::Close, &format!("Remove {} item", copy.title), p).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+    });
+    if let Some(i) = remove {
+        items.remove(i);
+    }
+    ui.add_space(space::XS);
+    if ui.add(super::Button::new(copy.add, p).icon(Icon::Plus)).clicked() {
+        items.push(String::new());
+    }
+}
+
 /// A single-line text field `width` wide, as tall as the other controls.
 pub(super) fn field(
     ui: &mut egui::Ui,
@@ -1128,5 +1241,38 @@ mod tests {
         assert_eq!(patched[0]["resources"]["requests"]["cpu"], "200m");
         assert_eq!(patched[0]["resources"]["limits"]["memory"], "256Mi");
         assert_eq!(patched[1]["image"], "proxy:2");
+    }
+
+    #[test]
+    fn command_and_args_array_patch_and_validate() {
+        let obj = object(json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"replicas": 1, "template": {"spec": {"containers": [{
+                "name": "web", "image": "busybox:1.36",
+                "command": ["/bin/sh", "-c", "sleep 30; /home/tagthai/server\n"],
+                "args": ["--verbose"],
+            }]}}},
+        }));
+        let mut editor = Editor::new("Deployment.apps", &obj);
+        assert_eq!(
+            editor.form.containers[0].command,
+            vec!["/bin/sh", "-c", "sleep 30; /home/tagthai/server\n"]
+        );
+        assert_eq!(editor.form.containers[0].args, vec!["--verbose"]);
+        assert!(!editor.dirty());
+
+        // Editing one element keeps the rest intact; clearing args removes the field.
+        editor.form.containers[0].command[2] = "echo hello".into();
+        editor.form.containers[0].args.clear();
+        assert!(editor.problems().is_empty());
+        let patch = editor.patch(&obj);
+        let c = &patch["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(c["command"], json!(["/bin/sh", "-c", "echo hello"]));
+        assert!(c.get("args").is_none());
+
+        // Empty item added to command is caught by validation.
+        editor.form.containers[0].command.push(String::new());
+        assert_eq!(editor.problems().len(), 1);
     }
 }

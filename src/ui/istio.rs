@@ -17,6 +17,7 @@ use crate::k8s::istio::{
     self, Action as StepAction, Config, Driver, IngressService, Istioctl, Mesh, Mode, NamespaceInfo, Planned,
     REPO_NAME, ReleaseRef, Severity, Step,
 };
+use crate::k8s::istio_backup;
 use crate::k8s::istio_history::{self, Record, StepState};
 use crate::settings::Settings;
 use crate::theme::Palette;
@@ -37,6 +38,8 @@ pub struct IstioState {
     history: Vec<Record>,
     history_loaded: bool,
     history_open: bool,
+    /// 0 = Upgrade history, 1 = Backups.
+    history_tab: usize,
     /// Rollouts started from the namespaces table, by namespace.
     rollouts: BTreeMap<String, Loadable<String>>,
     /// Control plane removals started, by revision.
@@ -49,6 +52,11 @@ pub struct IstioState {
     confirm_uninstall: bool,
     /// The saved history run whose deletion waits for a second click.
     confirm_delete_history: Option<String>,
+    /// Saved pre-upgrade and manual Istio mesh snapshots.
+    backups: Vec<istio_backup::Snapshot>,
+    backups_loaded: bool,
+    backup_job: Loadable<istio_backup::Snapshot>,
+    confirm_delete_backup: Option<String>,
     /// The mesh is fixed instead of read from the cluster, for tests.
     pinned: bool,
 }
@@ -93,6 +101,25 @@ impl IstioState {
                 }
                 Some(Err(e)) => actions.push(Action::Toast(
                     format!("Uninstalling Istio failed: {}", first_line(e)),
+                    true,
+                )),
+                None => {}
+            }
+        }
+        if self.backup_job.poll() {
+            match &self.backup_job.value {
+                Some(Ok(snapshot)) => {
+                    match self.backups.iter_mut().find(|b| b.id == snapshot.id) {
+                        Some(existing) => *existing = snapshot.clone(),
+                        None => self.backups.push(snapshot.clone()),
+                    }
+                    actions.push(Action::Toast(
+                        format!("Istio backup saved ({})", snapshot.versions_summary()),
+                        false,
+                    ));
+                }
+                Some(Err(e)) => actions.push(Action::Toast(
+                    format!("Istio backup failed: {}", first_line(e)),
                     true,
                 )),
                 None => {}
@@ -190,6 +217,8 @@ struct Wizard {
     cached_plan: Option<(Config, Option<(u64, u64)>, Planned)>,
     /// Set when the run state changes so `sync_history` skips cloning on idle frames.
     history_dirty: bool,
+    /// True once an automatic pre-upgrade snapshot has been requested for this run.
+    backup_saved: bool,
     /// Steps the user opened or closed by hand. The rest follow the run: the step in progress, or
     /// one that failed, is open; the others are a single line.
     expanded: BTreeMap<usize, bool>,
@@ -243,6 +272,7 @@ impl Wizard {
             istioctl_check_for: None,
             cached_plan: None,
             history_dirty: true,
+            backup_saved: false,
             expanded: BTreeMap::new(),
             focused: None,
         }
@@ -459,6 +489,10 @@ pub fn show(
         state.history = istio_history::load();
         state.history_loaded = true;
     }
+    if !state.pinned && !state.backups_loaded {
+        state.backups = istio_backup::load();
+        state.backups_loaded = true;
+    }
     if state.releases.poll() {
         state.release_generation += 1;
     }
@@ -496,12 +530,16 @@ pub fn show(
         wizard_open,
         history,
         history_open,
+        history_tab,
         rollouts,
         removals,
         confirm_removal,
         uninstall,
         confirm_uninstall,
         confirm_delete_history,
+        backups,
+        backup_job,
+        confirm_delete_backup,
         ..
     } = state;
 
@@ -509,6 +547,7 @@ pub fn show(
         let mut close = false;
         let mut open_history = false;
         let mut delete = false;
+        let mut auto_backup: Option<(String, String, String)> = None;
         let area = ctx
             .data(|d| d.get_temp::<egui::Rect>(super::details::page_area_id()))
             .unwrap_or(ui.max_rect());
@@ -528,9 +567,33 @@ pub fn show(
                     &mut close,
                     &mut open_history,
                     &mut delete,
+                    &mut auto_backup,
                 );
             });
         });
+        if let Some((reason, upgrade_id, overlay)) = auto_backup
+            && !state.pinned
+            && !backup_job.loading()
+        {
+            let rels = match &releases.value {
+                Some(Ok(r)) => r.clone(),
+                _ => Vec::new(),
+            };
+            backup_job.start(
+                &ctx,
+                istio_backup::capture(
+                    cluster.clone(),
+                    reason,
+                    Some(upgrade_id),
+                    mesh.clone(),
+                    rels,
+                    helm.clone(),
+                    conn.clone(),
+                    overlay,
+                    true,
+                ),
+            );
+        }
         if delete {
             let id = w.id.clone();
             if !state.pinned && history.iter().any(|r| r.id == id)
@@ -609,21 +672,44 @@ pub fn show(
             }
             *wizard_open = true;
         }
+        let backing_up = backup_job.loading();
+        let can_backup = releases_available && !mesh.planes.is_empty() && !backing_up;
         if ui
-            .add(super::Button::new(
-                if *history_open {
-                    "Back to overview"
-                } else {
-                    "Upgrade history"
-                },
-                p,
-            ))
+            .add_enabled(
+                can_backup,
+                super::Button::new(if backing_up { "Backing up…" } else { "Backup" }, p),
+            )
+            .on_hover_text("Saves a snapshot of the current Istio version, tags, namespaces, and Helm values")
+            .on_disabled_hover_text(if backing_up {
+                "A backup is already running"
+            } else if !releases_available {
+                "Helm releases must be loaded first"
+            } else {
+                "No istiod was found in this cluster"
+            })
             .clicked()
         {
-            *history_open = !*history_open;
-            *wizard_open = false;
+            let rels = match &releases.value {
+                Some(Ok(r)) => r.clone(),
+                _ => Vec::new(),
+            };
+            let overlay = wizard.as_ref().map(|w| w.cfg.overlay.clone()).unwrap_or_default();
+            backup_job.start(
+                &ctx,
+                istio_backup::capture(
+                    cluster.clone(),
+                    "Manual backup".into(),
+                    None,
+                    mesh.clone(),
+                    rels,
+                    helm.clone(),
+                    conn.clone(),
+                    overlay,
+                    !state.pinned,
+                ),
+            );
         }
-        // Rightmost, and red: removes all of Istio.
+        // Rightmost group (left-to-right order): History & backups | Uninstall Istio.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if uninstall.loading() {
                 ui.label(RichText::new("Uninstalling Istio…").color(p.muted));
@@ -644,6 +730,20 @@ pub fn show(
             if button.clicked() {
                 *confirm_uninstall = true;
             }
+            if ui
+                .add(super::Button::new(
+                    if *history_open {
+                        "Back to overview"
+                    } else {
+                        "History & backups"
+                    },
+                    p,
+                ))
+                .clicked()
+            {
+                *history_open = !*history_open;
+                *wizard_open = false;
+            }
         });
     });
 
@@ -653,8 +753,6 @@ pub fn show(
             releases.value.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[], |r| r),
         );
         let version = mesh.planes.first().map(|pl| pl.version.clone()).unwrap_or_default();
-        let mut start = false;
-        let mut cancel = false;
         let mut lines: Vec<String> = vec![
             format!("Injection labels are removed from {} namespace(s)", plan.unlabel.len()),
             format!(
@@ -670,50 +768,25 @@ pub fn show(
         }
         lines.push("Istio webhooks and all *.istio.io CRDs are deleted, with every Istio resource (VirtualService, Gateway, \u{2026})".into());
         lines.push("The istio-system namespace is deleted, with everything else in it".into());
-        let modal = egui::Modal::new(egui::Id::unique("istio-uninstall"))
-            .frame(super::dialog_frame(p))
-            .backdrop_color(egui::Color32::from_black_alpha(150))
-            .show(&ctx, |ui| {
-                ui.set_width(super::width::DIALOG);
-                super::dialog_title(
-                    ui,
-                    "Uninstall Istio?",
-                    "This removes Istio from the whole cluster and can't be undone.",
-                    p,
-                );
-                egui::Frame::new()
-                    .fill(p.terminal_bg)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(super::radius::M)
-                    .inner_margin(super::margin_xy(space::M, space::M))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = space::S;
-                        for text in &lines {
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = space::S;
-                                ui.label(RichText::new("\u{2022}").color(p.error));
-                                ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
-                            });
-                        }
-                    });
-                super::dialog_footer(ui, |ui| {
-                    if ui.add(super::Button::new("Uninstall Istio", p).danger()).clicked() {
-                        start = true;
-                    }
-                    if ui.add(super::Button::new("Cancel", p)).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if start {
-            let run = istio::uninstall_all(plan, version, helm.clone(), istioctl.clone(), conn.clone());
-            uninstall.start(&ctx, run);
-            *confirm_uninstall = false;
-            *history_open = false;
-            *wizard_open = false;
-        } else if cancel || modal.should_close() {
-            *confirm_uninstall = false;
+        match super::confirm_modal(
+            &ctx,
+            "istio-uninstall",
+            "Uninstall Istio?",
+            "This removes Istio from the whole cluster and can't be undone.",
+            &lines,
+            "Uninstall Istio",
+            true,
+            p,
+        ) {
+            super::ConfirmResult::Confirmed => {
+                let run = istio::uninstall_all(plan, version, helm.clone(), istioctl.clone(), conn.clone());
+                uninstall.start(&ctx, run);
+                *confirm_uninstall = false;
+                *history_open = false;
+                *wizard_open = false;
+            }
+            super::ConfirmResult::Cancelled => *confirm_uninstall = false,
+            super::ConfirmResult::Open => {}
         }
     }
 
@@ -730,17 +803,34 @@ pub fn show(
 
     let mut removal_requests: Vec<String> = Vec::new();
     let mut history_requests: Vec<HistoryRequest> = Vec::new();
+    let mut delete_backup: Option<String> = None;
+    let mut rollback_backup: Option<istio_backup::Snapshot> = None;
     super::scroll_to_edge(ui, space::XL, |ui| {
         if *history_open {
-            history_section(
-                ui,
-                history,
-                &cluster,
-                mesh,
-                confirm_delete_history,
-                &mut history_requests,
-                p,
-            );
+            if let Some(tab) = super::tab_bar(ui, &["Upgrade history", "Backups"], *history_tab, p) {
+                *history_tab = tab;
+            }
+            if *history_tab == 0 {
+                history_section(
+                    ui,
+                    history,
+                    &cluster,
+                    mesh,
+                    confirm_delete_history,
+                    &mut history_requests,
+                    p,
+                );
+            } else {
+                backups_section(
+                    ui,
+                    backups,
+                    &cluster,
+                    confirm_delete_backup,
+                    &mut delete_backup,
+                    &mut rollback_backup,
+                    p,
+                );
+            }
         } else {
             control_planes(
                 ui,
@@ -755,6 +845,64 @@ pub fn show(
         }
     });
 
+    if let Some(revision) = confirm_removal.clone() {
+        let subtitle = format!("Remove control plane {revision} from this cluster? This can't be undone.");
+        match super::confirm_modal(
+            &ctx,
+            "istio-confirm-remove-plane",
+            &format!("Delete control plane {revision}?"),
+            &subtitle,
+            &[],
+            "Delete",
+            true,
+            p,
+        ) {
+            super::ConfirmResult::Confirmed => {
+                removal_requests.push(revision);
+                *confirm_removal = None;
+            }
+            super::ConfirmResult::Cancelled => *confirm_removal = None,
+            super::ConfirmResult::Open => {}
+        }
+    }
+    if let Some(id) = confirm_delete_history.clone() {
+        match super::confirm_modal(
+            &ctx,
+            "istio-confirm-delete-history",
+            "Delete this upgrade record?",
+            "Removes this entry from Upgrade history. Existing cluster changes will remain.",
+            &[],
+            "Delete",
+            true,
+            p,
+        ) {
+            super::ConfirmResult::Confirmed => {
+                history_requests.push(HistoryRequest::Delete(id));
+                *confirm_delete_history = None;
+            }
+            super::ConfirmResult::Cancelled => *confirm_delete_history = None,
+            super::ConfirmResult::Open => {}
+        }
+    }
+    if let Some(id) = confirm_delete_backup.clone() {
+        match super::confirm_modal(
+            &ctx,
+            "istio-confirm-delete-backup",
+            "Delete this backup?",
+            "Removes this snapshot from Backups. This does not change the cluster and can't be undone.",
+            &[],
+            "Delete",
+            true,
+            p,
+        ) {
+            super::ConfirmResult::Confirmed => {
+                delete_backup = Some(id);
+                *confirm_delete_backup = None;
+            }
+            super::ConfirmResult::Cancelled => *confirm_delete_backup = None,
+            super::ConfirmResult::Open => {}
+        }
+    }
     for revision in removal_requests {
         let Some(plane) = mesh.plane(&revision).cloned() else {
             continue;
@@ -820,6 +968,32 @@ pub fn show(
         }
         *wizard = Some(Wizard::restore(&record, mesh));
         *wizard_open = true;
+    }
+    if let Some(snapshot) = rollback_backup {
+        let busy = wizard
+            .as_ref()
+            .is_some_and(|w| w.runs.iter().any(|r| r.load.loading() || r.check.loading()));
+        if !releases_available {
+            actions.push(Action::Toast(
+                "Load Helm releases before rolling back from a backup".into(),
+                true,
+            ));
+        } else if busy {
+            actions.push(Action::Toast("A step is still running; wait for it first".into(), true));
+        } else {
+            *wizard = Some(rollback_wizard(&snapshot, mesh));
+            *wizard_open = true;
+        }
+    }
+    if let Some(id) = delete_backup {
+        if !state.pinned && backups.iter().any(|b| b.id == id)
+            && let Err(err) = istio_backup::remove(&id)
+        {
+            tracing::warn!("deleting an Istio backup: {err:#}");
+        }
+        backups.retain(|b| b.id != id);
+        *confirm_delete_backup = None;
+        actions.push(Action::Toast("Backup deleted".into(), false));
     }
     sync_history(&mut state.history, state.wizard.as_mut(), &cluster, !state.pinned);
 }
@@ -1936,15 +2110,7 @@ fn control_planes(
                         return;
                     }
                     if confirm.as_deref() == Some(plane.revision.as_str()) {
-                        ui.horizontal(|ui| {
-                            if ui.add(super::Button::new("Confirm", p).danger()).clicked() {
-                                requests.push(plane.revision.clone());
-                            }
-                            if ui.add(super::Button::new("Cancel", p)).clicked() {
-                                *confirm = None;
-                            }
-                        });
-                        return;
+                        let _ = requests;
                     }
                     let blocker = istio::removal_blocker(mesh, plane);
                     let button = ui.add_enabled(blocker.is_none(), super::Button::new("Delete", p));
@@ -2112,7 +2278,6 @@ fn history_section(
         .filter(|r| r.cluster == cluster && !r.planned.steps.is_empty())
         .collect();
     runs.sort_by(|a, b| b.started.cmp(&a.started));
-    super::section(ui, "Upgrade history", p);
     if runs.is_empty() {
         super::empty(
             ui,
@@ -2161,39 +2326,115 @@ fn history_section(
                 }
                 _ => {
                     ui.horizontal(|ui| {
-                        if confirm_delete.as_deref() == Some(record.id.as_str()) {
-                            if ui.add(super::Button::new("Confirm", p).danger()).clicked() {
-                                requests.push(HistoryRequest::Delete(record.id.clone()));
-                            }
-                            if ui.add(super::Button::new("Cancel", p)).clicked() {
-                                *confirm_delete = None;
-                            }
-                        } else {
-                            let label = if record.terminal() { "Open" } else { "Resume" };
-                            if ui.add(super::Button::new(label, p)).clicked() {
-                                requests.push(HistoryRequest::Open(record.clone()));
-                            }
-                            if matches!(record.config.mode, Mode::Canary | Mode::InPlace) {
-                                let reason = downgrade_blocker(record, mesh);
-                                let button = ui.add_enabled(reason.is_none(), super::Button::new("Downgrade", p));
-                                let button = match &reason {
-                                    Some(reason) => button.on_disabled_hover_text(reason.clone()),
-                                    None => button.on_hover_text(
-                                        "Moves the namespaces back to the old control plane and removes the new one",
-                                    ),
-                                };
-                                if button.clicked() {
-                                    requests.push(HistoryRequest::Downgrade(record.clone()));
-                                }
-                            }
-                            if ui
-                                .add_enabled(!record.running(), super::Button::new("Delete", p).danger())
-                                .on_disabled_hover_text("A step is still running; wait for it first")
-                                .clicked()
-                            {
-                                *confirm_delete = Some(record.id.clone());
+                        let label = if record.terminal() { "Open" } else { "Resume" };
+                        if ui.add(super::Button::new(label, p)).clicked() {
+                            requests.push(HistoryRequest::Open(record.clone()));
+                        }
+                        if matches!(record.config.mode, Mode::Canary | Mode::InPlace) {
+                            let reason = downgrade_blocker(record, mesh);
+                            let button = ui.add_enabled(reason.is_none(), super::Button::new("Downgrade", p));
+                            let button = match &reason {
+                                Some(reason) => button.on_disabled_hover_text(reason.clone()),
+                                None => button.on_hover_text(
+                                    "Moves the namespaces back to the old control plane and removes the new one",
+                                ),
+                            };
+                            if button.clicked() {
+                                requests.push(HistoryRequest::Downgrade(record.clone()));
                             }
                         }
+                        if ui
+                            .add_enabled(!record.running(), super::Button::new("Delete", p).danger())
+                            .on_disabled_hover_text("A step is still running; wait for it first")
+                            .clicked()
+                        {
+                            *confirm_delete = Some(record.id.clone());
+                        }
+                    });
+                }
+            }
+        });
+    });
+}
+
+fn rollback_wizard(snapshot: &istio_backup::Snapshot, mesh: &Mesh) -> Wizard {
+    let mut w = Wizard::new(mesh);
+    w.cfg.mode = Mode::Abort;
+    w.cfg.driver = snapshot.driver();
+    if let Some(plane) = snapshot.primary_plane() {
+        w.cfg.version = plane.version.clone();
+        w.cfg.from = plane.revision.clone();
+    }
+    w.cfg.overlay = snapshot.overlay.clone();
+    w.cfg.namespaces = snapshot.namespaces.iter().map(|n| n.name.clone()).collect();
+    w.backup_saved = true;
+    w.overlay_edited = true;
+    w.on_settings = true;
+    w.review_plan = Some(snapshot.rollback_plan(mesh));
+    w
+}
+
+fn backups_section(
+    ui: &mut egui::Ui,
+    backups: &[istio_backup::Snapshot],
+    cluster: &str,
+    confirm_delete: &mut Option<String>,
+    delete_request: &mut Option<String>,
+    rollback_request: &mut Option<istio_backup::Snapshot>,
+    p: &Palette,
+) {
+    let mut items: Vec<&istio_backup::Snapshot> = backups.iter().filter(|b| b.cluster == cluster).collect();
+    items.sort_by(|a, b| b.created.cmp(&a.created));
+    if items.is_empty() {
+        super::empty(
+            ui,
+            "No backups yet",
+            "Snapshots are saved automatically before upgrades, or when you press Backup.",
+            p,
+        );
+        return;
+    }
+    let headers = [
+        ("Created", Some(170.0)),
+        ("Reason", None),
+        ("Versions", Some(180.0)),
+        ("Releases", Some(80.0)),
+        ("", Some(290.0)),
+    ];
+    super::card(ui, p, |ui| {
+        super::data_table(ui, "istio-backups", &headers, items.len(), p, |ui, row, column| {
+            let snap = items[row];
+            match column {
+                0 => {
+                    ui.label(RichText::new(started_label(&snap.created)).color(p.muted));
+                }
+                1 => {
+                    ui.label(&snap.reason);
+                }
+                2 => {
+                    ui.label(RichText::new(snap.versions_summary()).color(p.muted));
+                }
+                3 => {
+                    ui.label(format!("{}", snap.releases.len()));
+                }
+                _ => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(super::Button::new("Rollback", p))
+                            .on_hover_text("Opens Review with the steps to restore this backup")
+                            .clicked()
+                        {
+                            *rollback_request = Some(snap.clone());
+                        }
+                        if ui.add(super::Button::new("Copy JSON", p)).clicked()
+                            && let Ok(json) = serde_json::to_string_pretty(snap)
+                        {
+                            super::copy(ui.ctx(), json, "backup JSON");
+                        }
+                        if ui.add(super::Button::new("Delete", p).danger()).clicked() {
+                            *confirm_delete = Some(snap.id.clone());
+                        }
+                        let _ = delete_request;
                     });
                 }
             }
@@ -2287,6 +2528,7 @@ fn wizard_ui(
     close: &mut bool,
     show_history: &mut bool,
     delete: &mut bool,
+    auto_backup: &mut Option<(String, String, String)>,
 ) {
     w.versions.poll();
     load_install_config(w, mesh, conn, &ui.ctx().clone());
@@ -2323,61 +2565,55 @@ fn wizard_ui(
     ui.separator();
     if w.confirm_delete {
         let impact = w.cancellation_impact();
-        super::card(ui, p, |ui| {
-            ui.label(RichText::new("Delete this upgrade?").semibold());
-            if impact.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        "This discards this upgrade and removes it from Upgrade history. No cluster changes are made.",
-                    )
-                    .wrap(),
-                );
-            } else {
-                ui.add(
-                    egui::Label::new(
-                        "Existing cluster changes will remain; deleting only removes this upgrade record from Kaleido. These steps have completed or may have partially applied:",
-                    )
-                    .wrap(),
-                );
-                for title in impact {
-                    ui.add(egui::Label::new(format!("• {title}")).wrap());
-                }
+        let subtitle = if impact.is_empty() {
+            "This discards this upgrade and removes it from Upgrade history. No cluster changes are made."
+        } else {
+            "Existing cluster changes will remain; deleting only removes this upgrade record from Kaleido. These steps have completed or may have partially applied:"
+        };
+        match super::confirm_modal(
+            ui.ctx(),
+            "istio-wizard-confirm-delete",
+            "Delete this upgrade?",
+            subtitle,
+            &impact,
+            "Delete",
+            true,
+            p,
+        ) {
+            super::ConfirmResult::Confirmed => {
+                w.confirm_delete = false;
+                *delete = true;
             }
-            ui.horizontal(|ui| {
-                if ui.add(super::Button::new("Confirm delete", p).danger()).clicked() {
-                    w.confirm_delete = false;
-                    *delete = true;
-                }
-                if ui.add(super::Button::new("Keep upgrade", p)).clicked() {
-                    w.confirm_delete = false;
-                }
-            });
-        });
-        return;
+            super::ConfirmResult::Cancelled => w.confirm_delete = false,
+            super::ConfirmResult::Open => {}
+        }
     }
     if w.confirm_cancel {
-        super::card(ui, p, |ui| {
-            ui.label(RichText::new("Cancel this upgrade?").semibold());
-            ui.add(egui::Label::new("Existing cluster changes will remain; cancellation does not roll them back. These steps have completed or may have partially applied:").wrap());
-            for title in w.cancellation_impact() {
-                ui.add(egui::Label::new(format!("• {title}")).wrap());
-            }
-            if w.busy() {
-                ui.add(egui::Label::new("The current step will finish first. No later steps will run.").wrap());
-            }
-            ui.horizontal(|ui| {
-                if ui.add(super::Button::new("Confirm cancellation", p).danger()).clicked() {
-                    w.request_cancel();
-                    if w.cancelled {
-                        *show_history = true;
-                    }
+        let impact = w.cancellation_impact();
+        let subtitle = if w.busy() {
+            "Existing cluster changes will remain; cancellation does not roll them back. The current step will finish first and no later steps will run."
+        } else {
+            "Existing cluster changes will remain; cancellation does not roll them back. These steps have completed or may have partially applied:"
+        };
+        match super::confirm_modal(
+            ui.ctx(),
+            "istio-wizard-confirm-cancel",
+            "Cancel this upgrade?",
+            subtitle,
+            &impact,
+            "Cancel upgrade",
+            true,
+            p,
+        ) {
+            super::ConfirmResult::Confirmed => {
+                w.request_cancel();
+                if w.cancelled {
+                    *show_history = true;
                 }
-                if ui.add(super::Button::new("Keep upgrade", p)).clicked() {
-                    w.confirm_cancel = false;
-                }
-            });
-        });
-        return;
+            }
+            super::ConfirmResult::Cancelled => w.confirm_cancel = false,
+            super::ConfirmResult::Open => {}
+        }
     }
     if w.cancel_requested {
         ui.add(
@@ -2404,7 +2640,16 @@ fn wizard_ui(
             w.review_values = Loadable::default();
         }
     } else if page == 2 {
-        review_page(ui, w, mesh, helm, conn.is_offline(), p);
+        if review_page(ui, w, mesh, helm, conn.is_offline(), p) && !w.backup_saved {
+            w.backup_saved = true;
+            let reason = match w.cfg.mode {
+                Mode::InPlace => format!("Before in-place upgrade to {}", w.cfg.version),
+                Mode::Canary => format!("Before canary upgrade to {}", w.cfg.version),
+                Mode::Promote => format!("Before promoting tag {} to {}", w.cfg.tag, w.cfg.revision),
+                Mode::Abort => format!("Before aborting canary {} to {}", w.cfg.revision, w.cfg.from),
+            };
+            *auto_backup = Some((reason, w.id.clone(), w.cfg.overlay.clone()));
+        }
     } else {
         steps(ui, w, mesh, helm, istioctl, conn, p, actions, show_history);
     }
@@ -2943,10 +3188,17 @@ fn review_yaml(ui: &mut egui::Ui, title: &str, text: &str, expanded: bool, p: &P
         });
 }
 
-fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offline: bool, p: &Palette) {
+fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offline: bool, p: &Palette) -> bool {
     w.review_values.poll();
-    let Some(plan) = w.review_plan.as_ref() else { return };
-    let needs_values = plan.steps.iter().any(|s| helm_values_source(&s.action).is_some());
+    let Some(plan) = w.review_plan.as_ref() else { return false };
+    let needs_values = plan.steps.iter().any(|s| {
+        helm_values_source(&s.action).is_some()
+            && !matches!(
+                &s.action,
+                StepAction::HelmUpgrade { values: Some(_), .. }
+                    | StepAction::HelmInstall { values: Some(_), .. }
+            )
+    });
     if needs_values && w.review_values.idle() {
         if offline {
             w.review_values.value = Some(Err("Connect to the cluster to review its Helm values.".into()));
@@ -3080,6 +3332,7 @@ fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offl
     if retry_values {
         w.review_values = Loadable::default();
     }
+    let mut started_run = false;
     if proceed && let Some(mut plan) = w.review_plan.take() {
         let result = match &w.review_values.value {
             Some(Ok(review)) => freeze_review_values(&mut plan, review),
@@ -3093,8 +3346,10 @@ fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offl
             w.runs = plan.steps.iter().map(|_| StepRun::default()).collect();
             w.planned = Some(plan);
             w.history_dirty = true;
+            started_run = true;
         }
     }
+    started_run
 }
 
 /// The version, revision and control plane (or tag) the mode is about.

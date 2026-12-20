@@ -914,6 +914,58 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui:
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Shared sub-content tab bar: inline minimalist text tabs with no box, pill, or count chip,
+/// and a subtle 2px accent indicator directly beneath the active label.
+/// Returns the clicked tab index when different from `selected`.
+pub fn tab_bar(ui: &mut egui::Ui, tabs: &[&str], selected: usize, p: &Palette) -> Option<usize> {
+    let mut clicked = None;
+    let row_height = 28.0;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::L;
+        for (index, label) in tabs.iter().enumerate() {
+            let active = index == selected;
+            let family = if active {
+                crate::theme::medium()
+            } else {
+                egui::FontFamily::Proportional
+            };
+            let galley = ui.painter().layout_no_wrap(
+                (*label).to_string(),
+                egui::FontId::new(text::M, family),
+                if active { p.text } else { p.muted },
+            );
+            let label_w = galley.size().x;
+            let label_h = galley.size().y;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(label_w, row_height), egui::Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, active, *label)
+            });
+
+            let hovered = response.hovered() && !active;
+            let color = if active || hovered { p.text } else { p.muted };
+            let painter = ui.painter();
+            let text_y = rect.top() + (row_height - label_h) / 2.0 - 2.0;
+            painter.galley_with_override_text_color(egui::pos2(rect.left(), text_y), galley, color);
+
+            if active {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - 2.0),
+                    egui::pos2(rect.right(), rect.bottom()),
+                );
+                painter.rect_filled(bar, 1.0, p.accent);
+            }
+            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !active {
+                clicked = Some(index);
+            }
+        }
+    });
+
+    ui.add_space(space::M);
+    clicked
+}
+
 /// A frameless icon button that lights up on hover.
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, p: &Palette) -> egui::Response {
     icon_button_styled(ui, icon, tip, false, false, p)
@@ -1620,6 +1672,69 @@ pub fn dialog_footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         egui::Layout::right_to_left(egui::Align::Center),
         add,
     );
+}
+
+/// Outcome of displaying a [`confirm_modal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmResult {
+    Open,
+    Confirmed,
+    Cancelled,
+}
+
+/// Default confirmation modal for destructive or irreversible actions across Kaleido.
+/// Uses [`dialog_frame`], [`dialog_title`], and [`dialog_footer`].
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    details: &[String],
+    confirm_label: &str,
+    danger: bool,
+    p: &Palette,
+) -> ConfirmResult {
+    let mut result = ConfirmResult::Open;
+    let modal = egui::Modal::new(egui::Id::unique(id))
+        .frame(dialog_frame(p))
+        .backdrop_color(Color32::from_black_alpha(150))
+        .show(ctx, |ui| {
+            ui.set_width(width::DIALOG);
+            dialog_title(ui, title, subtitle, p);
+            if !details.is_empty() {
+                egui::Frame::new()
+                    .fill(p.terminal_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(radius::M)
+                    .inner_margin(margin(space::M))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for text in details {
+                            ui.horizontal_top(|ui| {
+                                let dot_color = if danger { p.error } else { p.warning };
+                                ui.label(RichText::new("\u{2022}").color(dot_color));
+                                ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
+                            });
+                        }
+                    });
+            }
+            dialog_footer(ui, |ui| {
+                let mut btn = Button::new(confirm_label, p);
+                btn = if danger { btn.danger() } else { btn.primary() };
+                if ui.add(btn).clicked() {
+                    result = ConfirmResult::Confirmed;
+                }
+                if ui.add(Button::new("Cancel", p)).clicked() {
+                    result = ConfirmResult::Cancelled;
+                }
+            });
+        });
+    if result == ConfirmResult::Open && modal.should_close() {
+        ConfirmResult::Cancelled
+    } else {
+        result
+    }
 }
 
 /// The narrowest a [`theme_preview`] is drawn.
