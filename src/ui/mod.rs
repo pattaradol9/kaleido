@@ -937,11 +937,8 @@ pub fn tab_bar(ui: &mut egui::Ui, tabs: &[&str], selected: usize, p: &Palette) -
             );
             let label_w = galley.size().x;
             let label_h = galley.size().y;
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(label_w, row_height), egui::Sense::click());
-            response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::Button, true, active, *label)
-            });
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(label_w, row_height), egui::Sense::click());
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, *label));
 
             let hovered = response.hovered() && !active;
             let color = if active || hovered { p.text } else { p.muted };

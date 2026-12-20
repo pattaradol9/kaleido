@@ -118,10 +118,7 @@ impl IstioState {
                         false,
                     ));
                 }
-                Some(Err(e)) => actions.push(Action::Toast(
-                    format!("Istio backup failed: {}", first_line(e)),
-                    true,
-                )),
+                Some(Err(e)) => actions.push(Action::Toast(format!("Istio backup failed: {}", first_line(e)), true)),
                 None => {}
             }
         }
@@ -184,6 +181,8 @@ impl IstioState {
     }
 }
 
+type CachedPlan = (Config, Option<(u64, u64)>, Planned);
+
 struct Wizard {
     cfg: Config,
     versions: Loadable<Vec<Chart>>,
@@ -214,7 +213,7 @@ struct Wizard {
     istioctl_check: Loadable<Option<String>>,
     istioctl_check_for: Option<String>,
     /// Cached preview plan for Settings, keyed by `(cfg, mesh_key)`.
-    cached_plan: Option<(Config, Option<(u64, u64)>, Planned)>,
+    cached_plan: Option<CachedPlan>,
     /// Set when the run state changes so `sync_history` skips cloning on idle frames.
     history_dirty: bool,
     /// True once an automatic pre-upgrade snapshot has been requested for this run.
@@ -596,7 +595,8 @@ pub fn show(
         }
         if delete {
             let id = w.id.clone();
-            if !state.pinned && history.iter().any(|r| r.id == id)
+            if !state.pinned
+                && history.iter().any(|r| r.id == id)
                 && let Err(err) = istio_history::remove(&id)
             {
                 tracing::warn!("deleting an Istio upgrade: {err:#}");
@@ -650,8 +650,9 @@ pub fn show(
         } else {
             "Upgrade"
         };
-        let can_start =
-            (releases_available || active_unfinished) && (!mesh.planes.is_empty() || active_unfinished || saved.is_some()) && !*wizard_open;
+        let can_start = (releases_available || active_unfinished)
+            && (!mesh.planes.is_empty() || active_unfinished || saved.is_some())
+            && !*wizard_open;
         if ui
             .add_enabled(can_start, super::Button::new(label, p).primary())
             .on_disabled_hover_text(if !releases_available {
@@ -919,7 +920,8 @@ pub fn show(
     }
     for request in history_requests {
         if let HistoryRequest::Delete(id) = request {
-            if !state.pinned && history.iter().any(|r| r.id == id)
+            if !state.pinned
+                && history.iter().any(|r| r.id == id)
                 && let Err(err) = istio_history::remove(&id)
             {
                 tracing::warn!("deleting an Istio upgrade: {err:#}");
@@ -986,7 +988,8 @@ pub fn show(
         }
     }
     if let Some(id) = delete_backup {
-        if !state.pinned && backups.iter().any(|b| b.id == id)
+        if !state.pinned
+            && backups.iter().any(|b| b.id == id)
             && let Err(err) = istio_backup::remove(&id)
         {
             tracing::warn!("deleting an Istio backup: {err:#}");
@@ -2657,13 +2660,7 @@ fn wizard_ui(
 
 /// Probes the local `istioctl` binary against the selected target version when using the
 /// `istioctl` driver, so version mismatches warn on Settings and Review before running.
-fn check_istioctl_version(
-    w: &mut Wizard,
-    mesh: &Mesh,
-    istioctl: &Istioctl,
-    offline: bool,
-    ctx: &egui::Context,
-) {
+fn check_istioctl_version(w: &mut Wizard, mesh: &Mesh, istioctl: &Istioctl, offline: bool, ctx: &egui::Context) {
     w.istioctl_check.poll();
     if offline || w.planned.is_some() || w.cfg.driver != Driver::Istioctl {
         return;
@@ -2678,7 +2675,8 @@ fn check_istioctl_version(
     }
     w.istioctl_check_for = Some(key);
     let ic = istioctl.clone();
-    w.istioctl_check.start(ctx, async move { Ok(ic.check_version(&target).await) });
+    w.istioctl_check
+        .start(ctx, async move { Ok(ic.check_version(&target).await) });
 }
 
 fn istioctl_warning(w: &Wizard, mesh: &Mesh) -> Option<String> {
@@ -2687,7 +2685,11 @@ fn istioctl_warning(w: &Wizard, mesh: &Mesh) -> Option<String> {
     }
     let target = w.cfg.target_version(mesh);
     let key_suffix = format!(":{target}");
-    if !w.istioctl_check_for.as_deref().is_some_and(|k| k.ends_with(&key_suffix)) {
+    if !w
+        .istioctl_check_for
+        .as_deref()
+        .is_some_and(|k| k.ends_with(&key_suffix))
+    {
         return None;
     }
     match &w.istioctl_check.value {
@@ -3001,11 +3003,7 @@ fn settings_page(
     if needs_plan {
         w.cached_plan = Some((w.cfg.clone(), mesh_key, w.cfg.plan(mesh)));
     }
-    let planned = w
-        .cached_plan
-        .as_ref()
-        .map(|(_, _, p)| p.clone())
-        .unwrap_or_default();
+    let planned = w.cached_plan.as_ref().map(|(_, _, p)| p.clone()).unwrap_or_default();
     let extra = 18.0 * planned.issues.len() as f32;
     body(ui, "istio-config-scroll", extra, |ui| {
         ui.add_space(space::S);
@@ -3058,14 +3056,7 @@ fn settings_page(
         );
     }
     if let Some(warning) = istioctl_warning(w, mesh) {
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("!  {warning}"))
-                    .color(p.warning)
-                    .size(12.0),
-            )
-            .wrap(),
-        );
+        ui.add(egui::Label::new(RichText::new(format!("!  {warning}")).color(p.warning).size(12.0)).wrap());
     }
     let mut start = false;
     footer(
@@ -3190,13 +3181,14 @@ fn review_yaml(ui: &mut egui::Ui, title: &str, text: &str, expanded: bool, p: &P
 
 fn review_page(ui: &mut egui::Ui, w: &mut Wizard, mesh: &Mesh, helm: &Helm, offline: bool, p: &Palette) -> bool {
     w.review_values.poll();
-    let Some(plan) = w.review_plan.as_ref() else { return false };
+    let Some(plan) = w.review_plan.as_ref() else {
+        return false;
+    };
     let needs_values = plan.steps.iter().any(|s| {
         helm_values_source(&s.action).is_some()
             && !matches!(
                 &s.action,
-                StepAction::HelmUpgrade { values: Some(_), .. }
-                    | StepAction::HelmInstall { values: Some(_), .. }
+                StepAction::HelmUpgrade { values: Some(_), .. } | StepAction::HelmInstall { values: Some(_), .. }
             )
     });
     if needs_values && w.review_values.idle() {
@@ -4728,28 +4720,34 @@ mod tests {
         let mesh = istio::discover(
             &[istiod("1-30-4", "1.30.4"), istiod("1-31-4", "1.31.4")],
             &[
-                Arc::new(serde_json::from_value(serde_json::json!({
-                    "apiVersion": "admissionregistration.k8s.io/v1",
-                    "kind": "MutatingWebhookConfiguration",
-                    "metadata": {
-                        "name": "istio-revision-tag-stable",
-                        "labels": {
-                            "istio.io/tag": "stable",
-                            "istio.io/rev": "1-31-4"
+                Arc::new(
+                    serde_json::from_value(serde_json::json!({
+                        "apiVersion": "admissionregistration.k8s.io/v1",
+                        "kind": "MutatingWebhookConfiguration",
+                        "metadata": {
+                            "name": "istio-revision-tag-stable",
+                            "labels": {
+                                "istio.io/tag": "stable",
+                                "istio.io/rev": "1-31-4"
+                            }
                         }
-                    }
-                })).unwrap()),
-                Arc::new(serde_json::from_value(serde_json::json!({
-                    "apiVersion": "admissionregistration.k8s.io/v1",
-                    "kind": "MutatingWebhookConfiguration",
-                    "metadata": {
-                        "name": "istio-revision-tag-default",
-                        "labels": {
-                            "istio.io/tag": "default",
-                            "istio.io/rev": "1-31-4"
+                    }))
+                    .unwrap(),
+                ),
+                Arc::new(
+                    serde_json::from_value(serde_json::json!({
+                        "apiVersion": "admissionregistration.k8s.io/v1",
+                        "kind": "MutatingWebhookConfiguration",
+                        "metadata": {
+                            "name": "istio-revision-tag-default",
+                            "labels": {
+                                "istio.io/tag": "default",
+                                "istio.io/rev": "1-31-4"
+                            }
                         }
-                    }
-                })).unwrap()),
+                    }))
+                    .unwrap(),
+                ),
             ],
             &[shop("1-31-4")],
             &[],

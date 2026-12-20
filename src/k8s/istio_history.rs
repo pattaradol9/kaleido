@@ -213,7 +213,10 @@ mod tests {
     #[test]
     fn progress_counts_only_successful_steps() {
         let mut r = record("c");
-        assert_eq!((r.settled(), r.finished(), r.failed(), r.running(), r.terminal()), (1, false, true, false, false));
+        assert_eq!(
+            (r.settled(), r.finished(), r.failed(), r.running(), r.terminal()),
+            (1, false, true, false, false)
+        );
         r.steps[1].running = true;
         assert!(r.running());
         r.steps[1].running = false;

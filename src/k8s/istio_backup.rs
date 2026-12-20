@@ -171,10 +171,7 @@ impl Snapshot {
                         name: rel.name.clone(),
                         namespace: rel.namespace.clone(),
                     };
-                    let exists = mesh
-                        .planes
-                        .iter()
-                        .any(|p| p.release.as_ref() == Some(&release))
+                    let exists = mesh.planes.iter().any(|p| p.release.as_ref() == Some(&release))
                         || mesh.base.as_ref() == Some(&release)
                         || mesh.cni.as_ref() == Some(&release)
                         || mesh.gateways.iter().any(|g| g == &release);
@@ -613,7 +610,10 @@ mod tests {
             rel("other-gw", "apps", "gateway-1.30.3"),
             rel("nginx", "apps", "ingress-nginx-4.0.0"),
         ];
-        let names: Vec<&str> = istio_releases_for(&mesh, &all).into_iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = istio_releases_for(&mesh, &all)
+            .into_iter()
+            .map(|r| r.name.as_str())
+            .collect();
         assert_eq!(names, vec!["istio-base", "istiod", "istio-ingress"]);
     }
 
@@ -673,12 +673,28 @@ mod tests {
         };
         let plan = snap.rollback_plan(&mesh);
         assert!(!plan.blocked(), "{:?}", plan.issues);
-        assert!(plan.steps.iter().any(|s| matches!(&s.action, Action::IstioctlApply { verb, .. } if verb == "install")));
-        assert!(plan.steps.iter().any(|s| s.action.command().contains("istioctl tag set stable --revision 1-30-4")));
-        assert!(plan.steps.iter().any(|s| matches!(&s.action, Action::Relabel { target, .. } if target == "1-30-4")));
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| matches!(&s.action, Action::IstioctlApply { verb, .. } if verb == "install"))
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.action.command().contains("istioctl tag set stable --revision 1-30-4"))
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| matches!(&s.action, Action::Relabel { target, .. } if target == "1-30-4"))
+        );
         assert!(plan.steps.iter().any(|s| matches!(&s.action, Action::Restart { .. })));
         assert!(plan.steps.iter().any(|s| matches!(&s.action, Action::Verify { .. })));
-        assert!(plan.issues.iter().any(|i| i.severity == Severity::Warning && i.message.contains("1-31-4")));
+        assert!(
+            plan.issues
+                .iter()
+                .any(|i| i.severity == Severity::Warning && i.message.contains("1-31-4"))
+        );
     }
 
     #[test]

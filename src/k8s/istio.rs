@@ -792,10 +792,7 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
             }
         }
     }
-    let tag_namespace = input
-        .istiod
-        .as_ref()
-        .map_or(SYSTEM_NAMESPACE, |r| r.namespace.as_str());
+    let tag_namespace = input.istiod.as_ref().map_or(SYSTEM_NAMESPACE, |r| r.namespace.as_str());
     for tag in &input.move_tags {
         steps.push(destructive(
             &format!("Move tag {tag} to {revision}"),
@@ -848,7 +845,13 @@ fn plan_canary(input: &PlanInput) -> Vec<Step> {
     steps
 }
 
-fn make_default(driver: Driver, revision: &str, version: &str, base: Option<&ReleaseRef>, namespace: &str) -> Vec<Step> {
+fn make_default(
+    driver: Driver,
+    revision: &str,
+    version: &str,
+    base: Option<&ReleaseRef>,
+    namespace: &str,
+) -> Vec<Step> {
     let why = "Namespaces labelled istio-injection=enabled are injected by the default revision.";
     let title = format!("Make {revision} the default revision");
     match driver {
@@ -1172,10 +1175,7 @@ pub fn plan_promote_in(
 /// Backs out of a canary: namespaces return to the old revision, restart, and the canary is removed.
 pub fn plan_abort(input: &PlanInput, back_to: &str) -> Vec<Step> {
     let revision = &input.revision;
-    let tag_namespace = input
-        .istiod
-        .as_ref()
-        .map_or(SYSTEM_NAMESPACE, |r| r.namespace.as_str());
+    let tag_namespace = input.istiod.as_ref().map_or(SYSTEM_NAMESPACE, |r| r.namespace.as_str());
     let mut steps = Vec::new();
     for tag in &input.move_tags {
         steps.push(destructive(
@@ -1523,7 +1523,11 @@ fn istioctl_conflicts(args: &[String], check_profile: bool, check_ingress: bool)
             if check_profile && key == "profile" {
                 return true;
             }
-            if check_ingress && (key == "components.ingressGateways" || key.starts_with("components.ingressGateways[") || key.starts_with("components.ingressGateways.")) {
+            if check_ingress
+                && (key == "components.ingressGateways"
+                    || key.starts_with("components.ingressGateways[")
+                    || key.starts_with("components.ingressGateways."))
+            {
                 return true;
             }
         }
@@ -3122,10 +3126,7 @@ async fn list_istiod_deployments(conn: &Connection) -> Result<Vec<DynamicObject>
     let api = conn
         .api(WATCHED[0], None)
         .context("the cluster does not serve Deployments")?;
-    let filtered = api
-        .list(&ListParams::default().labels("app=istiod"))
-        .await?
-        .items;
+    let filtered = api.list(&ListParams::default().labels("app=istiod")).await?.items;
     if !filtered.is_empty() {
         return Ok(filtered);
     }
@@ -3243,7 +3244,10 @@ where
 {
     let mut pending = Vec::new();
     let mut delay = interval;
-    let max_delay = interval.saturating_mul(5).min(std::time::Duration::from_secs(10)).max(interval);
+    let max_delay = interval
+        .saturating_mul(5)
+        .min(std::time::Duration::from_secs(10))
+        .max(interval);
     let result = tokio::time::timeout(timeout, async {
         loop {
             pending = check().await?;

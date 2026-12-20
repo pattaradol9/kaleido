@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.1-beta.8 — 2026-12-20
+
+### Added
+- Deployment Configure drawer: edit container `command` and `args` directly as arrays with multiline item fields, add/remove controls, and validation before applying.
+- Istio backups and history: save pre-upgrade snapshots, generate rollback plans, and manage Istio wizard runs with clearer confirmation dialogs and history interactions.
+- Minimalist tab bar and confirmation modal styling in the shared UI controls.
+
+### Fixed
+- Configure drawer `Command` and `Args` rows now preserve trailing newlines and long multiline scripts cleanly without missing-glyph boxes, and lay out top-aligned left-to-right with proper Tab order.
+- Configure drawer `body()` borrows baseline form state directly instead of cloning it on every frame.
+
 ## 0.0.1-beta.7 — 2026-12-19
 
 ### Added
