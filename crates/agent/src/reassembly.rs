@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// Out-of-order bytes held while waiting for a gap to fill. Past this the stream resyncs instead,
 /// because a lost packet in the capture would otherwise stall it for good.
-const MAX_PENDING: usize = 256 * 1024;
+const MAX_PENDING: usize = 128 * 1024;
 
 #[derive(Default)]
 pub struct Reassembler {
@@ -14,6 +14,16 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    pub fn clear_pending(&mut self) -> usize {
+        let cleared = self.pending_bytes;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        cleared
+    }
     /// Takes a segment and returns the bytes that are now contiguous, if any. Bytes seen before
     /// (retransmissions, or the same packet captured on two interfaces) are dropped.
     pub fn push(&mut self, seq: u32, syn: bool, payload: &[u8]) -> Vec<u8> {

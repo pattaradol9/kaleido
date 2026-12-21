@@ -75,6 +75,11 @@ async fn main() -> anyhow::Result<()> {
         mesh,
     });
     let bind = std::env::var("KALEIDO_BIND").unwrap_or_else(|_| server::default_bind());
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>()
+        && !addr.ip().is_loopback()
+    {
+        tracing::warn!(%addr, "KALEIDO_BIND is non-loopback; traffic stream has no authentication");
+    }
     tokio::select! {
         result = server::serve(hub, &bind) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),

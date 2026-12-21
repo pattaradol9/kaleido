@@ -246,14 +246,20 @@ fn download_and_unpack(
     tarball: bool,
 ) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
+    const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
     let mut file = std::fs::File::create(archive).with_context(|| format!("couldn't write {}", archive.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut reader = response.body_mut().as_reader();
+    let mut total = 0u64;
     loop {
         let n = std::io::Read::read(&mut reader, &mut buffer).context("the download was interrupted")?;
         if n == 0 {
             break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_ARCHIVE_BYTES {
+            bail!("the helm download is larger than expected, so it was thrown away");
         }
         hasher.update(&buffer[..n]);
         std::io::Write::write_all(&mut file, &buffer[..n]).context("couldn't write the download")?;

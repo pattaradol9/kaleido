@@ -19,6 +19,10 @@ const IDLE_US: u64 = 120_000_000;
 /// The same exchange is seen again when it is captured at two points; this is how long we remember.
 const DEDUP_US: u64 = 60_000_000;
 const MAX_FLOWS: usize = 20_000;
+const MAX_DEDUP: usize = 100_000;
+const MAX_DNS: usize = 10_000;
+/// Global cap on buffered out-of-order TCP bytes across all flows (keeps RSS inside the 256Mi limit).
+const MAX_TOTAL_PENDING: usize = 64 * 1024 * 1024;
 
 pub type Addr = (IpAddr, u16);
 
@@ -60,7 +64,7 @@ struct Dedup {
 impl Dedup {
     fn first(&mut self, id: u64, now_us: u64) -> bool {
         while let Some(&(at, old)) = self.order.front() {
-            if now_us.saturating_sub(at) < DEDUP_US {
+            if self.order.len() < MAX_DEDUP && now_us.saturating_sub(at) < DEDUP_US {
                 break;
             }
             self.order.pop_front();
@@ -150,6 +154,7 @@ pub struct Engine {
     tls_flows: HashMap<(Addr, Addr), TlsFlow>,
     dns: HashMap<(IpAddr, u16, u16), PendingDns>,
     dedup: Dedup,
+    total_pending_bytes: usize,
 }
 
 impl Engine {
@@ -161,6 +166,7 @@ impl Engine {
             tls_flows: HashMap::new(),
             dns: HashMap::new(),
             dedup: Dedup::default(),
+            total_pending_bytes: 0,
         }
     }
 
@@ -177,7 +183,6 @@ impl Engine {
     /// Handles plaintext read from a process.
     pub fn plaintext(&mut self, chunk: &crate::tls::Chunk) -> Vec<Event> {
         use crate::tls::Dir;
-        let node = self.node.clone();
         let (src, dst) = chunk.path();
         let (key, dir) = if src <= dst { ((src, dst), 0) } else { ((dst, src), 1) };
         let mut out = Vec::new();
@@ -185,7 +190,7 @@ impl Engine {
             if self.tls_flows.get(&key).is_some_and(|t| t.observer == chunk.pid)
                 && let Some(mut tls) = self.tls_flows.remove(&key)
             {
-                out.extend(flush_flow(&mut tls.flow, &node));
+                out.extend(flush_flow(&mut tls.flow, &self.node));
             }
             mark_tls(&mut out);
             return self.dedupe(out, chunk.ts_us);
@@ -224,7 +229,7 @@ impl Engine {
                 dst,
                 chunk.ts_us,
                 self.redact,
-                &node,
+                &self.node,
             ));
         }
         mark_tls(&mut out);
@@ -280,7 +285,6 @@ impl Engine {
                 },
             );
         }
-        let node = self.node.clone();
         let redact = self.redact;
         let flow = self.flows.get_mut(&key).expect("flow was just inserted");
         flow.last_us = now_us;
@@ -288,9 +292,20 @@ impl Engine {
         if matches!(flow.kind, Kind::Other) {
             // Nothing to read, but still watch for the end of the connection.
         } else {
+            let before = flow.streams[dir].pending_bytes();
             let bytes = flow.streams[dir].push(seq, flags & SYN != 0, payload);
+            let after = flow.streams[dir].pending_bytes();
+            if after >= before {
+                self.total_pending_bytes = self.total_pending_bytes.saturating_add(after - before);
+            } else {
+                self.total_pending_bytes = self.total_pending_bytes.saturating_sub(before - after);
+            }
+            if self.total_pending_bytes > MAX_TOTAL_PENDING {
+                let cleared = flow.streams[dir].clear_pending();
+                self.total_pending_bytes = self.total_pending_bytes.saturating_sub(cleared);
+            }
             if !bytes.is_empty() {
-                out.extend(feed(flow, dir, bytes, src, dst, now_us, redact, &node));
+                out.extend(feed(flow, dir, bytes, src, dst, now_us, redact, &self.node));
             }
         }
         let mut gone = false;
@@ -304,13 +319,15 @@ impl Engine {
                 if dir == server_dir
                     && let Some(resp) = http.responses.close(now_us)
                 {
-                    out.extend(exchange(http, Some(resp), &node));
+                    out.extend(exchange(http, Some(resp), &self.node));
                 }
             }
             gone = flow.fin[0] && flow.fin[1];
         }
         if gone && let Some(mut flow) = self.flows.remove(&key) {
-            out.extend(flush_flow(&mut flow, &node));
+            let released = flow.streams[0].pending_bytes() + flow.streams[1].pending_bytes();
+            self.total_pending_bytes = self.total_pending_bytes.saturating_sub(released);
+            out.extend(flush_flow(&mut flow, &self.node));
         }
         self.dedupe(out, now_us)
     }
@@ -320,8 +337,12 @@ impl Engine {
             return Vec::new();
         };
         if !msg.response {
+            let key = (src.0, src.1, msg.id);
+            if !self.dns.contains_key(&key) && self.dns.len() >= MAX_DNS {
+                return Vec::new();
+            }
             self.dns.insert(
-                (src.0, src.1, msg.id),
+                key,
                 PendingDns {
                     at_us: now_us,
                     server: dst,
@@ -384,12 +405,11 @@ impl Engine {
     /// a second.
     pub fn sweep(&mut self, now_us: u64) -> Vec<Event> {
         let mut out = Vec::new();
-        let node = self.node.clone();
         for flow in self.flows.values_mut() {
-            out.extend(expire_flow(flow, now_us, &node));
+            out.extend(expire_flow(flow, now_us, &self.node));
         }
         for tls in self.tls_flows.values_mut() {
-            let mut events = expire_flow(&mut tls.flow, now_us, &node);
+            let mut events = expire_flow(&mut tls.flow, now_us, &self.node);
             mark_tls(&mut events);
             out.extend(events);
         }
@@ -401,7 +421,9 @@ impl Engine {
             .collect();
         for key in idle {
             if let Some(mut flow) = self.flows.remove(&key) {
-                out.extend(flush_flow(&mut flow, &node));
+                let released = flow.streams[0].pending_bytes() + flow.streams[1].pending_bytes();
+                self.total_pending_bytes = self.total_pending_bytes.saturating_sub(released);
+                out.extend(flush_flow(&mut flow, &self.node));
             }
         }
         let idle: Vec<_> = self
@@ -412,7 +434,7 @@ impl Engine {
             .collect();
         for key in idle {
             if let Some(mut tls) = self.tls_flows.remove(&key) {
-                let mut events = flush_flow(&mut tls.flow, &node);
+                let mut events = flush_flow(&mut tls.flow, &self.node);
                 mark_tls(&mut events);
                 out.extend(events);
             }

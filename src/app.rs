@@ -587,6 +587,7 @@ pub struct App {
     /// The namespace fetches above, in flight.
     mcp_namespace_tasks: Vec<(String, Task<BTreeSet<String>>)>,
     mcp_active_forwards: Vec<(String, u16, String)>,
+    mcp_forward_policy_cache: Option<(std::time::Instant, Result<crate::mcp::policy::Policy, String>)>,
     pub catalog: Catalog,
     pub clusters: HashMap<String, ClusterView>,
     pub screen: Screen,
@@ -677,6 +678,7 @@ impl App {
             mcp_namespaces: HashMap::new(),
             mcp_namespace_tasks: Vec::new(),
             mcp_active_forwards: Vec::new(),
+            mcp_forward_policy_cache: None,
             mcp_bridge: match crate::mcp::bridge::Bridge::start(cc.egui_ctx.clone()) {
                 Ok(bridge) => Some(bridge),
                 Err(err) => {
@@ -761,6 +763,7 @@ impl App {
             mcp_namespaces: HashMap::new(),
             mcp_namespace_tasks: Vec::new(),
             mcp_active_forwards: Vec::new(),
+            mcp_forward_policy_cache: None,
             settings,
             catalog: catalog::Catalog {
                 clusters: vec![entry.clone()],
@@ -3146,10 +3149,24 @@ impl App {
         if !self.mcp_active_forwards.is_empty() || !self.mcp_forwards.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
-        let policy = (!self.mcp_active_forwards.is_empty()).then(crate::mcp::policy::Policy::load);
+        // Cache the policy for 2s so an active port forward doesn't read the disk on every UI frame.
+        let policy = if self.mcp_active_forwards.is_empty() {
+            self.mcp_forward_policy_cache = None;
+            None
+        } else {
+            let stale = self
+                .mcp_forward_policy_cache
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2));
+            if stale {
+                let loaded = crate::mcp::policy::Policy::load().map_err(|e| e.to_string());
+                self.mcp_forward_policy_cache = Some((std::time::Instant::now(), loaded));
+            }
+            self.mcp_forward_policy_cache.as_ref().map(|(_, p)| p)
+        };
         for (cluster, port, namespace) in &self.mcp_active_forwards {
             let allowed = self.clusters.get(cluster).and_then(|view| view.conn()).is_some()
-                && policy.as_ref().is_some_and(|result| {
+                && policy.is_some_and(|result| {
                     result
                         .as_ref()
                         .is_ok_and(|p| p.permits_write("kaleido_port_forward", cluster, namespace))
@@ -3556,17 +3573,30 @@ impl App {
         // Persist namespace choices and favorites, which Lens remembers per cluster.
         let mut changed = false;
         for (id, view) in &self.clusters {
-            let current: Vec<String> = view.namespaces.iter().cloned().collect();
-            if self.settings.namespaces.get(id) != Some(&current) {
+            let namespaces_match = self.settings.namespaces.get(id).is_some_and(|saved| {
+                saved
+                    .iter()
+                    .map(String::as_str)
+                    .eq(view.namespaces.iter().map(String::as_str))
+            });
+            if !namespaces_match {
+                let current: Vec<String> = view.namespaces.iter().cloned().collect();
                 self.settings.namespaces.insert(id.clone(), current);
                 changed = true;
             }
-            let favorites: Vec<String> = view.favorite_namespaces.iter().cloned().collect();
-            let saved = self.settings.favorite_namespaces.get(id);
-            if saved.map_or(!favorites.is_empty(), |s| *s != favorites) {
-                if favorites.is_empty() {
+            let saved_fav = self.settings.favorite_namespaces.get(id);
+            let fav_match = match saved_fav {
+                None => view.favorite_namespaces.is_empty(),
+                Some(saved) => saved
+                    .iter()
+                    .map(String::as_str)
+                    .eq(view.favorite_namespaces.iter().map(String::as_str)),
+            };
+            if !fav_match {
+                if view.favorite_namespaces.is_empty() {
                     self.settings.favorite_namespaces.remove(id);
                 } else {
+                    let favorites: Vec<String> = view.favorite_namespaces.iter().cloned().collect();
                     self.settings.favorite_namespaces.insert(id.clone(), favorites);
                 }
                 changed = true;

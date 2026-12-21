@@ -46,7 +46,7 @@ fn is_authorized(headers: &axum::http::HeaderMap, credentials: &Credentials) -> 
 }
 
 /// Compares every byte, so the time taken never shows how much of a guess was right.
-fn same_secret(given: &[u8], expected: &[u8]) -> bool {
+pub(super) fn same_secret(given: &[u8], expected: &[u8]) -> bool {
     given.len() == expected.len() && given.iter().zip(expected).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 

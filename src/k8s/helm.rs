@@ -139,8 +139,9 @@ impl Helm {
 
     pub async fn history(self, namespace: String, name: String) -> Result<Vec<Revision>> {
         let name = positional(&name, "the release name")?;
+        let namespace = positional(&namespace, "namespace")?;
         let text = self
-            .run(&["history", name, "-n", &namespace, "--output", "json"])
+            .run(&["history", name, "-n", namespace, "--output", "json"])
             .await?;
         let mut revisions: Vec<Revision> = serde_json::from_str(&text)?;
         revisions.reverse();
@@ -153,7 +154,7 @@ impl Helm {
             "values",
             positional(&name, "the release name")?,
             "-n",
-            namespace.as_str(),
+            positional(&namespace, "namespace")?,
             "--output",
             "yaml",
         ];
@@ -165,23 +166,27 @@ impl Helm {
 
     pub async fn manifest(self, namespace: String, name: String) -> Result<String> {
         let name = positional(&name, "the release name")?;
-        self.run(&["get", "manifest", name, "-n", &namespace]).await
+        let namespace = positional(&namespace, "namespace")?;
+        self.run(&["get", "manifest", name, "-n", namespace]).await
     }
 
     pub async fn notes(self, namespace: String, name: String) -> Result<String> {
         let name = positional(&name, "the release name")?;
-        self.run(&["get", "notes", name, "-n", &namespace]).await
+        let namespace = positional(&namespace, "namespace")?;
+        self.run(&["get", "notes", name, "-n", namespace]).await
     }
 
     pub async fn rollback(self, namespace: String, name: String, revision: i64) -> Result<String> {
         let name = positional(&name, "the release name")?;
-        self.run(&["rollback", name, &revision.to_string(), "-n", &namespace])
+        let namespace = positional(&namespace, "namespace")?;
+        self.run(&["rollback", name, &revision.to_string(), "-n", namespace])
             .await
     }
 
     pub async fn uninstall(self, namespace: String, name: String) -> Result<String> {
         let name = positional(&name, "the release name")?;
-        self.run(&["uninstall", name, "-n", &namespace]).await
+        let namespace = positional(&namespace, "namespace")?;
+        self.run(&["uninstall", name, "-n", namespace]).await
     }
 
     /// Applies new values to a release, keeping its current chart version.
@@ -277,6 +282,10 @@ impl Helm {
     ) -> Result<String> {
         positional(&name, "the release name")?;
         positional(&chart, "the chart")?;
+        positional(&namespace, "namespace")?;
+        if !version.is_empty() {
+            positional(&version, "the chart version")?;
+        }
         let file = write_values(&values)?;
         let path = file.to_string_lossy().into_owned();
         let mut args = release_args(verb, &name, &chart, &namespace, &version, &path, &set);
@@ -301,6 +310,11 @@ impl Helm {
     ) -> Result<String> {
         positional(&name, "the release name")?;
         positional(&chart, "the chart")?;
+        positional(&namespace, "namespace")?;
+        positional(&show_only, "the template path")?;
+        if !version.is_empty() {
+            positional(&version, "the chart version")?;
+        }
         let mut args = vec![
             "template".to_string(),
             name,
@@ -330,18 +344,21 @@ impl Helm {
     }
 
     pub async fn add_repo(self, name: String, url: String) -> Result<String> {
-        self.run(&["repo", "add", &name, &url]).await?;
-        self.run(&["repo", "update", &name]).await
+        let name = positional(&name, "the repository name")?;
+        let url = positional(&url, "the repository URL")?;
+        self.run(&["repo", "add", name, url]).await?;
+        self.run(&["repo", "update", name]).await
     }
 
     pub async fn remove_repo(self, name: String) -> Result<String> {
-        self.run(&["repo", "remove", &name]).await
+        let name = positional(&name, "the repository name")?;
+        self.run(&["repo", "remove", name]).await
     }
 
     pub async fn search(self, query: String) -> Result<Vec<Chart>> {
         let mut args = vec!["search", "repo"];
         if !query.is_empty() {
-            args.push(&query);
+            args.push(positional(&query, "the search query")?);
         }
         args.extend(["--output", "json"]);
         let text = self.run(&args).await?;
@@ -364,6 +381,7 @@ impl Helm {
     }
 
     pub async fn chart_versions(self, chart: String) -> Result<Vec<Chart>> {
+        positional(&chart, "the chart")?;
         let text = self
             .run(&["search", "repo", &chart, "--versions", "--output", "json"])
             .await?;
@@ -372,17 +390,19 @@ impl Helm {
     }
 
     pub async fn chart_readme(self, chart: String, version: String) -> Result<String> {
-        let mut args = vec!["show", "readme", chart.as_str()];
+        let chart = positional(&chart, "the chart")?;
+        let mut args = vec!["show", "readme", chart];
         if !version.is_empty() {
-            args.extend(["--version", version.as_str()]);
+            args.extend(["--version", positional(&version, "the chart version")?]);
         }
         self.run(&args).await
     }
 
     pub async fn chart_values(self, chart: String, version: String) -> Result<String> {
-        let mut args = vec!["show", "values", chart.as_str()];
+        let chart = positional(&chart, "the chart")?;
+        let mut args = vec!["show", "values", chart];
         if !version.is_empty() {
-            args.extend(["--version", version.as_str()]);
+            args.extend(["--version", positional(&version, "the chart version")?]);
         }
         self.run(&args).await
     }

@@ -127,11 +127,7 @@ impl FindState {
             if self.matches.is_empty() {
                 self.current = 0;
             } else if let Some(from) = prefer_from_byte {
-                self.current = self
-                    .matches
-                    .iter()
-                    .position(|&(start, _)| start >= from)
-                    .unwrap_or(0);
+                self.current = self.matches.iter().position(|&(start, _)| start >= from).unwrap_or(0);
             } else if self.current >= self.matches.len() {
                 self.current = self.matches.len() - 1;
             }
@@ -232,7 +228,9 @@ fn compile_pattern(
         .map_err(|err| err.to_string())
 }
 
-fn find_matches(text: &str, pattern: &regex::Regex) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+type MatchRanges = Vec<(usize, usize)>;
+
+fn find_matches(text: &str, pattern: &regex::Regex) -> (MatchRanges, MatchRanges) {
     let mut bytes = Vec::new();
     let mut chars = Vec::new();
     let mut byte_cursor = 0;
@@ -401,15 +399,11 @@ impl Editor {
                                     ui.spacing_mut().interact_size.y = size::CONTROL;
 
                                     let prev_query = self.find.query.clone();
-                                    let (field, opts_changed) = find_field(
-                                        ui,
-                                        &mut self.find.query,
-                                        "Find",
-                                        input_width,
-                                        p,
-                                        |ui| {
+                                    let (field, opts_changed) =
+                                        find_field(ui, &mut self.find.query, "Find", input_width, p, |ui| {
                                             // Right-to-left order: .* then ab then Aa
-                                            let r = inline_find_toggle(ui, Icon::Regex, "Regex", &mut self.find.regex, p);
+                                            let r =
+                                                inline_find_toggle(ui, Icon::Regex, "Regex", &mut self.find.regex, p);
                                             let w = inline_find_toggle(
                                                 ui,
                                                 Icon::WholeWord,
@@ -425,8 +419,7 @@ impl Editor {
                                                 p,
                                             );
                                             r || w || c
-                                        },
-                                    );
+                                        });
                                     if self.find.query != prev_query || opts_changed {
                                         changed = true;
                                     }
@@ -504,10 +497,7 @@ impl Editor {
                                     if ui
                                         .add_enabled(
                                             has_matches,
-                                            Button::new("", p)
-                                                .icon(Icon::ChevronUp)
-                                                .square()
-                                                .name("Previous match"),
+                                            Button::new("", p).icon(Icon::ChevronUp).square().name("Previous match"),
                                         )
                                         .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
                                         .clicked()
@@ -562,10 +552,7 @@ impl Editor {
                                         if ui
                                             .add_enabled(
                                                 has_matches,
-                                                Button::new("", p)
-                                                    .icon(Icon::ReplaceAll)
-                                                    .square()
-                                                    .name("Replace All"),
+                                                Button::new("", p).icon(Icon::ReplaceAll).square().name("Replace All"),
                                             )
                                             .on_hover_text("Replace All")
                                             .clicked()
@@ -671,8 +658,10 @@ impl Editor {
             if let Some(&(start, end)) = self.find.char_matches.get(self.find.current) {
                 let r_start = output.galley.pos_from_cursor(CCursor::new(start));
                 let r_end = output.galley.pos_from_cursor(CCursor::new(end));
-                let min = output.galley_pos + egui::pos2(r_start.min.x.min(r_end.min.x), r_start.min.y.min(r_end.min.y)).to_vec2();
-                let max = output.galley_pos + egui::pos2(r_start.max.x.max(r_end.max.x), r_start.max.y.max(r_end.max.y)).to_vec2();
+                let min = output.galley_pos
+                    + egui::pos2(r_start.min.x.min(r_end.min.x), r_start.min.y.min(r_end.min.y)).to_vec2();
+                let max = output.galley_pos
+                    + egui::pos2(r_start.max.x.max(r_end.max.x), r_start.max.y.max(r_end.max.y)).to_vec2();
                 let match_rect = Rect::from_min_max(min, max).expand2(egui::vec2(0.0, space::L));
                 ui.scroll_to_rect(match_rect, Some(Align::Center));
             }

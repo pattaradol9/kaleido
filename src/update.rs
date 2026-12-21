@@ -260,18 +260,34 @@ fn fetch(asset: &Asset, dir: &Path) -> Result<PathBuf> {
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .with_context(|| format!("the release asset name {:?} isn't a file name", asset.name))?;
+    #[cfg(not(test))]
+    anyhow::ensure!(asset.url.starts_with("https://"), "release download must use HTTPS");
     let path = dir.join(name);
-    let part = dir.join(format!("{name}.part"));
+    let part = dir.join(format!("{name}.{}.part", rand::random::<u64>()));
     // Generous enough for the archive on a slow line, but a stalled transfer still ends.
     let mut response = agent(Duration::from_secs(30 * 60))
         .get(&asset.url)
         .header("User-Agent", USER_AGENT)
         .call()
         .context("couldn't download the release")?;
-    let mut file = std::fs::File::create(&part).with_context(|| format!("couldn't write {}", part.display()))?;
-    let copied = std::io::copy(&mut response.body_mut().as_reader(), &mut file)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(&part)
+        .with_context(|| format!("couldn't write {}", part.display()))?;
+    let limit = MAX_BINARY + 1;
+    let mut reader = std::io::Read::take(response.body_mut().as_reader(), limit);
+    let copied = std::io::copy(&mut reader, &mut file)
         .context("the download was interrupted")
-        .and_then(|_| file.sync_all().context("couldn't finish writing the download"));
+        .and_then(|bytes| {
+            anyhow::ensure!(bytes <= MAX_BINARY, "the release download is too large");
+            file.sync_all().context("couldn't finish writing the download")
+        });
     drop(file);
     let copied = copied.and_then(|()| {
         if let Some(digest) = &asset.digest {
@@ -347,7 +363,7 @@ fn install_as_root(archive: &Path, expected: &str, cache: &Path, exe: &Path) -> 
     let binary = kaleido_from_archive(&read_verified_archive(archive, expected)?, MAX_BINARY)?;
     // The root step can't trust this file: the same user can rewrite it until root reads it. So
     // the binary's own hash goes with it, and root checks the copy it made before moving it in.
-    let staged = cache.join("kaleido-new");
+    let staged = cache.join(format!("kaleido-new-{}", rand::random::<u64>()));
     write_executable(&staged, &binary)?;
     let binary_sha256 = hex::encode(Sha256::digest(&binary));
     let status = std::process::Command::new("pkexec")
@@ -390,7 +406,7 @@ const ROOT_MISMATCH: i32 = 3;
 fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
     let binary = kaleido_from_archive(&read_verified_archive(archive, expected)?, MAX_BINARY)?;
     // Next to the running one, so the rename stays on one filesystem.
-    let staged = dir.join(".kaleido-update");
+    let staged = dir.join(format!(".kaleido-update-{}", rand::random::<u64>()));
     write_executable(&staged, &binary)?;
     std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
     Ok(exe.to_path_buf())
@@ -441,7 +457,14 @@ fn kaleido_from_archive(archive: &[u8], max: u64) -> Result<Vec<u8>> {
 
 /// Writes `bytes` to `path` and makes the file runnable. Only Linux gets here (see `install_now`).
 fn write_executable(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut out = std::fs::File::create(path).context("couldn't write the new Kaleido")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut out = options.open(path).context("couldn't write the new Kaleido")?;
     std::io::Write::write_all(&mut out, bytes).context("couldn't unpack the new Kaleido")?;
     out.sync_all().context("couldn't finish writing the new Kaleido")?;
     drop(out);

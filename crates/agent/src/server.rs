@@ -332,6 +332,7 @@ pub fn pcap_header() -> Vec<u8> {
     h
 }
 
+#[cfg(test)]
 pub fn pcap_record(raw: &Raw) -> Vec<u8> {
     let mut r = Vec::with_capacity(16 + raw.data.len());
     r.extend_from_slice(&((raw.ts_us / 1_000_000) as u32).to_le_bytes());
@@ -401,7 +402,13 @@ async fn pcap_client(
                 raw = rx.recv() => match raw {
                     Ok(raw) => {
                         if raw_wanted(&raw, wanted) {
-                            write.write_all(&pcap_record(&raw)).await?;
+                            let mut header = [0u8; 16];
+                            header[0..4].copy_from_slice(&((raw.ts_us / 1_000_000) as u32).to_le_bytes());
+                            header[4..8].copy_from_slice(&((raw.ts_us % 1_000_000) as u32).to_le_bytes());
+                            header[8..12].copy_from_slice(&(raw.data.len() as u32).to_le_bytes());
+                            header[12..16].copy_from_slice(&(raw.full_len as u32).to_le_bytes());
+                            write.write_all(&header).await?;
+                            write.write_all(&raw.data).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {

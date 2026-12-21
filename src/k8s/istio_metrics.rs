@@ -63,16 +63,25 @@ impl Sample {
 
 /// The samples of a Prometheus text exposition. Comments and lines that don't parse are skipped.
 pub fn parse(text: &str) -> Vec<Sample> {
-    text.lines().filter_map(parse_line).collect()
+    parse_matching(text, |_| true)
 }
 
-fn parse_line(line: &str) -> Option<Sample> {
+/// Parses only series whose metric name satisfies `want`, skipping ignored lines without
+/// allocating strings for their names or labels.
+fn parse_matching(text: &str, want: impl Fn(&str) -> bool) -> Vec<Sample> {
+    text.lines().filter_map(|line| parse_line(line, &want)).collect()
+}
+
+fn parse_line(line: &str, want: &impl Fn(&str) -> bool) -> Option<Sample> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
     let name_end = line.find(|c: char| c == '{' || c.is_whitespace())?;
     let name = &line[..name_end];
+    if !want(name) {
+        return None;
+    }
     let mut rest = &line[name_end..];
     let mut labels = Vec::new();
     if let Some(after) = rest.strip_prefix('{') {
@@ -569,6 +578,43 @@ async fn poll(conn: Weak<Connection>, shared: Arc<Mutex<Shared>>, ctx: egui::Con
     }
 }
 
+fn is_istiod_metric(name: &str) -> bool {
+    matches!(
+        name,
+        "pilot_xds"
+            | "pilot_xds_pushes"
+            | "pilot_total_xds_rejects"
+            | "pilot_total_xds_internal_errors"
+            | "pilot_xds_write_timeout"
+            | "pilot_proxy_convergence_time_count"
+            | "pilot_proxy_convergence_time_sum"
+            | "pilot_proxy_convergence_time_bucket"
+            | "citadel_server_success_cert_issuance_count"
+            | "citadel_server_csr_count"
+            | "sidecar_injection_requests_total"
+            | "sidecar_injection_failure_total"
+            | "galley_validation_config_update_error"
+            | "process_cpu_seconds_total"
+            | "process_resident_memory_bytes"
+            | "pilot_services"
+            | "pilot_virt_services"
+            | "pilot_destrule_subsets"
+            | "pilot_no_ip"
+            | "pilot_eds_no_instances"
+            | "pilot_endpoint_not_ready"
+            | "istiod_uptime_seconds"
+            | "citadel_server_root_cert_expiry_timestamp"
+            | "pilot_vservice_dup_domain"
+    ) || name.starts_with("pilot_conflict_")
+}
+
+fn is_gateway_metric(name: &str) -> bool {
+    matches!(
+        name,
+        "istio_requests_total" | "istio_tcp_sent_bytes_total" | "istio_tcp_received_bytes_total"
+    )
+}
+
 async fn read(client: &kube::Client, target: &Target) -> Result<Reading> {
     let request = http::Request::get(target.path()).body(Vec::new())?;
     let text = tokio::time::timeout(TIMEOUT, client.request_text(request))
@@ -578,10 +624,9 @@ async fn read(client: &kube::Client, target: &Target) -> Result<Reading> {
             Role::Istiod => format!("reading istiod's metrics on port {ISTIOD_PORT}"),
             Role::Gateway => format!("reading the gateway's stats on port {ENVOY_PORT}"),
         })?;
-    let samples = parse(&text);
     Ok(match target.role {
-        Role::Istiod => istiod_reading(&samples),
-        Role::Gateway => gateway_reading(&samples),
+        Role::Istiod => istiod_reading(&parse_matching(&text, is_istiod_metric)),
+        Role::Gateway => gateway_reading(&parse_matching(&text, is_gateway_metric)),
     })
 }
 

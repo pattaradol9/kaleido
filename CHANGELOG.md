@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.0.1-beta.9 — 2026-12-21
+
+### Added
+- YAML editor find/replace popup, icon toolbar, and side-by-side diff view in the dock.
+
+### Changed
+- Aligned the Edit and Create YAML toolbar button group spacing (`space::S`) with the Logs toolbar.
+- Reused a shared HTTP client across AI provider calls, cached MCP port-forward policy checks, avoided per-frame namespace allocation, coalesced log streaming repaints with a 64 MiB per-tab buffer cap, reused line/packet buffers, grouped service-resolution pods by namespace, and filtered Prometheus metric names before allocating labels.
+- Bounded in-cluster agent TCP reassembly pending bytes (64 MiB global cap, 128 KiB per stream), dedup set (100,000), and pending DNS map (10,000), and avoided per-packet node-name and pcap-record heap allocations.
+
+### Security
+- Redacted `kubectl.kubernetes.io/last-applied-configuration` in MCP `kaleido_watch_resources` using `redact_secret`.
+- Enforced `policy.reveal_secrets` for Helm `values` and `manifest` in `kaleido_get_helm_release`, and rejected leading `-` release names.
+- Applied `positional()` flag-injection checks across all remaining `helm` CLI arguments (`namespace`, `version`, `show_only`, repo `name`/`url`, `query`, `chart`).
+- Switched MCP bridge bearer token comparison to constant-time `same_secret`, added a 64 KiB body limit to the bridge router, and opened `mcp-calls.jsonl` with `O_NOFOLLOW` and `is_file()` validation in `recent()`.
+- Bounded AI SSE stream line/frame sizes and non-streaming response JSON bodies, capped downloaded installer archives at 512 MiB, required HTTPS for update downloads, used random `create_new` + `O_NOFOLLOW` staging files in the updater, and warned on non-loopback `KALEIDO_BIND` in the capture agent.
+
 ## 0.0.1-beta.8 — 2026-12-20
 
 ### Added

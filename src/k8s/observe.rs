@@ -781,6 +781,7 @@ async fn receive_recording(
         }
     }
     let mut record = [0u8; 16];
+    let mut data = Vec::new();
     loop {
         read.read_exact(&mut record).await?;
         if let Some(missed) = kaleido_observe_proto::missed_records(&record) {
@@ -792,7 +793,7 @@ async fn receive_recording(
         if len > MAX_RECORD {
             bail!("the agent sent a damaged recording");
         }
-        let mut data = vec![0u8; len];
+        data.resize(len, 0);
         read.read_exact(&mut data).await?;
         let mut st = state.lock().unwrap();
         if let Some(file) = st.file.as_mut() {
@@ -943,22 +944,27 @@ impl Resolver {
         }
         // A pod that has finished keeps its address in its status, though the cluster has given
         // it to another pod since: only pods that still run (or are about to) name an address.
-        let runnable: Vec<&Arc<kube::api::DynamicObject>> = pods
-            .iter()
-            .filter(|pod| pod.data["spec"]["hostNetwork"].as_bool() != Some(true))
-            .filter(|pod| !matches!(pod.data["status"]["phase"].as_str(), Some("Succeeded" | "Failed")))
-            .collect();
+        // Group runnable pods by namespace once so service resolution is O(services + pods_in_ns)
+        // instead of scanning every pod in the cluster per service.
+        let mut runnable_by_ns: HashMap<&str, Vec<&Arc<kube::api::DynamicObject>>> = HashMap::new();
+        for pod in pods {
+            if pod.data["spec"]["hostNetwork"].as_bool() == Some(true) {
+                continue;
+            }
+            if matches!(pod.data["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
+                continue;
+            }
+            let ns = pod.metadata.namespace.as_deref().unwrap_or("");
+            runnable_by_ns.entry(ns).or_default().push(pod);
+        }
         for svc in services {
             let namespace = svc.metadata.namespace.clone().unwrap_or_default();
             let name = svc.metadata.name.clone().unwrap_or_default();
             // A service is drawn as the workload behind it, so a call to it lands on that workload.
             let selector = &svc.data["spec"]["selector"];
-            let backing = runnable
-                .iter()
-                .find(|pod| {
-                    pod.metadata.namespace.as_deref() == Some(namespace.as_str())
-                        && util::selector_matches(selector, pod)
-                })
+            let backing = runnable_by_ns
+                .get(namespace.as_str())
+                .and_then(|list| list.iter().find(|pod| util::selector_matches(selector, pod)))
                 .map(|pod| (pod_group(pod, &owners), has_sidecar(pod)));
             let meshed = backing.as_ref().is_some_and(|(_, m)| *m);
             let backing = backing.map(|(g, _)| g);
@@ -988,7 +994,7 @@ impl Resolver {
                 );
             }
         }
-        for pod in runnable {
+        for pod in runnable_by_ns.into_values().flatten() {
             let namespace = pod.metadata.namespace.clone().unwrap_or_default();
             let name = pod.metadata.name.clone().unwrap_or_default();
             let group = pod_group(pod, &owners);

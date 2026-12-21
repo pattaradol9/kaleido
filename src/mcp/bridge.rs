@@ -188,10 +188,11 @@ async fn authorize(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let headers = request.headers();
-    if headers.contains_key(header::ORIGIN)
-        || headers.get(header::HOST).and_then(|h| h.to_str().ok()) != Some(state.host.as_str())
-        || headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) != Some(state.authorization.as_str())
-    {
+    let host_ok = headers.get(header::HOST).and_then(|h| h.to_str().ok()) == Some(state.host.as_str());
+    let token_ok = headers
+        .get(header::AUTHORIZATION)
+        .is_some_and(|h| super::http::same_secret(h.as_bytes(), state.authorization.as_bytes()));
+    if headers.contains_key(header::ORIGIN) || !host_ok || !token_ok {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
@@ -238,6 +239,7 @@ impl Bridge {
         });
         let router = Router::new()
             .route("/", post(receive))
+            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
             .layer(middleware::from_fn_with_state(state.clone(), authorize))
             .with_state(state);
         let listener = tokio::net::TcpListener::from_std(listener)?;

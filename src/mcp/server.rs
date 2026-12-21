@@ -1081,8 +1081,12 @@ impl Server {
     )]
     async fn kaleido_get_helm_release(&self, Parameters(req): Parameters<HelmReleaseRequest>) -> CallToolResult {
         result(async {
-            self.authorize("kaleido_get_helm_release", &req.cluster, Some(&req.namespace))?;
+            let policy = self.authorize("kaleido_get_helm_release", &req.cluster, Some(&req.namespace))?;
             if req.namespace.starts_with('-') { bail!("invalid namespace"); }
+            if req.name.starts_with('-') { bail!("invalid release name"); }
+            if matches!(req.section.as_str(), "values" | "manifest") && !policy.reveal_secrets {
+                bail!("secret access is disabled by MCP policy; Helm values and manifests may contain secrets");
+            }
             let conn = self.connection(&req.cluster).await?;
             if conn.is_offline() { bail!("Helm is unavailable in the offline demo"); }
             let settings = Settings::load();
@@ -1374,12 +1378,8 @@ impl Server {
                         if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
                             meta.remove("managedFields");
                         }
-                        if kind == "Secret"
-                            && !policy.reveal_secrets
-                            && let Some(o) = obj.as_object_mut()
-                        {
-                            o.remove("data");
-                            o.remove("stringData");
+                        if kind == "Secret" && !policy.reveal_secrets {
+                            crate::ai::tools::redact_secret(obj, "[REDACTED]");
                         }
                     }
                     size += serde_json::to_vec(&value)?.len();

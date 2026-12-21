@@ -20,6 +20,10 @@ use super::conn::Connection;
 
 /// Lines kept in memory per log tab.
 const MAX_LINES: usize = 50_000;
+/// Total text bytes kept in memory per log tab (caps huge JSON log lines).
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Repaint coalescing interval while streaming logs.
+const REPAINT_DELAY: Duration = Duration::from_millis(80);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONCURRENT_LOG_REQUESTS: usize = 8;
 
@@ -50,6 +54,8 @@ pub struct LogQuery {
 #[derive(Default)]
 pub struct LogBuffer {
     pub lines: VecDeque<Arc<LogLine>>,
+    /// Total byte length of `text` across `lines`.
+    pub(crate) total_bytes: usize,
     /// The ID of the first retained row, incremented as old lines are dropped.
     pub first_line: usize,
     /// The pods discovered for a deployment, including pods that haven't produced a log yet.
@@ -113,7 +119,10 @@ async fn read_logs(
         LogTarget::Pod { name, container } => {
             params.container = Some(container.clone()).filter(|c| !c.is_empty());
             let stream = api.log_stream(name, &params).await?;
-            pump(lossy_lines(Box::pin(stream)), out, None, || ctx.request_repaint()).await
+            pump(lossy_lines(Box::pin(stream)), out, None, || {
+                ctx.request_repaint_after(REPAINT_DELAY)
+            })
+            .await
         }
         LogTarget::Deployment { uid, .. } => {
             let sources = deployment_sources(client, &api, &query.namespace, uid).await?;
@@ -145,7 +154,7 @@ async fn read_logs(
                             drop(permit);
                             let lines =
                                 lossy_lines(Box::pin(stream)).map(|line| line.map(|line| format!("{source} {line}")));
-                            pump(lines, out, Some(&pod), || ctx.request_repaint()).await
+                            pump(lines, out, Some(&pod), || ctx.request_repaint_after(REPAINT_DELAY)).await
                         }
                         .await;
                         if let Err(err) = result {
@@ -222,15 +231,21 @@ fn controller_uid<'a>(meta: &'a ObjectMeta, kind: &str) -> Option<&'a str> {
 
 fn publish(out: &Mutex<LogBuffer>, lines: impl IntoIterator<Item = String>, pod: Option<&Arc<str>>) {
     let mut buf = out.lock().unwrap();
-    buf.lines.extend(lines.into_iter().map(|text| {
-        Arc::new(LogLine {
+    for text in lines {
+        buf.total_bytes = buf.total_bytes.saturating_add(text.len());
+        buf.lines.push_back(Arc::new(LogLine {
             text,
             pod: pod.cloned(),
-        })
-    }));
-    let excess = buf.lines.len().saturating_sub(MAX_LINES);
-    buf.lines.drain(..excess);
-    buf.first_line += excess;
+        }));
+    }
+    let mut dropped = 0usize;
+    while buf.lines.len() > MAX_LINES || (buf.total_bytes > MAX_BYTES && buf.lines.len() > 1) {
+        if let Some(old) = buf.lines.pop_front() {
+            buf.total_bytes = buf.total_bytes.saturating_sub(old.text.len());
+            dropped += 1;
+        }
+    }
+    buf.first_line += dropped;
     buf.revision += 1;
 }
 
@@ -278,22 +293,25 @@ async fn pump(
 /// `kubectl logs` shows: bytes that aren't UTF-8 become U+FFFD instead of ending the stream, which
 /// is what `AsyncBufReadExt::lines` does with them.
 fn lossy_lines<R: AsyncBufRead + Unpin>(reader: R) -> impl Stream<Item = std::io::Result<String>> + Unpin {
-    Box::pin(futures::stream::unfold(reader, |mut reader| async move {
-        let mut line = Vec::new();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) => None,
-            Ok(_) => {
-                if line.ends_with(b"\n") {
-                    line.pop();
-                    if line.ends_with(b"\r") {
+    Box::pin(futures::stream::unfold(
+        (reader, Vec::new()),
+        |(mut reader, mut line)| async move {
+            line.clear();
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) => None,
+                Ok(_) => {
+                    if line.ends_with(b"\n") {
                         line.pop();
+                        if line.ends_with(b"\r") {
+                            line.pop();
+                        }
                     }
+                    Some((Ok(String::from_utf8_lossy(&line).into_owned()), (reader, line)))
                 }
-                Some((Ok(String::from_utf8_lossy(&line).into_owned()), reader))
+                Err(err) => Some((Err(err), (reader, line))),
             }
-            Err(err) => Some((Err(err), reader)),
-        }
-    }))
+        },
+    ))
 }
 
 #[cfg(test)]

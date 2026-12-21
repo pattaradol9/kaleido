@@ -326,7 +326,7 @@ fn test_connection_sync(provider: Provider, endpoint: String, key: String) -> an
         Api::Anthropic => format!("{}/v1/models?limit=1000", endpoint.trim_end_matches("/v1")),
         Api::Gemini => format!("{endpoint}/models?pageSize=1000"),
     };
-    let mut request = ureq::get(url);
+    let mut request = http_agent().get(url);
     request = match provider.api() {
         Api::OpenAiCompatible => request.header("Authorization", &format!("Bearer {key}")),
         Api::Anthropic => request
@@ -539,7 +539,7 @@ fn chat_sync(
             }),
         ),
     };
-    let mut request = ureq::post(url);
+    let mut request = http_agent().post(url);
     request = match provider.api() {
         Api::OpenAiCompatible => request.header("Authorization", &format!("Bearer {key}")),
         Api::Anthropic => request
@@ -670,7 +670,7 @@ fn suggest_query_sync(
             }),
         ),
     };
-    let mut request = ureq::post(url);
+    let mut request = http_agent().post(url);
     request = match provider.api() {
         Api::OpenAiCompatible => request.header("Authorization", &format!("Bearer {key}")),
         Api::Anthropic => request
@@ -857,8 +857,17 @@ pub(crate) fn transient_status(status: u16) -> bool {
     status == 429 || status >= 500
 }
 
+/// Shared HTTP client for AI provider calls so TCP connections and TLS sessions are reused.
+pub(crate) fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> =
+        std::sync::LazyLock::new(|| ureq::Agent::config_builder().build().into());
+    &AGENT
+}
+
 /// How much of a rejected request's body is read for its reason.
 const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+/// How much of a successful non-streaming AI response body is read.
+const RESPONSE_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 /// How many characters of a provider's reason reach the user.
 const ERROR_TEXT_CAP: usize = 400;
 
@@ -914,7 +923,12 @@ fn send_with_retry(
             .send_json(body);
         let (error, retry) = match sent {
             Ok(mut response) if response.status().is_success() => {
-                return response.body_mut().read_json().context("read AI provider response");
+                return response
+                    .body_mut()
+                    .with_config()
+                    .limit(RESPONSE_BODY_LIMIT)
+                    .read_json()
+                    .context("read AI provider response");
             }
             Ok(mut response) => {
                 let status = response.status().as_u16();
@@ -1096,7 +1110,7 @@ fn agent_turn_sync(
     };
     let body = send_with_retry(
         move || {
-            let mut request = ureq::post(url.clone());
+            let mut request = http_agent().post(url.clone());
             request = match provider.api() {
                 Api::OpenAiCompatible => request.header("Authorization", &format!("Bearer {key}")),
                 Api::Anthropic => request
@@ -1436,7 +1450,7 @@ fn complete_sync(
     };
     let body = send_with_retry(
         move || {
-            let mut request = ureq::post(url.clone());
+            let mut request = http_agent().post(url.clone());
             request = match provider.api() {
                 Api::OpenAiCompatible => request.header("Authorization", &format!("Bearer {key}")),
                 Api::Anthropic => request

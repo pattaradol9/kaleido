@@ -1223,7 +1223,7 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
             ui.label(RichText::new("• modified").color(p.pending));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = space::XS;
+            ui.spacing_mut().item_spacing.x = space::S;
             let busy = e.saving.is_some();
             if ui
                 .add_enabled(
@@ -1245,7 +1245,6 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                 e.message = None;
                 e.saving = Some(Task::spawn(ui.ctx(), async move { ops::replace_yaml(c, text).await }));
             }
-            ui.add_space(space::S - space::XS);
             if ui
                 .add_enabled(
                     dirty && !busy,
@@ -1268,7 +1267,9 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                         .square()
                         .name("Format"),
                 )
-                .on_hover_text("Format: sort the top-level fields and re-indent. Documents with comments are left alone.")
+                .on_hover_text(
+                    "Format: sort the top-level fields and re-indent. Documents with comments are left alone.",
+                )
                 .clicked()
             {
                 match util::format_yaml(&e.text) {
@@ -1555,80 +1556,81 @@ fn yaml_diff_view(ui: &mut egui::Ui, original: &str, current: &str, p: &Palette)
                             _ => (None, None),
                         };
 
-                        let paint_cell = |cell: egui::Rect,
-                                          entry: &Option<(usize, String)>,
-                                          is_left: bool,
-                                          span: Option<std::ops::Range<usize>>| {
-                            let painter = ui.painter().with_clip_rect(cell);
-                            match entry {
-                                None => {
-                                    painter.rect_filled(cell, 0.0, p.tint(p.muted, p.bg, 0.06));
-                                }
-                                Some((line_no, text)) => {
-                                    let (bg, hi_bg, marker, marker_color, text_color) = if *changed {
-                                        if is_left {
-                                            (
-                                                p.error.gamma_multiply(0.14),
-                                                p.error.gamma_multiply(0.34),
-                                                "-",
-                                                p.error,
-                                                p.text,
-                                            )
+                        let paint_cell =
+                            |cell: egui::Rect,
+                             entry: &Option<(usize, String)>,
+                             is_left: bool,
+                             span: Option<std::ops::Range<usize>>| {
+                                let painter = ui.painter().with_clip_rect(cell);
+                                match entry {
+                                    None => {
+                                        painter.rect_filled(cell, 0.0, p.tint(p.muted, p.bg, 0.06));
+                                    }
+                                    Some((line_no, text)) => {
+                                        let (bg, hi_bg, marker, marker_color, text_color) = if *changed {
+                                            if is_left {
+                                                (
+                                                    p.error.gamma_multiply(0.14),
+                                                    p.error.gamma_multiply(0.34),
+                                                    "-",
+                                                    p.error,
+                                                    p.text,
+                                                )
+                                            } else {
+                                                (
+                                                    p.ok.gamma_multiply(0.14),
+                                                    p.ok.gamma_multiply(0.34),
+                                                    "+",
+                                                    p.ok,
+                                                    p.text,
+                                                )
+                                            }
                                         } else {
                                             (
-                                                p.ok.gamma_multiply(0.14),
-                                                p.ok.gamma_multiply(0.34),
-                                                "+",
-                                                p.ok,
-                                                p.text,
+                                                egui::Color32::TRANSPARENT,
+                                                egui::Color32::TRANSPARENT,
+                                                " ",
+                                                p.muted,
+                                                p.muted,
                                             )
+                                        };
+                                        if bg != egui::Color32::TRANSPARENT {
+                                            painter.rect_filled(cell, 0.0, bg);
                                         }
-                                    } else {
-                                        (
-                                            egui::Color32::TRANSPARENT,
-                                            egui::Color32::TRANSPARENT,
-                                            " ",
-                                            p.muted,
-                                            p.muted,
-                                        )
-                                    };
-                                    if bg != egui::Color32::TRANSPARENT {
-                                        painter.rect_filled(cell, 0.0, bg);
+                                        painter.text(
+                                            egui::pos2(cell.left() + num_w - 6.0, cell.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            line_no.to_string(),
+                                            font.clone(),
+                                            if *changed { marker_color } else { p.muted },
+                                        );
+                                        painter.text(
+                                            egui::pos2(cell.left() + num_w + mark_w * 0.5, cell.center().y),
+                                            egui::Align2::CENTER_CENTER,
+                                            marker,
+                                            font.clone(),
+                                            marker_color,
+                                        );
+                                        let mut job = egui::text::LayoutJob::default();
+                                        let base = egui::TextFormat::simple(font.clone(), text_color);
+                                        if let Some(r) = span.filter(|r| !r.is_empty()) {
+                                            job.append(&text[..r.start], 0.0, base.clone());
+                                            let mut hi = base.clone();
+                                            hi.background = hi_bg;
+                                            job.append(&text[r.start..r.end], 0.0, hi);
+                                            job.append(&text[r.end..], 0.0, base);
+                                        } else {
+                                            job.append(text, 0.0, base);
+                                        }
+                                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                        painter.galley(
+                                            egui::pos2(cell.left() + gutter_w, cell.center().y - galley.size().y * 0.5),
+                                            galley,
+                                            text_color,
+                                        );
                                     }
-                                    painter.text(
-                                        egui::pos2(cell.left() + num_w - 6.0, cell.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        line_no.to_string(),
-                                        font.clone(),
-                                        if *changed { marker_color } else { p.muted },
-                                    );
-                                    painter.text(
-                                        egui::pos2(cell.left() + num_w + mark_w * 0.5, cell.center().y),
-                                        egui::Align2::CENTER_CENTER,
-                                        marker,
-                                        font.clone(),
-                                        marker_color,
-                                    );
-                                    let mut job = egui::text::LayoutJob::default();
-                                    let base = egui::TextFormat::simple(font.clone(), text_color);
-                                    if let Some(r) = span.filter(|r| !r.is_empty()) {
-                                        job.append(&text[..r.start], 0.0, base.clone());
-                                        let mut hi = base.clone();
-                                        hi.background = hi_bg;
-                                        job.append(&text[r.start..r.end], 0.0, hi);
-                                        job.append(&text[r.end..], 0.0, base);
-                                    } else {
-                                        job.append(text, 0.0, base);
-                                    }
-                                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                                    painter.galley(
-                                        egui::pos2(cell.left() + gutter_w, cell.center().y - galley.size().y * 0.5),
-                                        galley,
-                                        text_color,
-                                    );
                                 }
-                            }
-                        };
+                            };
 
                         paint_cell(left_rect, left, true, left_span);
                         ui.painter().line_segment(
@@ -1658,7 +1660,7 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
         });
         ui.label(RichText::new(format!("Default namespace: {}", c.namespace)).color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = space::XS;
+            ui.spacing_mut().item_spacing.x = space::S;
             let busy = c.creating.is_some();
             if ui
                 .add_enabled(
@@ -1682,7 +1684,6 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
                     async move { ops::create_yaml(conn, text, ns).await },
                 ));
             }
-            ui.add_space(space::S - space::XS);
             if ui
                 .add(
                     super::Button::new("", p)
@@ -1690,7 +1691,9 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
                         .square()
                         .name("Format"),
                 )
-                .on_hover_text("Format: sort the top-level fields and re-indent. Documents with comments are left alone.")
+                .on_hover_text(
+                    "Format: sort the top-level fields and re-indent. Documents with comments are left alone.",
+                )
                 .clicked()
             {
                 match util::format_yaml(&c.text) {
@@ -1706,7 +1709,11 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
                 .square()
                 .name("Find");
             if ui
-                .add(if c.editor.find_open() { find_btn.primary() } else { find_btn })
+                .add(if c.editor.find_open() {
+                    find_btn.primary()
+                } else {
+                    find_btn
+                })
                 .on_hover_text("Find (Ctrl+F)")
                 .clicked()
             {

@@ -176,7 +176,7 @@ fn agent_turn_stream_sync(
         // Retries only cover getting the stream started: the first frame may already be on the
         // user's screen, so a later failure must not replay the turn from scratch.
         let sent = {
-            let mut request = ureq::post(&url);
+            let mut request = super::http_agent().post(&url);
             request = match api {
                 Api::OpenAiCompatible => request.header("Authorization", &format!("Bearer {key}")),
                 Api::Anthropic => request
@@ -240,9 +240,12 @@ fn agent_turn_stream_sync(
     let mut turn = StreamedTurn::default();
     let mut stream_error: Option<String> = None;
     let mut cancelled = false;
-    // SSE frames accumulate `data:` lines between blank lines. `into_reader` is deliberately
-    // unlimited: a token stream is read line by line, so memory stays bounded either way.
+    // SSE frames accumulate `data:` lines between blank lines; cap both per-line and per-frame
+    // sizes so a misbehaving endpoint cannot exhaust memory.
+    const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
     let mut frame = String::new();
+    let mut line_buf = Vec::new();
     let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
     loop {
         // The cancel flag is cooperative and checked before every line, so an in-flight frame
@@ -251,15 +254,22 @@ fn agent_turn_stream_sync(
             cancelled = true;
             break;
         }
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        line_buf.clear();
+        let read = std::io::Read::take(&mut reader, (MAX_SSE_LINE_BYTES + 1) as u64).read_until(b'\n', &mut line_buf);
+        match read {
             Ok(0) => break,
             Ok(_) => {}
             // Past the first frame a transport failure must not be retried — the UI already
             // showed the partial text — so the turn simply ends here.
             Err(error) => return Err(anyhow::Error::new(error).context("read AI provider stream")),
         }
-        let line = line.trim_end_matches(['\n', '\r']);
+        anyhow::ensure!(
+            line_buf.len() <= MAX_SSE_LINE_BYTES,
+            "AI provider stream line exceeds size limit"
+        );
+        let line = std::str::from_utf8(&line_buf)
+            .context("AI provider stream sent invalid UTF-8")?
+            .trim_end_matches(['\n', '\r']);
         if line.is_empty() {
             // A blank line closes the frame; empty frames (leading blank lines, comments) carry
             // nothing to parse.
@@ -272,10 +282,15 @@ fn agent_turn_stream_sync(
         // `event:` lines are ignored on purpose: every provider's payload JSON carries its own
         // type field, and that is the only one the parsers below trust.
         if let Some(data) = line.strip_prefix("data:") {
+            let trimmed = data.trim_start_matches(' ');
+            anyhow::ensure!(
+                frame.len().saturating_add(trimmed.len()).saturating_add(1) <= MAX_SSE_FRAME_BYTES,
+                "AI provider stream event exceeds size limit"
+            );
             if !frame.is_empty() {
                 frame.push('\n');
             }
-            frame.push_str(data.trim_start_matches(' '));
+            frame.push_str(trimmed);
         }
     }
     if cancelled {

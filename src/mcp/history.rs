@@ -58,11 +58,19 @@ pub fn append(record: &Record<'_>) -> Result<()> {
 /// The newest audit records, in reverse chronological order.
 pub fn recent(limit: usize) -> Result<Vec<serde_json::Value>> {
     let path = Settings::dir().join("mcp-calls.jsonl");
-    let file = match std::fs::File::open(&path) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
     };
+    anyhow::ensure!(file.metadata()?.is_file(), "MCP history is not a regular file");
     FileExt::lock_shared(&file)?;
     let mut records = std::collections::VecDeque::new();
     for line in BufReader::new(&file).lines() {
