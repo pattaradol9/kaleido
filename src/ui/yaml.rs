@@ -2,16 +2,15 @@
 //! the cluster's own schemas, indents the next line on Enter, and says what the completion list
 //! would replace. The formatting itself is in [`crate::k8s::util::format_yaml`].
 
-use super::{margin, space};
+use super::{Button, Icon, find_field, margin, margin_xy, radius, size, space, text as ui_text, text_field};
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Galley, Key, Margin, Modifiers, Rect, Sense, Stroke, TextBuffer,
+    self, Align, Align2, Color32, CursorIcon, FontId, Galley, Key, Margin, Modifiers, Rect, Sense, Stroke, TextBuffer,
     text::{CCursor, CCursorRange, LayoutJob, TextFormat},
 };
 use serde_json::Value;
 
-use super::radius;
 use crate::k8s::conn::Connection;
 use crate::k8s::schema::{self, Seg};
 use crate::task::Task;
@@ -54,6 +53,8 @@ pub struct Editor {
     dismissed: Option<(usize, usize)>,
     /// The least height the text area takes, so a short document still fills its container.
     min_height: f32,
+    /// State for the Ctrl+F / Ctrl+H find and replace bar.
+    find: FindState,
 }
 
 impl Default for Editor {
@@ -67,8 +68,236 @@ impl Default for Editor {
             manual: false,
             dismissed: None,
             min_height: 0.0,
+            find: FindState::default(),
         }
     }
+}
+
+#[derive(Default)]
+struct FindState {
+    open: bool,
+    replace_open: bool,
+    query: String,
+    replace: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    pattern: Option<regex::Regex>,
+    error: Option<String>,
+    compiled_key: Option<(String, bool, bool, bool)>,
+    /// Matches as byte ranges `(start, end)` in the editor text.
+    matches: Vec<(usize, usize)>,
+    /// Matches as char ranges `(start, end)` matching `matches`.
+    char_matches: Vec<(usize, usize)>,
+    text_sig: u64,
+    current: usize,
+    focus_input: bool,
+    focus_editor: bool,
+    scroll_to_match: bool,
+}
+
+impl FindState {
+    fn sync(&mut self, text: &str, prefer_from_byte: Option<usize>) {
+        let key = (self.query.clone(), self.case_sensitive, self.whole_word, self.regex);
+        let pattern_changed = self.compiled_key.as_ref() != Some(&key);
+        if pattern_changed {
+            self.compiled_key = Some(key);
+            match compile_pattern(&self.query, self.case_sensitive, self.whole_word, self.regex) {
+                Ok(pattern) => {
+                    self.pattern = pattern;
+                    self.error = None;
+                }
+                Err(err) => {
+                    self.pattern = None;
+                    self.error = Some(err);
+                }
+            }
+        }
+        let sig = hash_text(text);
+        if pattern_changed || self.text_sig != sig {
+            self.text_sig = sig;
+            if let Some(pattern) = &self.pattern {
+                let (bytes, chars) = find_matches(text, pattern);
+                self.matches = bytes;
+                self.char_matches = chars;
+            } else {
+                self.matches.clear();
+                self.char_matches.clear();
+            }
+            if self.matches.is_empty() {
+                self.current = 0;
+            } else if let Some(from) = prefer_from_byte {
+                self.current = self
+                    .matches
+                    .iter()
+                    .position(|&(start, _)| start >= from)
+                    .unwrap_or(0);
+            } else if self.current >= self.matches.len() {
+                self.current = self.matches.len() - 1;
+            }
+        }
+    }
+
+    fn next(&mut self) {
+        if !self.matches.is_empty() {
+            self.current = (self.current + 1) % self.matches.len();
+            self.scroll_to_match = true;
+        }
+    }
+
+    fn prev(&mut self) {
+        if !self.matches.is_empty() {
+            self.current = (self.current + self.matches.len() - 1) % self.matches.len();
+            self.scroll_to_match = true;
+        }
+    }
+
+    fn replace_current(&mut self, text: &mut String) -> bool {
+        let Some(&(start, end)) = self.matches.get(self.current) else {
+            return false;
+        };
+        let replacement = if self.regex {
+            self.pattern
+                .as_ref()
+                .map(|p| p.replace(&text[start..end], self.replace.as_str()).into_owned())
+                .unwrap_or_else(|| self.replace.clone())
+        } else {
+            self.replace.clone()
+        };
+        text.replace_range(start..end, &replacement);
+        self.text_sig = 0;
+        self.sync(text, Some(start + replacement.len()));
+        self.scroll_to_match = true;
+        true
+    }
+
+    fn replace_all(&mut self, text: &mut String) -> usize {
+        if self.matches.is_empty() {
+            return 0;
+        }
+        let count = self.matches.len();
+        if self.regex {
+            if let Some(pattern) = &self.pattern {
+                let replaced = pattern.replace_all(text, self.replace.as_str()).into_owned();
+                *text = replaced;
+            }
+        } else {
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0;
+            for &(start, end) in &self.matches {
+                out.push_str(&text[last..start]);
+                out.push_str(&self.replace);
+                last = end;
+            }
+            out.push_str(&text[last..]);
+            *text = out;
+        }
+        self.text_sig = 0;
+        self.sync(text, None);
+        count
+    }
+}
+
+fn hash_text(text: &str) -> u64 {
+    // FNV-1a: fast, zero-allocation signature to detect editor edits between frames.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn compile_pattern(
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    is_regex: bool,
+) -> Result<Option<regex::Regex>, String> {
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let mut pattern = if is_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    if whole_word {
+        pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
+    }
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+fn find_matches(text: &str, pattern: &regex::Regex) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut bytes = Vec::new();
+    let mut chars = Vec::new();
+    let mut byte_cursor = 0;
+    let mut char_cursor = 0;
+    for m in pattern.find_iter(text) {
+        if m.start() == m.end() {
+            continue;
+        }
+        char_cursor += text[byte_cursor..m.start()].chars().count();
+        let c_start = char_cursor;
+        char_cursor += text[m.start()..m.end()].chars().count();
+        let c_end = char_cursor;
+        byte_cursor = m.end();
+        bytes.push((m.start(), m.end()));
+        chars.push((c_start, c_end));
+    }
+    (bytes, chars)
+}
+
+/// Compact inline toggle painted inside the Find input border, matching VS Code's `Aa`/`ab`/`.*`.
+fn inline_find_toggle(ui: &mut egui::Ui, icon: Icon, label: &str, selected: &mut bool, p: &Palette) -> bool {
+    let dim = egui::vec2(20.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(dim, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+    let clicked = response.clicked();
+    *selected ^= clicked;
+    if *selected {
+        ui.painter()
+            .rect_filled(rect, radius::S, p.tint(p.accent, p.panel, 0.28));
+        ui.painter().rect_stroke(
+            rect,
+            radius::S,
+            Stroke::new(1.0, p.accent.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, radius::S, p.hover());
+    }
+    let color = if *selected { p.text } else { p.muted };
+    icon.paint(ui.painter(), rect.center(), 13.0, color);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *selected, label));
+    clicked
+}
+
+/// Slim vertical chevron strip on the left edge of the find popup, spanning one or two rows.
+fn toggle_replace_strip(ui: &mut egui::Ui, expanded: bool, height: f32, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, height), Sense::click());
+    let response = response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Toggle Replace (Ctrl+H)");
+    if response.hovered() {
+        ui.painter().rect_filled(rect, radius::S, p.hover());
+    }
+    let icon = if expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    icon.paint(
+        ui.painter(),
+        rect.center(),
+        super::glyph::SIZE_S,
+        if response.hovered() { p.text } else { p.muted },
+    );
+    response
 }
 
 struct Open {
@@ -83,6 +312,307 @@ impl Editor {
         self.min_height = height;
     }
 
+    /// Whether the find bar is currently open.
+    pub fn find_open(&self) -> bool {
+        self.find.open
+    }
+
+    /// Toggles the find bar open/closed (used by the toolbar search icon button).
+    pub fn toggle_find(&mut self, ctx: &egui::Context, text: &str) {
+        if self.find.open {
+            self.find.open = false;
+            self.find.focus_editor = true;
+        } else {
+            self.open_find(ctx, text, false);
+        }
+    }
+
+    /// Draws the VS Code-style find (and replace) popup anchored to the top-right corner of the
+    /// editor area, and handles Ctrl+F / Ctrl+H / F3 shortcuts. Because it floats in a foreground
+    /// `Area`, opening or closing it never shifts the YAML text vertically.
+    pub fn show_find_bar(&mut self, ui: &mut egui::Ui, text: &mut String, editable: bool, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.open_find(&ctx, text, false);
+        }
+        if editable && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::H)) {
+            self.open_find(&ctx, text, true);
+        }
+        if !self.find.open {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+            self.find.prev();
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+            self.find.next();
+        }
+        if !editable {
+            self.find.replace_open = false;
+        }
+
+        let viewport = ui.available_rect_before_wrap();
+        let popup_pos = egui::pos2(viewport.right() - space::M, viewport.top() + space::XS);
+        // Reserve a fixed slot for the match count ("No results" / "1 of 2") so the popup width
+        // never shifts while typing or clearing the search query.
+        const RESULT_SLOT: f32 = 76.0;
+        const INPUT_MAX: f32 = 236.0;
+        let chrome_w = 18.0 + space::XS + space::S + RESULT_SLOT + space::XS + 3.0 * size::CONTROL + 2.0 * space::XS;
+        let input_width = (viewport.width() - chrome_w - 2.0 * space::M).clamp(120.0, INPUT_MAX);
+        let caret_byte = selection(&ctx, self.id).map(|(start, _)| byte_at(text, start));
+
+        let mut close = false;
+        let mut changed = false;
+        let mut do_replace = false;
+        let mut do_replace_all = false;
+        let mut enter_dir = None;
+
+        egui::Area::new(self.id.with("find-popup"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(popup_pos)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(radius::M)
+                    .inner_margin(margin_xy(space::XS, space::XS))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);
+                        let rows = if editable && self.find.replace_open { 2.0 } else { 1.0 };
+                        let strip_h = rows * size::CONTROL + (rows - 1.0) * space::XS;
+
+                        ui.horizontal(|ui| {
+                            if editable && toggle_replace_strip(ui, self.find.replace_open, strip_h, p).clicked() {
+                                self.find.replace_open = !self.find.replace_open;
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);
+
+                                // Row 1: [ Find    Aa ab .* ]  [result slot]  ↑ ↓ ×
+                                ui.horizontal(|ui| {
+                                    ui.set_height(size::CONTROL);
+                                    ui.spacing_mut().interact_size.y = size::CONTROL;
+
+                                    let prev_query = self.find.query.clone();
+                                    let (field, opts_changed) = find_field(
+                                        ui,
+                                        &mut self.find.query,
+                                        "Find",
+                                        input_width,
+                                        p,
+                                        |ui| {
+                                            // Right-to-left order: .* then ab then Aa
+                                            let r = inline_find_toggle(ui, Icon::Regex, "Regex", &mut self.find.regex, p);
+                                            let w = inline_find_toggle(
+                                                ui,
+                                                Icon::WholeWord,
+                                                "Whole word",
+                                                &mut self.find.whole_word,
+                                                p,
+                                            );
+                                            let c = inline_find_toggle(
+                                                ui,
+                                                Icon::MatchCase,
+                                                "Match case",
+                                                &mut self.find.case_sensitive,
+                                                p,
+                                            );
+                                            r || w || c
+                                        },
+                                    );
+                                    if self.find.query != prev_query || opts_changed {
+                                        changed = true;
+                                    }
+
+                                    if self.find.focus_input {
+                                        self.find.focus_input = false;
+                                        field.request_focus();
+                                        let len = self.find.query.chars().count();
+                                        set_selection(&ctx, field.id, 0, len);
+                                    }
+
+                                    // Handle Enter / Shift+Enter inside the find input (egui drops focus on Enter).
+                                    if field.has_focus() || field.lost_focus() {
+                                        enter_dir = ui.input(|i| {
+                                            i.events.iter().find_map(|event| match event {
+                                                egui::Event::Key {
+                                                    key: Key::Enter,
+                                                    pressed: true,
+                                                    modifiers,
+                                                    ..
+                                                } => Some(modifiers.shift),
+                                                _ => None,
+                                            })
+                                        });
+                                        if enter_dir.is_some() {
+                                            field.request_focus();
+                                        }
+                                        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                                            close = true;
+                                        }
+                                    }
+
+                                    if changed {
+                                        self.find.sync(text, caret_byte);
+                                        self.find.scroll_to_match = true;
+                                    } else {
+                                        self.find.sync(text, None);
+                                    }
+
+                                    // Fixed reserved slot for match count / status.
+                                    ui.add_space(space::S - space::XS);
+                                    let (slot_rect, _) =
+                                        ui.allocate_exact_size(egui::vec2(RESULT_SLOT, size::CONTROL), Sense::hover());
+                                    if let Some(err) = &self.find.error {
+                                        let resp = ui.interact(slot_rect, self.id.with("find-err"), Sense::hover());
+                                        ui.painter().text(
+                                            slot_rect.left_center(),
+                                            Align2::LEFT_CENTER,
+                                            "Invalid regex",
+                                            FontId::proportional(ui_text::S),
+                                            p.error,
+                                        );
+                                        resp.on_hover_text(err);
+                                    } else if !self.find.query.is_empty() && self.find.matches.is_empty() {
+                                        ui.painter().text(
+                                            slot_rect.left_center(),
+                                            Align2::LEFT_CENTER,
+                                            "No results",
+                                            FontId::proportional(ui_text::S),
+                                            p.error,
+                                        );
+                                    } else if !self.find.matches.is_empty() {
+                                        let status =
+                                            format!("{} of {}", self.find.current + 1, self.find.matches.len());
+                                        ui.painter().text(
+                                            slot_rect.left_center(),
+                                            Align2::LEFT_CENTER,
+                                            status,
+                                            FontId::proportional(ui_text::S),
+                                            p.muted,
+                                        );
+                                    }
+
+                                    let has_matches = !self.find.matches.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            has_matches,
+                                            Button::new("", p)
+                                                .icon(Icon::ChevronUp)
+                                                .square()
+                                                .name("Previous match"),
+                                        )
+                                        .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
+                                        .clicked()
+                                        || enter_dir == Some(true)
+                                    {
+                                        self.find.prev();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            has_matches,
+                                            Button::new("", p).icon(Icon::ChevronDown).square().name("Next match"),
+                                        )
+                                        .on_hover_text("Next match (Enter / F3)")
+                                        .clicked()
+                                        || enter_dir == Some(false)
+                                    {
+                                        self.find.next();
+                                    }
+                                    if ui
+                                        .add(Button::new("", p).icon(Icon::Close).square().name("Close find"))
+                                        .on_hover_text("Close (Esc)")
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+
+                                // Row 2: [ Replace ]  [Replace] [Replace All]
+                                if editable && self.find.replace_open {
+                                    ui.horizontal(|ui| {
+                                        ui.set_height(size::CONTROL);
+                                        ui.spacing_mut().interact_size.y = size::CONTROL;
+
+                                        let field = text_field(ui, &mut self.find.replace, "Replace", input_width);
+                                        if field.has_focus()
+                                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                                        {
+                                            close = true;
+                                        }
+                                        ui.add_space(space::S - space::XS);
+                                        let has_matches = !self.find.matches.is_empty();
+                                        if ui
+                                            .add_enabled(
+                                                has_matches,
+                                                Button::new("", p).icon(Icon::Replace).square().name("Replace"),
+                                            )
+                                            .on_hover_text("Replace")
+                                            .clicked()
+                                        {
+                                            do_replace = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                has_matches,
+                                                Button::new("", p)
+                                                    .icon(Icon::ReplaceAll)
+                                                    .square()
+                                                    .name("Replace All"),
+                                            )
+                                            .on_hover_text("Replace All")
+                                            .clicked()
+                                        {
+                                            do_replace_all = true;
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if do_replace {
+            self.find.replace_current(text);
+        } else if do_replace_all {
+            self.find.replace_all(text);
+        }
+
+        if close {
+            self.find.open = false;
+            self.find.focus_editor = true;
+        }
+    }
+
+    fn open_find(&mut self, ctx: &egui::Context, text: &str, with_replace: bool) {
+        if let Some((start, end)) = selection(ctx, self.id)
+            && start < end
+        {
+            let from = byte_at(text, start);
+            let to = byte_at(text, end);
+            let selected = &text[from..to];
+            if !selected.contains('\n') {
+                self.find.query = selected.to_string();
+                self.find.regex = false;
+            }
+        }
+        self.find.open = true;
+        if with_replace {
+            self.find.replace_open = true;
+        }
+        self.find.focus_input = true;
+        let caret_byte = selection(ctx, self.id).map(|(start, _)| byte_at(text, start));
+        self.find.sync(text, caret_byte);
+        self.find.scroll_to_match = true;
+    }
+
     /// Draws the editor over `text`, with line numbers in every case. The schema for its apiVersion
     /// is fetched on first use. When `editable` is false the text is shown read-only: it can still
     /// be selected and copied, but no key or completion changes it.
@@ -90,6 +620,11 @@ impl Editor {
         let ctx = ui.ctx().clone();
         let id = self.id;
         self.poll_schema(&ctx, text, conn);
+
+        if self.find.focus_editor {
+            self.find.focus_editor = false;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
 
         let focused = editable && ui.memory(|m| m.has_focus(id));
         let caret = egui::TextEdit::load_state(&ctx, id)
@@ -99,7 +634,18 @@ impl Editor {
             self.take_keys(ui, text, id, caret, &conn.schemas);
         }
 
-        let mut layout = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| highlighted(ui, buf.as_str(), wrap, p);
+        if self.find.open {
+            self.find.sync(text, None);
+        }
+        let matches = if self.find.open {
+            self.find.matches.as_slice()
+        } else {
+            &[]
+        };
+        let active_match = (self.find.open && !self.find.matches.is_empty()).then_some(self.find.current);
+        let mut layout = |ui: &egui::Ui, buf: &dyn TextBuffer, wrap: f32| {
+            highlighted_with_matches(ui, buf.as_str(), wrap, p, matches, active_match)
+        };
         let output = egui::TextEdit::multiline(text)
             .id(id)
             .code_editor()
@@ -120,9 +666,27 @@ impl Editor {
         if !focused {
             self.manual = false;
         }
+        if self.find.open && self.find.scroll_to_match {
+            self.find.scroll_to_match = false;
+            if let Some(&(start, end)) = self.find.char_matches.get(self.find.current) {
+                let r_start = output.galley.pos_from_cursor(CCursor::new(start));
+                let r_end = output.galley.pos_from_cursor(CCursor::new(end));
+                let min = output.galley_pos + egui::pos2(r_start.min.x.min(r_end.min.x), r_start.min.y.min(r_end.min.y)).to_vec2();
+                let max = output.galley_pos + egui::pos2(r_start.max.x.max(r_end.max.x), r_start.max.y.max(r_end.max.y)).to_vec2();
+                let match_rect = Rect::from_min_max(min, max).expand2(egui::vec2(0.0, space::L));
+                ui.scroll_to_rect(match_rect, Some(Align::Center));
+            }
+        }
         let caret_rect = caret
             .filter(|_| focused)
-            .map(|c| output.galley.pos_from_cursor(CCursor::new(c)));
+            .map(|c| output.galley.pos_from_cursor(CCursor::new(c)))
+            .or_else(|| {
+                self.find
+                    .open
+                    .then(|| self.find.char_matches.get(self.find.current))
+                    .flatten()
+                    .map(|&(start, _)| output.galley.pos_from_cursor(CCursor::new(start)))
+            });
         paint_lines(ui, &output, caret_rect, p);
         self.refresh(text, caret.filter(|_| focused), &conn.schemas);
 
@@ -712,17 +1276,69 @@ fn classify(value: &str) -> Token {
 
 /// The editor's text with YAML colours, for the text edit's layouter and read-only previews.
 pub(super) fn highlighted(ui: &egui::Ui, text: &str, wrap: f32, p: &Palette) -> std::sync::Arc<Galley> {
+    highlighted_with_matches(ui, text, wrap, p, &[], None)
+}
+
+fn highlighted_with_matches(
+    ui: &egui::Ui,
+    text: &str,
+    wrap: f32,
+    p: &Palette,
+    matches: &[(usize, usize)],
+    active: Option<usize>,
+) -> std::sync::Arc<Galley> {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
+    let match_bg = p.warning.gamma_multiply(0.24);
+    let active_bg = p.warning.gamma_multiply(0.55);
+    let mut mi = 0;
+    let mut byte_pos = 0;
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             job.append("\n", 0.0, TextFormat::simple(font.clone(), p.text));
+            byte_pos += 1;
         }
         for (token, piece) in tokens(line) {
             let mut format = TextFormat::simple(font.clone(), token_color(token, p));
             format.italics = token == Token::Comment;
-            job.append(piece, 0.0, format);
+            if matches.is_empty() {
+                job.append(piece, 0.0, format);
+                byte_pos += piece.len();
+                continue;
+            }
+            let p_start = byte_pos;
+            let p_end = byte_pos + piece.len();
+            let mut cursor = p_start;
+            while mi < matches.len() && matches[mi].1 <= p_start {
+                mi += 1;
+            }
+            let mut scan = mi;
+            while scan < matches.len() && matches[scan].0 < p_end {
+                let (m_start, m_end) = matches[scan];
+                if m_start > cursor {
+                    let slice = &text[cursor..m_start];
+                    job.append(slice, 0.0, format.clone());
+                    cursor = m_start;
+                }
+                let hi_end = m_end.min(p_end);
+                if hi_end > cursor {
+                    let mut hi_format = format.clone();
+                    hi_format.background = if active == Some(scan) { active_bg } else { match_bg };
+                    job.append(&text[cursor..hi_end], 0.0, hi_format);
+                    cursor = hi_end;
+                }
+                if m_end <= p_end {
+                    scan += 1;
+                } else {
+                    break;
+                }
+            }
+            if cursor < p_end {
+                job.append(&text[cursor..p_end], 0.0, format);
+            }
+            mi = scan;
+            byte_pos = p_end;
         }
     }
     ui.fonts_mut(|f| f.layout_job(job))
@@ -938,5 +1554,98 @@ mod tests {
         let mut text = String::from("name: café");
         replace(&mut text, 6, 10, "x");
         assert_eq!(text, "name: x");
+    }
+
+    #[test]
+    fn find_matches_supports_case_whole_word_and_regex() {
+        let text = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api-server\n  apiVersion: v1\n";
+        let mut find = FindState {
+            query: "apiversion".into(),
+            ..Default::default()
+        };
+        find.sync(text, None);
+        assert_eq!(find.matches.len(), 2);
+
+        find.case_sensitive = true;
+        find.sync(text, None);
+        assert_eq!(find.matches.len(), 0);
+
+        find.query = "apiVersion".into();
+        find.sync(text, None);
+        assert_eq!(find.matches.len(), 2);
+
+        find.query = "api".into();
+        find.whole_word = true;
+        find.sync(text, None);
+        // Matches `api` in `api-server`, not `apiVersion`.
+        assert_eq!(find.matches.len(), 1);
+        let (s, e) = find.matches[0];
+        assert_eq!(&text[s..e], "api");
+
+        find.whole_word = false;
+        find.regex = true;
+        find.query = r"v\d+".into();
+        find.sync(text, None);
+        assert_eq!(find.matches.len(), 2);
+    }
+
+    #[test]
+    fn find_reports_invalid_regex_without_panicking() {
+        let mut find = FindState {
+            query: "[unclosed".into(),
+            regex: true,
+            ..Default::default()
+        };
+        find.sync("kind: Pod\n", None);
+        assert!(find.error.is_some());
+        assert!(find.matches.is_empty());
+    }
+
+    #[test]
+    fn find_navigation_wraps_around() {
+        let mut find = FindState {
+            query: "a".into(),
+            ..Default::default()
+        };
+        find.sync("a b a c a", None);
+        assert_eq!(find.matches.len(), 3);
+        assert_eq!(find.current, 0);
+        find.prev();
+        assert_eq!(find.current, 2);
+        find.next();
+        assert_eq!(find.current, 0);
+    }
+
+    #[test]
+    fn replace_current_and_replace_all_update_text() {
+        let mut text = String::from("replicas: 1\nmax: 1\n");
+        let mut find = FindState {
+            query: "1".into(),
+            replace: "3".into(),
+            ..Default::default()
+        };
+        find.sync(&text, None);
+        assert!(find.replace_current(&mut text));
+        assert_eq!(text, "replicas: 3\nmax: 1\n");
+
+        find.query = "3".into();
+        find.replace = "5".into();
+        find.sync(&text, None);
+        assert_eq!(find.replace_all(&mut text), 1);
+        assert_eq!(text, "replicas: 5\nmax: 1\n");
+    }
+
+    #[test]
+    fn replace_all_supports_regex_capture_groups() {
+        let mut text = String::from("port: 80\nport: 443\n");
+        let mut find = FindState {
+            query: r"port: (\d+)".into(),
+            replace: "containerPort: $1".into(),
+            regex: true,
+            ..Default::default()
+        };
+        find.sync(&text, None);
+        assert_eq!(find.replace_all(&mut text), 2);
+        assert_eq!(text, "containerPort: 80\ncontainerPort: 443\n");
     }
 }

@@ -1035,6 +1035,47 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
     search_edit(ui, text, hint, width, p, |edit| edit).0.response.response
 }
 
+/// A single-line field `width` wide and [`size::CONTROL`] tall with trailing inline widgets drawn
+/// inside the input border (e.g. match-case / whole-word / regex toggles in a VS Code-style find
+/// popup). The `trailing` closure runs in a right-to-left layout, so pass items from right to left.
+pub fn find_field<R>(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    p: &Palette,
+    trailing: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::Response, R) {
+    let inner_h = size::CONTROL - 2.0;
+    let frame = egui::Frame::new()
+        .fill(field_fill(p))
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(radius::M)
+        .inner_margin(margin_xy(space::S, 0.0))
+        .show(ui, |ui| {
+            ui.set_width((width - 2.0 * space::S - 2.0).max(40.0));
+            ui.set_height(inner_h);
+            ui.spacing_mut().interact_size.y = inner_h;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::XXS;
+                let extra = trailing(ui);
+                let text_w = (ui.available_width() - space::XXS).max(40.0);
+                let edit = egui::TextEdit::singleline(text)
+                    .hint_text(hint)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .frame(egui::Frame::NONE)
+                    .min_size(egui::vec2(0.0, inner_h))
+                    .desired_width(text_w)
+                    .show(ui);
+                (edit.response, extra)
+            })
+            .inner
+        });
+    let (response, extra) = frame.inner;
+    focus_ring(ui, frame.response.rect, response.response.has_focus());
+    (response.response, extra)
+}
+
 /// Search and query inputs share the same frame, text alignment and clear-button slot.
 fn search_edit(
     ui: &mut egui::Ui,

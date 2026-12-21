@@ -36,6 +36,10 @@ pub enum Icon {
     WholeWord,
     Regex,
     Reload,
+    Undo,
+    Replace,
+    ReplaceAll,
+    Diff,
     Copy,
     Star,
     StarFilled,
@@ -273,6 +277,43 @@ impl Icon {
                         line(&[(x + 3.4 * d.cos(), y + 3.4 * d.sin()), (x, y)]);
                     }
                 }
+            }
+            Icon::Undo => {
+                // Counter-clockwise arc ending in an arrowhead pointing left, for Revert.
+                let r = 5.5;
+                let from = -0.75 * std::f32::consts::PI;
+                let to = 0.65 * std::f32::consts::PI;
+                let pts: Vec<(f32, f32)> = (0..=14)
+                    .map(|i| {
+                        let a = from + (to - from) * i as f32 / 14.0;
+                        (r * a.cos(), r * a.sin())
+                    })
+                    .collect();
+                line(&pts);
+                let (x, y) = (r * from.cos(), r * from.sin());
+                line(&[(x, y), (x + 0.5, y - 3.6)]);
+                line(&[(x, y), (x + 3.6, y + 0.5)]);
+            }
+            Icon::Replace => {
+                // Top bar transitioning down with a curved arrow into a replacement bar.
+                line(&[(-5.0, -4.0), (5.0, -4.0)]);
+                line(&[(0.0, -4.0), (0.0, 4.0)]);
+                line(&[(-2.5, 1.5), (0.0, 4.0), (2.5, 1.5)]);
+                line(&[(-5.0, 5.5), (5.0, 5.5)]);
+            }
+            Icon::ReplaceAll => {
+                // Two replacement bars representing replacing every match.
+                line(&[(-6.0, -4.5), (2.0, -4.5)]);
+                line(&[(-6.0, 0.0), (2.0, 0.0)]);
+                line(&[(4.5, -4.5), (4.5, 4.5)]);
+                line(&[(2.2, 2.2), (4.5, 4.5), (6.8, 2.2)]);
+                line(&[(-6.0, 4.5), (0.5, 4.5)]);
+            }
+            Icon::Diff => {
+                // Plus above minus: the standard compact diff mark.
+                line(&[(-4.0, -2.5), (4.0, -2.5)]);
+                line(&[(0.0, -6.0), (0.0, 1.0)]);
+                line(&[(-4.0, 4.5), (4.0, 4.5)]);
             }
             Icon::Star | Icon::StarFilled => {
                 let points: Vec<Pos2> = (0..10)

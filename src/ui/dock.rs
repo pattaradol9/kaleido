@@ -179,6 +179,7 @@ pub struct EditTab {
     error: Option<String>,
     message: Option<String>,
     editor: yaml::Editor,
+    show_diff: bool,
 }
 
 pub struct CreateTab {
@@ -348,6 +349,7 @@ impl DockKind {
             error: None,
             message: None,
             editor: Default::default(),
+            show_diff: false,
         }))
     }
 
@@ -608,6 +610,7 @@ fn poll(dock: &mut Dock, conn: &Connection, actions: &mut Vec<Action>) {
                         Ok(obj) => {
                             e.text = util::to_yaml(&obj, conn.resource(&e.obj.key).map(|i| i.resource).as_ref());
                             e.original = e.text.clone();
+                            e.show_diff = false;
                             e.error = None;
                             e.message = Some(format!(
                                 "Saved, resourceVersion {}",
@@ -1220,9 +1223,18 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
             ui.label(RichText::new("• modified").color(p.pending));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = space::XS;
             let busy = e.saving.is_some();
             if ui
-                .add_enabled(dirty && !busy, super::Button::new("Save", p).primary())
+                .add_enabled(
+                    dirty && !busy,
+                    super::Button::new("", p)
+                        .icon(super::Icon::Save)
+                        .square()
+                        .primary()
+                        .name("Save"),
+                )
+                .on_hover_text("Save")
                 .clicked()
             {
                 // Formatting only runs when it can keep everything; a document it refuses is saved as typed.
@@ -1233,15 +1245,30 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                 e.message = None;
                 e.saving = Some(Task::spawn(ui.ctx(), async move { ops::replace_yaml(c, text).await }));
             }
+            ui.add_space(space::S - space::XS);
             if ui
-                .add_enabled(dirty && !busy, super::Button::new("Revert", p))
+                .add_enabled(
+                    dirty && !busy,
+                    super::Button::new("", p)
+                        .icon(super::Icon::Undo)
+                        .square()
+                        .name("Revert"),
+                )
+                .on_hover_text("Revert changes")
                 .clicked()
             {
                 e.text = e.original.clone();
+                e.show_diff = false;
                 e.error = None;
             }
-            if super::tool_button(ui, "Format", p)
-                .on_hover_text("Sort the top-level fields and re-indent. Documents with comments are left alone.")
+            if ui
+                .add(
+                    super::Button::new("", p)
+                        .icon(super::Icon::Lines)
+                        .square()
+                        .name("Format"),
+                )
+                .on_hover_text("Format: sort the top-level fields and re-indent. Documents with comments are left alone.")
                 .clicked()
             {
                 match util::format_yaml(&e.text) {
@@ -1252,8 +1279,14 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                     Err(err) => e.error = Some(format!("{err:#}")),
                 }
             }
-            if super::tool_button(ui, "Reload", p)
-                .on_hover_text("Discard edits and load the latest version")
+            if ui
+                .add(
+                    super::Button::new("", p)
+                        .icon(super::Icon::Reload)
+                        .square()
+                        .name("Reload"),
+                )
+                .on_hover_text("Reload: discard edits and load the latest version")
                 .clicked()
                 && let Some(o) = conn
                     .store(&e.obj.key)
@@ -1261,13 +1294,51 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
             {
                 e.text = util::to_yaml(&o, conn.resource(&e.obj.key).map(|i| i.resource).as_ref());
                 e.original = e.text.clone();
+                e.show_diff = false;
                 e.error = None;
+            }
+            let diff_btn = super::Button::new("", p)
+                .icon(super::Icon::Diff)
+                .square()
+                .name("See changes");
+            if ui
+                .add_enabled(
+                    dirty || e.show_diff,
+                    if e.show_diff { diff_btn.primary() } else { diff_btn },
+                )
+                .on_hover_text(if e.show_diff {
+                    "Hide changes"
+                } else {
+                    "See changes (diff)"
+                })
+                .clicked()
+            {
+                e.show_diff = !e.show_diff;
+            }
+            let find_btn = super::Button::new("", p)
+                .icon(super::Icon::Search)
+                .square()
+                .name("Find");
+            if ui
+                .add_enabled(
+                    !e.show_diff,
+                    if !e.show_diff && e.editor.find_open() {
+                        find_btn.primary()
+                    } else {
+                        find_btn
+                    },
+                )
+                .on_hover_text("Find (Ctrl+F)")
+                .clicked()
+            {
+                e.editor.toggle_find(ui.ctx(), &e.text);
             }
             if busy {
                 ui.add(egui::Spinner::new());
             }
         });
     });
+    ui.add_space(space::XS);
     if let Some(err) = &e.error {
         ui.colored_label(p.error, err);
     }
@@ -1283,11 +1354,294 @@ fn edit_tab(ui: &mut egui::Ui, e: &mut EditTab, conn: &Arc<Connection>, p: &Pale
                 .size(12.0),
         );
     }
+    if e.show_diff {
+        yaml_diff_view(ui, &e.original, &e.text, p);
+        return;
+    }
+    e.editor.show_find_bar(ui, &mut e.text, editable, p);
     let fill = ui.available_height();
     super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
         area.show(ui, |ui| {
             e.editor.set_min_height(fill);
             e.editor.show(ui, &mut e.text, conn, editable, p);
+        })
+    });
+}
+
+enum DiffRow {
+    Skipped(usize),
+    Pair {
+        left: Option<(usize, String)>,
+        right: Option<(usize, String)>,
+        changed: bool,
+    },
+}
+
+/// Converts unified diff lines into paired left/right rows with 1-based line numbers for each side.
+/// Consecutive removed/added runs are zipped together so modified lines sit directly across from
+/// each other.
+fn side_by_side_diff(lines: &[crate::loadtest::fixer::Line]) -> Vec<DiffRow> {
+    use crate::loadtest::fixer::Line;
+    let mut rows = Vec::new();
+    let mut left_no = 1usize;
+    let mut right_no = 1usize;
+    let mut i = 0;
+    while i < lines.len() {
+        match &lines[i] {
+            Line::Skipped(count) => {
+                rows.push(DiffRow::Skipped(*count));
+                left_no += count;
+                right_no += count;
+                i += 1;
+            }
+            Line::Same(text) => {
+                rows.push(DiffRow::Pair {
+                    left: Some((left_no, text.clone())),
+                    right: Some((right_no, text.clone())),
+                    changed: false,
+                });
+                left_no += 1;
+                right_no += 1;
+                i += 1;
+            }
+            Line::Removed(_) | Line::Added(_) => {
+                let mut removed = Vec::new();
+                while let Some(Line::Removed(text)) = lines.get(i) {
+                    removed.push((left_no, text.clone()));
+                    left_no += 1;
+                    i += 1;
+                }
+                let mut added = Vec::new();
+                while let Some(Line::Added(text)) = lines.get(i) {
+                    added.push((right_no, text.clone()));
+                    right_no += 1;
+                    i += 1;
+                }
+                let max_len = removed.len().max(added.len());
+                for idx in 0..max_len {
+                    rows.push(DiffRow::Pair {
+                        left: removed.get(idx).cloned(),
+                        right: added.get(idx).cloned(),
+                        changed: true,
+                    });
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Byte range in `a` and `b` that differs after stripping their shared prefix and suffix.
+fn inline_diff_span(a: &str, b: &str) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let prefix = a
+        .char_indices()
+        .zip(b.chars())
+        .take_while(|&((_, ca), cb)| ca == cb)
+        .map(|((i, ca), _)| i + ca.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let a_rest = &a[prefix..];
+    let b_rest = &b[prefix..];
+    let suffix = a_rest
+        .chars()
+        .rev()
+        .zip(b_rest.chars().rev())
+        .take_while(|(ca, cb)| ca == cb)
+        .map(|(ca, _)| ca.len_utf8())
+        .sum::<usize>();
+    (prefix..a.len() - suffix, prefix..b.len() - suffix)
+}
+
+fn yaml_diff_view(ui: &mut egui::Ui, original: &str, current: &str, p: &Palette) {
+    use crate::loadtest::fixer::{Line, diff};
+
+    let lines = diff(original, current);
+    let added = lines.iter().filter(|l| matches!(l, Line::Added(_))).count();
+    let removed = lines.iter().filter(|l| matches!(l, Line::Removed(_))).count();
+    let rows = side_by_side_diff(&lines);
+
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(super::radius::M)
+        .inner_margin(super::margin_xy(space::S, space::XS))
+        .show(ui, |ui| {
+            let total_w = ui.available_width();
+            let half_w = (total_w - 1.0) * 0.5;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, 20.0), egui::Sense::hover());
+            let font_label = egui::FontId::proportional(super::text::S);
+            let painter = ui.painter();
+            painter.text(
+                egui::pos2(rect.left() + space::XS, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Original",
+                font_label.clone(),
+                p.muted,
+            );
+            painter.text(
+                egui::pos2(rect.left() + half_w - space::S, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format!("−{removed}"),
+                font_label.clone(),
+                p.error,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + half_w, rect.top()),
+                    egui::pos2(rect.left() + half_w, rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, p.border),
+            );
+            painter.text(
+                egui::pos2(rect.left() + half_w + space::S, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Modified",
+                font_label.clone(),
+                p.muted,
+            );
+            painter.text(
+                egui::pos2(rect.right() - space::XS, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format!("+{added}"),
+                font_label,
+                p.ok,
+            );
+        });
+    ui.add_space(space::XS);
+
+    if original == current {
+        ui.add_space(space::M);
+        ui.label(RichText::new("No changes from the original YAML.").color(p.muted));
+        return;
+    }
+
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
+    let num_w = 38.0;
+    let mark_w = 16.0;
+    let gutter_w = num_w + mark_w;
+
+    super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
+        area.show(ui, |ui| {
+            let total_w = ui.available_width();
+            let half_w = (total_w - 1.0) * 0.5;
+            for row in &rows {
+                match row {
+                    DiffRow::Skipped(count) => {
+                        let label = format!("⋯ {count} unchanged line{}", if *count == 1 { "" } else { "s" });
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0.0, p.tint(p.muted, p.bg, 0.08));
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(space::S, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            font.clone(),
+                            p.muted,
+                        );
+                    }
+                    DiffRow::Pair { left, right, changed } => {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+                        let left_rect = egui::Rect::from_min_size(rect.min, egui::vec2(half_w, row_h));
+                        let right_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + half_w + 1.0, rect.top()),
+                            egui::vec2(half_w, row_h),
+                        );
+
+                        let (left_span, right_span) = match (changed, left, right) {
+                            (true, Some((_, a)), Some((_, b))) => {
+                                let (la, rb) = inline_diff_span(a, b);
+                                (Some(la), Some(rb))
+                            }
+                            _ => (None, None),
+                        };
+
+                        let paint_cell = |cell: egui::Rect,
+                                          entry: &Option<(usize, String)>,
+                                          is_left: bool,
+                                          span: Option<std::ops::Range<usize>>| {
+                            let painter = ui.painter().with_clip_rect(cell);
+                            match entry {
+                                None => {
+                                    painter.rect_filled(cell, 0.0, p.tint(p.muted, p.bg, 0.06));
+                                }
+                                Some((line_no, text)) => {
+                                    let (bg, hi_bg, marker, marker_color, text_color) = if *changed {
+                                        if is_left {
+                                            (
+                                                p.error.gamma_multiply(0.14),
+                                                p.error.gamma_multiply(0.34),
+                                                "-",
+                                                p.error,
+                                                p.text,
+                                            )
+                                        } else {
+                                            (
+                                                p.ok.gamma_multiply(0.14),
+                                                p.ok.gamma_multiply(0.34),
+                                                "+",
+                                                p.ok,
+                                                p.text,
+                                            )
+                                        }
+                                    } else {
+                                        (
+                                            egui::Color32::TRANSPARENT,
+                                            egui::Color32::TRANSPARENT,
+                                            " ",
+                                            p.muted,
+                                            p.muted,
+                                        )
+                                    };
+                                    if bg != egui::Color32::TRANSPARENT {
+                                        painter.rect_filled(cell, 0.0, bg);
+                                    }
+                                    painter.text(
+                                        egui::pos2(cell.left() + num_w - 6.0, cell.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        line_no.to_string(),
+                                        font.clone(),
+                                        if *changed { marker_color } else { p.muted },
+                                    );
+                                    painter.text(
+                                        egui::pos2(cell.left() + num_w + mark_w * 0.5, cell.center().y),
+                                        egui::Align2::CENTER_CENTER,
+                                        marker,
+                                        font.clone(),
+                                        marker_color,
+                                    );
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let base = egui::TextFormat::simple(font.clone(), text_color);
+                                    if let Some(r) = span.filter(|r| !r.is_empty()) {
+                                        job.append(&text[..r.start], 0.0, base.clone());
+                                        let mut hi = base.clone();
+                                        hi.background = hi_bg;
+                                        job.append(&text[r.start..r.end], 0.0, hi);
+                                        job.append(&text[r.end..], 0.0, base);
+                                    } else {
+                                        job.append(text, 0.0, base);
+                                    }
+                                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                    painter.galley(
+                                        egui::pos2(cell.left() + gutter_w, cell.center().y - galley.size().y * 0.5),
+                                        galley,
+                                        text_color,
+                                    );
+                                }
+                            }
+                        };
+
+                        paint_cell(left_rect, left, true, left_span);
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rect.left() + half_w, rect.top()),
+                                egui::pos2(rect.left() + half_w, rect.bottom()),
+                            ],
+                            egui::Stroke::new(1.0, p.border),
+                        );
+                        paint_cell(right_rect, right, false, right_span);
+                    }
+                }
+            }
         })
     });
 }
@@ -1304,21 +1658,18 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
         });
         ui.label(RichText::new(format!("Default namespace: {}", c.namespace)).color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = space::XS;
             let busy = c.creating.is_some();
-            if super::tool_button(ui, "Format", p)
-                .on_hover_text("Sort the top-level fields and re-indent. Documents with comments are left alone.")
-                .clicked()
-            {
-                match util::format_yaml(&c.text) {
-                    Ok(formatted) => {
-                        c.text = formatted;
-                        c.error = None;
-                    }
-                    Err(err) => c.error = Some(format!("{err:#}")),
-                }
-            }
             if ui
-                .add_enabled(!busy, super::Button::new("Create", p).primary())
+                .add_enabled(
+                    !busy,
+                    super::Button::new("", p)
+                        .icon(super::Icon::Plus)
+                        .square()
+                        .primary()
+                        .name("Create"),
+                )
+                .on_hover_text("Create")
                 .clicked()
             {
                 if let Ok(formatted) = util::format_yaml(&c.text) {
@@ -1331,11 +1682,42 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
                     async move { ops::create_yaml(conn, text, ns).await },
                 ));
             }
+            ui.add_space(space::S - space::XS);
+            if ui
+                .add(
+                    super::Button::new("", p)
+                        .icon(super::Icon::Lines)
+                        .square()
+                        .name("Format"),
+                )
+                .on_hover_text("Format: sort the top-level fields and re-indent. Documents with comments are left alone.")
+                .clicked()
+            {
+                match util::format_yaml(&c.text) {
+                    Ok(formatted) => {
+                        c.text = formatted;
+                        c.error = None;
+                    }
+                    Err(err) => c.error = Some(format!("{err:#}")),
+                }
+            }
+            let find_btn = super::Button::new("", p)
+                .icon(super::Icon::Search)
+                .square()
+                .name("Find");
+            if ui
+                .add(if c.editor.find_open() { find_btn.primary() } else { find_btn })
+                .on_hover_text("Find (Ctrl+F)")
+                .clicked()
+            {
+                c.editor.toggle_find(ui.ctx(), &c.text);
+            }
             if busy {
                 ui.add(egui::Spinner::new());
             }
         });
     });
+    ui.add_space(space::XS);
     if let Some(err) = &c.error {
         ui.colored_label(p.error, err);
     }
@@ -1344,6 +1726,7 @@ fn create_tab(ui: &mut egui::Ui, c: &mut CreateTab, conn: &Arc<Connection>, p: &
     }
     // Read-only while the object is being created.
     let editable = c.creating.is_none();
+    c.editor.show_find_bar(ui, &mut c.text, editable, p);
     let fill = ui.available_height();
     super::scroll_within(ui, space::M, egui::ScrollArea::vertical(), |area, ui| {
         area.show(ui, |ui| {
