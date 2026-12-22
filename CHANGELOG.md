@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.0.1-beta.10 — 2026-12-22
+
+Updating from 0.0.1-beta.9 or earlier still takes one manual install. From this version on, Kaleido updates itself.
+
+### Added
+- Kaleido installs a newer release by itself on macOS, Linux and Windows, without opening an installer; the new version runs from the next start. An install owned by root still asks for a password, and a Windows MSI install or another read-only one still only downloads the update.
+- Preferences > About: "Install updates automatically", on by default.
+- Logs: Ctrl/Cmd+F searches right away in both Filter and Search modes, starting from the highlighted text if there is one.
+
+### Changed
+- Terminals and log tabs that aren't on screen no longer redraw the window, and Kaleido wakes less often while hidden in the tray.
+
+### Fixed
+- A chat tool summary in Thai, or typing Thai or emoji in the YAML editor with Find open, no longer crashes the app.
+- A log line with no end no longer grows without limit; lines are cut at 1 MiB.
+- Logs with Wrap and Follow both on no longer scroll past the end into blank space, and a highlight stays on its line when new lines arrive.
+
+### Security
+- Releases are signed, and Kaleido installs one by itself only when the signature of its version and files checks out.
+- A new version has to pass a self-check before it replaces the running one. If it then fails to start twice, the third start puts the previous version back and doesn't install that release again unasked.
+
 ## 0.0.1-beta.9 — 2026-12-21
 
 ### Added
