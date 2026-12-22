@@ -1279,6 +1279,10 @@ fn highlighted_with_matches(
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
+    // The layouter also runs on text typed since the matches were found. When a range no longer
+    // falls on characters, nothing is highlighted until the next frame has searched again.
+    let fits = matches.iter().all(|&(start, end)| text.get(start..end).is_some());
+    let matches = if fits { matches } else { &[] };
     let match_bg = p.warning.gamma_multiply(0.24);
     let active_bg = p.warning.gamma_multiply(0.55);
     let mut mi = 0;
@@ -1392,6 +1396,17 @@ fn paint_lines(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, caret: O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_left_from_before_an_edit_are_skipped_not_sliced() {
+        egui::__run_test_ui(|ui| {
+            let p = &crate::theme::THEMES[0].palette;
+            // Found at 1..3 in "a: b"; the text is now Thai, where 1 and 3 split characters.
+            for matches in [[(1, 3)], [(0, 1)], [(3, 4)], [(0, 400)]] {
+                highlighted_with_matches(ui, "ไทย: ค่า", 400.0, p, &matches, Some(0));
+            }
+        });
+    }
 
     /// The caret at the end of `text`.
     fn end(text: &str) -> usize {

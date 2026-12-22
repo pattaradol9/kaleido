@@ -71,6 +71,7 @@ pub fn show(ui: &mut egui::Ui, session: &TermSession, view: &mut TermView, palet
         );
     }
 
+    session.look();
     let mut parser = session.parser.lock().unwrap();
     parser.screen_mut().set_scrollback(view.scrollback);
     // vt100 clamps the offset to the history it has; read it back so scrolling stops at the top.

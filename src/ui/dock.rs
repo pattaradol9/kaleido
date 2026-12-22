@@ -787,6 +787,7 @@ fn logs_tab(
     ui.add_space(space::XS);
     ui.separator();
     ui.add_space(space::XS);
+    l.stream.look();
     let (error, finished) = {
         let buffer = l.stream.buffer.lock().unwrap();
         (buffer.error.clone(), buffer.finished)

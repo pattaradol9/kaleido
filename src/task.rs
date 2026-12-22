@@ -1,10 +1,33 @@
 //! One-shot background work whose result the UI polls each frame.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use futures::FutureExt;
+
+/// Whether a live source (a terminal, a log) was drawn since it last asked for a frame. One that
+/// nothing on screen shows, such as a background tab, goes on filling without redrawing the window.
+pub struct Looked(AtomicBool);
+
+impl Default for Looked {
+    fn default() -> Self {
+        Self(AtomicBool::new(true))
+    }
+}
+
+impl Looked {
+    /// Called by the drawing code before it reads the source.
+    pub fn look(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Called by the source after it changed: whether to ask for a frame.
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
+    }
+}
 
 /// The eventual result of a future spawned on the tokio runtime.
 pub struct Task<T> {
