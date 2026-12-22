@@ -24,6 +24,7 @@ pub mod palette;
 pub mod prefs;
 pub mod probes;
 pub mod security;
+mod selection;
 pub mod service_map;
 pub mod terminal;
 pub mod titlebar;
