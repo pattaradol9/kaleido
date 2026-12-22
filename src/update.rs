@@ -1044,6 +1044,7 @@ mod install_tests {
     /// Runs the root step's script exactly as pkexec would, minus the password dialog.
     fn run_root_install(staged: &Path, exe: &Path, sha256: &str) -> std::process::ExitStatus {
         std::process::Command::new("sh")
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .arg("-c")
             .arg(ROOT_INSTALL)
             .arg("kaleido-update")
