@@ -5251,8 +5251,8 @@ fn row_summary(message: &ChatMessage, call: &ToolCall, todos: &[Todo]) -> String
 fn leads_with_category(summary: &str, call: &ToolCall) -> bool {
     let category = tool_category(&call.name);
     let rest = summary.trim_start();
-    rest.len() > category.len()
-        && rest[..category.len()].eq_ignore_ascii_case(category)
+    rest.get(..category.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(category))
         && rest[category.len()..].starts_with(char::is_whitespace)
 }
 
@@ -5784,6 +5784,20 @@ fn tooltip_body(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_summary_in_another_script_never_splits_a_character() {
+        let call = ToolCall {
+            id: "1".into(),
+            name: "list_resources".into(),
+            arguments: serde_json::Value::Null,
+        };
+        // "List" is four bytes; both of these put the fourth inside a character.
+        for summary in ["รายการ pod ทั้งหมด", "ab€ cd"] {
+            assert!(!leads_with_category(summary, &call));
+        }
+        assert!(leads_with_category("List Pod objects", &call));
+    }
     use crate::ai::AttachedImage;
 
     fn attachment(data: &str) -> AttachedImage {

@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::k8s::conn::Connection;
+use crate::task::Looked;
 
 const INITIAL_ROWS: NonZeroU16 = NonZeroU16::new(24).unwrap();
 const INITIAL_COLS: NonZeroU16 = NonZeroU16::new(100).unwrap();
@@ -48,6 +49,7 @@ pub struct TermSession {
     resizer: Mutex<Resizer>,
     /// Set once the process ends, with a short reason.
     pub exited: Arc<Mutex<Option<String>>>,
+    looked: Arc<Looked>,
     size: Mutex<(u16, u16)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Hangs up a local shell. Dropping our end of the PTY isn't enough to do that: the reader
@@ -104,6 +106,11 @@ impl TermSession {
         }
     }
 
+    /// Call before drawing the screen, so that new output redraws the window.
+    pub fn look(&self) {
+        self.looked.look();
+    }
+
     /// Starts a local shell with `KUBECONFIG` pointing at the cluster, like Lens' terminal tab.
     pub fn local(shell: &str, envs: &[(String, String)], ctx: egui::Context) -> Result<Self> {
         let (rows, cols) = (INITIAL_ROWS.get(), INITIAL_COLS.get());
@@ -137,6 +144,8 @@ impl TermSession {
 
         let out = parser.clone();
         let repaint = ctx.clone();
+        let looked = Arc::new(Looked::default());
+        let seen = looked.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = reader.read(&mut buf) {
@@ -144,7 +153,9 @@ impl TermSession {
                     break;
                 }
                 feed(&out, &buf[..n]);
-                repaint.request_repaint();
+                if seen.take() {
+                    repaint.request_repaint();
+                }
             }
         });
         std::thread::spawn(move || {
@@ -169,6 +180,7 @@ impl TermSession {
             input: tx,
             resizer: Mutex::new(Resizer::Pty(pty.master)),
             exited,
+            looked,
             size: Mutex::new((rows, cols)),
             tasks: Vec::new(),
             killer: Some(killer),
@@ -259,6 +271,8 @@ impl TermSession {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         let out = parser.clone();
+        let looked = Arc::new(Looked::default());
+        let seen = looked.clone();
         let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 8192];
             while let Ok(n) = stdout.read(&mut buf).await {
@@ -266,7 +280,9 @@ impl TermSession {
                     break;
                 }
                 feed(&out, &buf[..n]);
-                ctx.request_repaint();
+                if seen.take() {
+                    ctx.request_repaint();
+                }
             }
         });
         let writer = tokio::spawn(async move {
@@ -282,6 +298,7 @@ impl TermSession {
             input: tx,
             resizer: Mutex::new(resizer),
             exited: Arc::new(Mutex::new(None)),
+            looked,
             size: Mutex::new((rows, cols)),
             tasks,
             // Aborting the tasks closes the exec websocket, which ends the remote shell.
@@ -309,6 +326,31 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn output_nobody_draws_asks_for_no_more_frames() {
+        let ctx = egui::Context::default();
+        let session = TermSession::local("/bin/sh", &[], ctx.clone()).unwrap();
+        let shows = |text: &str| session.parser.lock().unwrap().screen().contents().contains(text);
+        // Lets the output finish arriving, then draws until egui has nothing left to repaint.
+        let settle = || {
+            std::thread::sleep(Duration::from_millis(300));
+            for _ in 0..3 {
+                ctx.begin_pass(egui::RawInput::default());
+                ctx.end_pass().textures_delta.clear();
+            }
+        };
+        session.write(b"echo one-$((1+1))\n");
+        wait_for("the first output", || shows("one-2"));
+        settle();
+        session.write(b"echo two-$((1+1))\n");
+        wait_for("more output", || shows("two-2"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ctx.has_requested_repaint(), "nothing drew the screen since");
+        session.look();
+        session.write(b"echo three-$((1+1))\n");
+        wait_for("a frame for output after a draw", || ctx.has_requested_repaint());
     }
 
     #[test]

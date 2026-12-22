@@ -852,9 +852,10 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_window(ctx);
         }
-        // A hidden window gets no frames of its own, so wake up now and then to read the tray.
+        // A hidden window gets no frames of its own. Tray events wake it (see `wake_on_events`);
+        // this is only the safety net for one that did not.
         if self.hidden {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.menu_pending.extend(menu_actions);
     }

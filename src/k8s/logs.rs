@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use eframe::egui;
-use futures::{AsyncBufRead, AsyncBufReadExt, Stream, StreamExt, stream::FuturesUnordered};
+use futures::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, Stream, StreamExt, stream::FuturesUnordered};
 use k8s_openapi::api::apps::v1::ReplicaSet;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::conn::Connection;
+use crate::task::Looked;
 
 /// Lines kept in memory per log tab.
 const MAX_LINES: usize = 50_000;
@@ -73,6 +74,7 @@ pub struct LogLine {
 
 pub struct LogStream {
     pub buffer: Arc<Mutex<LogBuffer>>,
+    looked: Arc<Looked>,
     task: JoinHandle<()>,
 }
 
@@ -87,8 +89,10 @@ impl LogStream {
         let buffer = Arc::new(Mutex::new(LogBuffer::default()));
         let out = buffer.clone();
         let client = conn.client.clone();
+        let looked = Arc::new(Looked::default());
+        let seen = looked.clone();
         let task = tokio::spawn(async move {
-            let result = read_logs(client, &query, &out, &ctx).await;
+            let result = read_logs(client, &query, &out, &seen, &ctx).await;
             let mut buf = out.lock().unwrap();
             buf.finished = true;
             if let Err(err) = result {
@@ -97,7 +101,12 @@ impl LogStream {
             buf.revision += 1;
             ctx.request_repaint();
         });
-        Self { buffer, task }
+        Self { buffer, looked, task }
+    }
+
+    /// Call before drawing the lines, so that new ones redraw the window.
+    pub fn look(&self) {
+        self.looked.look();
     }
 }
 
@@ -105,8 +114,14 @@ async fn read_logs(
     client: Client,
     query: &LogQuery,
     out: &Mutex<LogBuffer>,
+    looked: &Looked,
     ctx: &egui::Context,
 ) -> anyhow::Result<()> {
+    let repaint = || {
+        if looked.take() {
+            ctx.request_repaint_after(REPAINT_DELAY);
+        }
+    };
     let api: Api<Pod> = Api::namespaced(client.clone(), &query.namespace);
     let mut params = LogParams {
         follow: query.follow && !query.previous,
@@ -119,10 +134,7 @@ async fn read_logs(
         LogTarget::Pod { name, container } => {
             params.container = Some(container.clone()).filter(|c| !c.is_empty());
             let stream = api.log_stream(name, &params).await?;
-            pump(lossy_lines(Box::pin(stream)), out, None, || {
-                ctx.request_repaint_after(REPAINT_DELAY)
-            })
-            .await
+            pump(lossy_lines(Box::pin(stream)), out, None, repaint).await
         }
         LogTarget::Deployment { uid, .. } => {
             let sources = deployment_sources(client, &api, &query.namespace, uid).await?;
@@ -142,7 +154,7 @@ async fn read_logs(
                 .map(|(pod, container)| {
                     let mut params = params.clone();
                     params.container = Some(container.clone());
-                    let (api, requests) = (&api, &requests);
+                    let (api, requests, repaint) = (&api, &requests, &repaint);
                     async move {
                         let pod: Arc<str> = pod.into();
                         let source = format!("[{pod}/{container}]");
@@ -154,7 +166,7 @@ async fn read_logs(
                             drop(permit);
                             let lines =
                                 lossy_lines(Box::pin(stream)).map(|line| line.map(|line| format!("{source} {line}")));
-                            pump(lines, out, Some(&pod), || ctx.request_repaint_after(REPAINT_DELAY)).await
+                            pump(lines, out, Some(&pod), repaint).await
                         }
                         .await;
                         if let Err(err) = result {
@@ -289,6 +301,10 @@ async fn pump(
     }
 }
 
+/// The most one line holds. A longer one, or output that never ends its line, arrives as several,
+/// so that [`MAX_BYTES`] still bounds what a container can make Kaleido keep.
+const MAX_LINE_BYTES: u64 = 1024 * 1024;
+
 /// The lines of `reader` without their `\n` or `\r\n`. Containers can log any bytes, as
 /// `kubectl logs` shows: bytes that aren't UTF-8 become U+FFFD instead of ending the stream, which
 /// is what `AsyncBufReadExt::lines` does with them.
@@ -297,7 +313,9 @@ fn lossy_lines<R: AsyncBufRead + Unpin>(reader: R) -> impl Stream<Item = std::io
         (reader, Vec::new()),
         |(mut reader, mut line)| async move {
             line.clear();
-            match reader.read_until(b'\n', &mut line).await {
+            // One very long line must not leave its buffer behind.
+            line.shrink_to(64 * 1024);
+            match (&mut reader).take(MAX_LINE_BYTES).read_until(b'\n', &mut line).await {
                 Ok(0) => None,
                 Ok(_) => {
                     if line.ends_with(b"\n") {
@@ -317,6 +335,16 @@ fn lossy_lines<R: AsyncBufRead + Unpin>(reader: R) -> impl Stream<Item = std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_line_that_never_ends_arrives_in_pieces() {
+        let long = vec![b'x'; MAX_LINE_BYTES as usize * 2 + 10];
+        let lines: Vec<_> = lossy_lines(futures::io::Cursor::new(long))
+            .map(|line| line.unwrap().len())
+            .collect()
+            .await;
+        assert_eq!(lines, [MAX_LINE_BYTES as usize, MAX_LINE_BYTES as usize, 10]);
+    }
 
     #[tokio::test]
     async fn deployment_logs_cover_both_rollout_replicasets_and_keep_other_streams_on_error() {
@@ -397,8 +425,9 @@ mod tests {
         };
         let out = Mutex::new(LogBuffer::default());
         let ctx = egui::Context::default();
+        let looked = Looked::default();
         let (result, served) = timeout(Duration::from_secs(5), async {
-            tokio::join!(read_logs(client, &query, &out, &ctx), server)
+            tokio::join!(read_logs(client, &query, &out, &looked, &ctx), server)
         })
         .await
         .expect("all owned containers should be requested");
