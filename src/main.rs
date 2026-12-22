@@ -51,6 +51,13 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
 }
 
 fn main() -> Result<()> {
+    // An update asks the new program this before putting it in place, so it comes before anything
+    // that could take long or fail.
+    if std::env::args().nth(1).as_deref() == Some("--self-check") {
+        println!("{}", kaleido::update::self_check_line());
+        return Ok(());
+    }
+
     // Before the runtime starts any thread: Finder- and desktop-launched apps lack the shell's PATH.
     shell_env::import_login_path();
 
@@ -78,6 +85,9 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     disable_transparent_huge_pages();
 
+    if kaleido::update::guard_start() {
+        return Ok(());
+    }
     kaleido::update::remove_leftovers();
 
     // Published builds and MCP subprocesses never participate in desktop instance replacement.
@@ -133,6 +143,7 @@ fn main() -> Result<()> {
         "kaleido",
         options,
         Box::new(move |cc| {
+            kaleido::update::confirm_start_later();
             if let Some(request) = &replacement_request {
                 let wake = cc.egui_ctx.clone();
                 kaleido::dev_instance::wake_on_request(request, move || wake.request_repaint());
@@ -161,5 +172,7 @@ fn main() -> Result<()> {
             Ok(Box::new(app))
         }),
     )
-    .map_err(|err| anyhow::anyhow!("{err}"))
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    kaleido::update::confirm_start();
+    Ok(())
 }

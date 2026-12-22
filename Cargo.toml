@@ -53,6 +53,8 @@ vt100 = "0.18"
 semver = "1.0.28"
 hex = "0.4"
 sha2 = "0.11"
+# Checks the signature of an update; rustls already builds it.
+aws-lc-rs = "1"
 tar = "0.4"
 regex = "1"
 tree-sitter = "0.27"

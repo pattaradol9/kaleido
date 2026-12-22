@@ -103,7 +103,9 @@ jobs:
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: [self-hosted, Linux, X64, kaleido]
+    # Holds the update signing key, so on a fresh runner of GitHub's: the self-hosted one also runs
+    # the code of pull requests.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -122,6 +124,12 @@ jobs:
             on
             END { exit !found }
           ' CHANGELOG.md > "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $version"; exit 1; }
+      # Kaleido installs a release by itself only when this signature of its files checks out.
+      - name: Sign the update manifest
+        env:
+          KALEIDO_UPDATE_KEY: ${{ secrets.KALEIDO_UPDATE_KEY }}
+          VERSION: ${{ github.ref_name }}
+        run: bash scripts/sign-update.sh "${VERSION#v}" dist
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

@@ -53,20 +53,24 @@ fn c_path(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes()).context("the path holds a NUL byte")
 }
 
-/// Puts the Kaleido on the disk image `dmg` where `bundle` is. `dmg` must already be verified.
-/// On any failure `bundle` is left as it was.
-pub fn install(dmg: &Path, bundle: &Path) -> Result<()> {
+/// Puts the Kaleido on the disk image `dmg` where `bundle` is, once `check` accepts its program,
+/// and hands the replaced bundle to `keep`. `dmg` must already be verified. On any failure `bundle`
+/// is left as it was.
+pub fn install(dmg: &Path, bundle: &Path, check: super::Check, keep: impl FnOnce(&Path)) -> Result<()> {
     let folder = bundle.parent().context("Kaleido.app has no folder")?;
     // Beside the installed bundle, so the swap stays on one volume.
     let staging = folder.join(format!(".kaleido-update-{}", rand::random::<u64>()));
     std::fs::create_dir(&staging).with_context(|| format!("couldn't write in {}", folder.display()))?;
-    let result = stage_and_swap(dmg, &staging, bundle);
+    let result = stage_and_swap(dmg, &staging, bundle, check);
     // After a swap this holds the old version.
+    if result.is_ok() {
+        keep(&staging.join("Kaleido.app"));
+    }
     let _ = std::fs::remove_dir_all(&staging);
     result
 }
 
-fn stage_and_swap(dmg: &Path, staging: &Path, bundle: &Path) -> Result<()> {
+fn stage_and_swap(dmg: &Path, staging: &Path, bundle: &Path, check: super::Check) -> Result<()> {
     let staged = staging.join("Kaleido.app");
     let mount = std::env::temp_dir().join(format!("kaleido-update-{}", rand::random::<u64>()));
     std::fs::create_dir(&mount).context("couldn't prepare to open the disk image")?;
@@ -93,10 +97,9 @@ fn stage_and_swap(dmg: &Path, staging: &Path, bundle: &Path) -> Result<()> {
     // Only an empty folder goes: never the contents of an image that failed to detach.
     let _ = std::fs::remove_dir(&mount);
     copied?;
-    anyhow::ensure!(
-        staged.join("Contents/MacOS/kaleido").is_file(),
-        "the disk image has no Kaleido in it"
-    );
+    let program = staged.join("Contents/MacOS/kaleido");
+    anyhow::ensure!(program.is_file(), "the disk image has no Kaleido in it");
+    check(&program)?;
     swap(&staged, bundle)
 }
 
@@ -190,14 +193,34 @@ mod tests {
         let dmg = dir.path().join("Kaleido.dmg");
         disk_image(&dir.path().join("image"), &dmg);
 
-        install(&dmg, &installed).unwrap();
+        let mut kept = None;
+        install(&dmg, &installed, &|_| Ok(()), |old| {
+            kept = Some(std::fs::read_to_string(old.join("Contents/MacOS/kaleido")).unwrap());
+        })
+        .unwrap();
 
         assert_eq!(program(&installed), "new");
+        assert_eq!(kept.as_deref(), Some("old"));
         let left: Vec<_> = std::fs::read_dir(dir.path().join("Applications"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, ["Kaleido.app"]);
+    }
+
+    #[test]
+    fn a_new_program_that_fails_its_check_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        bundle(&dir.path().join("image"), "broken");
+        let installed = bundle(&dir.path().join("Applications"), "old");
+        let dmg = dir.path().join("Kaleido.dmg");
+        disk_image(&dir.path().join("image"), &dmg);
+
+        let refuse = |_: &Path| anyhow::bail!("doesn't start");
+        assert!(install(&dmg, &installed, &refuse, |_| panic!("nothing was replaced")).is_err());
+
+        assert_eq!(program(&installed), "old");
+        assert_eq!(std::fs::read_dir(dir.path().join("Applications")).unwrap().count(), 1);
     }
 
     #[test]
@@ -209,7 +232,7 @@ mod tests {
         let dmg = dir.path().join("Kaleido.dmg");
         disk_image(&dir.path().join("image"), &dmg);
 
-        assert!(install(&dmg, &installed).is_err());
+        assert!(install(&dmg, &installed, &|_| Ok(()), |_| panic!("nothing was replaced")).is_err());
 
         assert_eq!(program(&installed), "old");
         assert_eq!(std::fs::read_dir(dir.path().join("Applications")).unwrap().count(), 1);
