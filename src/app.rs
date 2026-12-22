@@ -1921,7 +1921,7 @@ impl App {
         // of an update once About or Preferences had been opened.
         self.update.poll();
         // Only the first time: after a failure the user is offered the button instead.
-        if !self.update_attempted {
+        if !self.update_attempted && self.settings.auto_update {
             self.update_attempted = self.update.install_unattended(ctx);
         }
 
