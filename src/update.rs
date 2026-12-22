@@ -1,8 +1,11 @@
-//! Checks the project's GitHub releases for a newer version, downloads its archive for this
-//! platform, and on Linux installs it over the running binary after checking GitHub's checksum.
-//! Elsewhere the archive is saved to the Downloads folder and shown in the file manager.
+//! Checks the project's GitHub releases for a newer version, downloads the file for this copy,
+//! checks GitHub's checksum and swaps it in: the app bundle on macOS (see [`mac`]), the AppImage
+//! or the program itself on Linux and Windows. No installer runs. A published build does this on
+//! its own wherever it takes no password; where it can't be done at all, the file is saved to the
+//! Downloads folder and shown in the file manager.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -11,6 +14,9 @@ use semver::Version;
 use serde::Deserialize;
 
 use crate::task::Task;
+
+#[cfg(target_os = "macos")]
+mod mac;
 
 /// The GitHub repository whose releases are checked.
 pub const REPO: &str = "pattaradol9/kaleido";
@@ -106,16 +112,123 @@ pub enum State {
     Downloading(Release, Task<PathBuf>),
     Downloaded(PathBuf),
     Installing(Release, Task<PathBuf>),
-    /// The new binary is in place at this path; it runs after a restart.
+    /// The new version is in place at this path; it runs after a restart.
     Installed(Release, PathBuf),
     Failed(String),
 }
 
-/// Whether this copy can install `asset` itself, rather than only download it: Linux, a checksum to
-/// check against, and not an AppImage. A copy in a folder it can't write to is refused when the
-/// install starts, with the reason.
+/// The program this process started from. First asked at startup: on Linux the system's answer
+/// becomes "<path> (deleted)" once an update has replaced the file.
+pub fn own_exe() -> Option<&'static Path> {
+    static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().ok()).as_deref()
+}
+
+/// The AppImage this copy runs from.
+pub fn appimage() -> Option<&'static Path> {
+    static IMAGE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            if !cfg!(target_os = "linux") {
+                return None;
+            }
+            let var = |name| std::env::var_os(name).map(PathBuf::from);
+            own_appimage(var("APPIMAGE"), var("APPDIR"), own_exe()?)
+        })
+        .as_deref()
+}
+
+/// Child processes inherit `APPIMAGE`, so a Kaleido started from another program's AppImage sees
+/// that one. It is only ours when this program runs from the image's mount, `APPDIR`.
+fn own_appimage(image: Option<PathBuf>, mount: Option<PathBuf>, exe: &Path) -> Option<PathBuf> {
+    let mount = mount.filter(|mount| !mount.as_os_str().is_empty())?;
+    image.filter(|image| exe.starts_with(&mount) && image.is_file())
+}
+
+/// What an update has to replace.
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)] // Each platform builds only some of these.
+enum Install {
+    /// The macOS app bundle.
+    Bundle(PathBuf),
+    AppImage(PathBuf),
+    /// The program itself. Not writable means root owns it, as a Linux package leaves it.
+    Binary {
+        exe: PathBuf,
+        writable: bool,
+    },
+    /// Nothing Kaleido can replace.
+    Manual,
+}
+
+impl Install {
+    /// Whether the release file `name` is what goes here.
+    fn takes(&self, name: &str) -> bool {
+        match self {
+            Install::Bundle(_) => name.ends_with(".dmg"),
+            Install::AppImage(_) => name.ends_with(".AppImage"),
+            Install::Binary { .. } => name.ends_with(if cfg!(windows) { ".zip" } else { ".tar.gz" }),
+            Install::Manual => false,
+        }
+    }
+
+    /// Whether replacing it asks nothing of anyone.
+    fn silent(&self) -> bool {
+        !matches!(self, Install::Manual | Install::Binary { writable: false, .. })
+    }
+}
+
+fn install_method() -> &'static Install {
+    static METHOD: OnceLock<Install> = OnceLock::new();
+    METHOD.get_or_init(detect_install)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_install() -> Install {
+    mac::installed_bundle().map_or(Install::Manual, |bundle| Install::Bundle(bundle.to_path_buf()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_install() -> Install {
+    let in_writable_folder = |path: &Path| path.parent().is_some_and(is_writable);
+    if let Some(image) = appimage() {
+        return if in_writable_folder(image) {
+            Install::AppImage(image.to_path_buf())
+        } else {
+            Install::Manual
+        };
+    }
+    let Some(exe) = own_exe() else { return Install::Manual };
+    let writable = in_writable_folder(exe);
+    // Linux can ask for the password through pkexec; Windows has nothing of the kind here.
+    if !cfg!(target_os = "linux") && !(cfg!(windows) && writable) {
+        return Install::Manual;
+    }
+    Install::Binary {
+        exe: exe.to_path_buf(),
+        writable,
+    }
+}
+
+/// Whether this copy can install `asset` itself, rather than only download it. It needs a checksum
+/// to check against, and something here the file can replace.
 pub fn can_install(asset: &Asset) -> bool {
-    cfg!(target_os = "linux") && asset.digest.is_some() && std::env::var_os("APPIMAGE").is_none()
+    asset.digest.is_some() && install_method().takes(&asset.name)
+}
+
+/// Whether `asset` is installed as soon as it is found: nothing has to be asked, and this is a
+/// published build. A development build is never replaced on its own.
+pub fn installs_unattended(asset: &Asset) -> bool {
+    option_env!("KALEIDO_BUILD_ID").is_none() && install_method().silent() && can_install(asset)
+}
+
+/// Starts the installed version at `path`. The caller quits afterwards.
+pub fn relaunch(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if path.extension().is_some_and(|ext| ext == "app") {
+        return mac::open_after_exit(path);
+    }
+    std::process::Command::new(path).spawn().map(drop)
 }
 
 /// The version this build was compiled from.
@@ -142,8 +255,8 @@ impl State {
         )
     }
 
-    /// Starts downloading `asset`, checking it against GitHub's checksum, and replacing the binary
-    /// this copy runs from with it.
+    /// Starts downloading `asset`, checking it against GitHub's checksum, and replacing this copy
+    /// with it.
     pub fn install(ctx: &egui::Context, release: Release, asset: Asset) -> State {
         State::Installing(
             release,
@@ -151,6 +264,25 @@ impl State {
                 tokio::task::spawn_blocking(move || install_now(&asset)).await?
             }),
         )
+    }
+
+    /// Whether a release is being fetched or put in place, or waits for a restart.
+    pub fn is_installing(&self) -> bool {
+        matches!(
+            self,
+            State::Downloading(..) | State::Installing(..) | State::Installed(..)
+        )
+    }
+
+    /// Starts the install of a release that was found and needs nothing from the user. Returns
+    /// whether it did.
+    pub fn install_unattended(&mut self, ctx: &egui::Context) -> bool {
+        let State::Available(release) = self else { return false };
+        let Some(asset) = release.archive.clone().filter(installs_unattended) else {
+            return false;
+        };
+        *self = State::install(ctx, release.clone(), asset);
+        true
     }
 
     /// Moves a finished check or download on to its next state. Call it once per frame.
@@ -196,10 +328,10 @@ fn fetch_latest() -> Result<Release> {
 
 /// Reads GitHub's `releases/latest` response.
 fn parse(text: &str) -> Result<Release> {
-    parse_for_target(text, update_target())
+    parse_for_target(text, update_target(), appimage().is_some())
 }
 
-fn parse_for_target(text: &str, target: &str) -> Result<Release> {
+fn parse_for_target(text: &str, target: &str, as_appimage: bool) -> Result<Release> {
     #[derive(Deserialize)]
     struct Json {
         tag_name: String,
@@ -235,7 +367,14 @@ fn parse_for_target(text: &str, target: &str) -> Result<Release> {
         "tar.gz"
     };
     let archive_name = format!("kaleido-{}-{target}.{extension}", json.tag_name);
-    let selected = dmg.or_else(|| json.assets.iter().position(|a| a.name == archive_name));
+    let image_name = as_appimage.then(|| {
+        let arch = target.split('-').next().unwrap_or_default();
+        format!("kaleido_{version}_{arch}.AppImage")
+    });
+    let image = image_name.and_then(|name| json.assets.iter().position(|a| a.name.eq_ignore_ascii_case(&name)));
+    let selected = dmg
+        .or(image)
+        .or_else(|| json.assets.iter().position(|a| a.name == archive_name));
     let archive = selected.map(|i| json.assets.swap_remove(i)).map(|a| Asset {
         name: a.name,
         url: a.browser_download_url,
@@ -307,43 +446,50 @@ fn fetch(asset: &Asset, dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Downloads `asset`, checks it against GitHub's checksum, and replaces the binary this copy runs
-/// from with the one inside. The old file is swapped out by a rename, so a running copy keeps going
-/// and the next start runs the new one.
-///
-/// Only Linux tarballs are installed this way, and only from a plain binary install. AppImages,
-/// package-manager installs and other platforms are told to download instead.
+/// Downloads `asset`, checks it against GitHub's checksum, and replaces this copy with what is
+/// inside. The old file is moved out of the way rather than written over, so the running copy keeps
+/// going and the next start runs the new one.
 fn install_now(asset: &Asset) -> Result<PathBuf> {
-    if !cfg!(target_os = "linux") {
-        anyhow::bail!("Installing the update is only supported on Linux for now. Download it instead.");
-    }
-    if std::env::var_os("APPIMAGE").is_some() {
-        anyhow::bail!("This copy runs from an AppImage. Download the new AppImage instead.");
-    }
     let expected = asset
         .digest
         .as_deref()
         .and_then(|d| d.strip_prefix("sha256:"))
         .context("GitHub has no checksum for this file, so Kaleido won't install it. Download it instead.")?;
-    let exe = std::env::current_exe().context("couldn't find the running Kaleido")?;
-    let dir = exe.parent().context("the running Kaleido has no folder")?.to_path_buf();
-    let cache = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("kaleido")
-        .join("update");
-    let archive = fetch(asset, &cache)?;
-    let result = if is_writable(&dir) {
-        verify_and_replace(&archive, expected, &dir, &exe)
-    } else {
+    let method = install_method();
+    anyhow::ensure!(
+        method.takes(&asset.name),
+        "Kaleido can't replace itself here. Download the update instead."
+    );
+    let cache = update_cache_dir();
+    // `fetch` refuses a download that doesn't match the checksum.
+    let download = fetch(asset, &cache)?;
+    let result = match method {
+        #[cfg(target_os = "macos")]
+        Install::Bundle(bundle) => mac::install(&download, bundle).map(|()| bundle.clone()),
+        Install::AppImage(image) => replace_appimage(&download, expected, image),
+        Install::Binary { exe, writable: true } => replace_from_archive(&download, expected, exe),
         // A package manager put this copy in a folder only root can write: ask for the password
         // through the system's own dialog, and let root put the new binary in place.
-        install_as_root(&archive, expected, &cache, &exe)
+        Install::Binary { exe, writable: false } => install_as_root(&download, expected, &cache, exe),
+        _ => Err(anyhow::anyhow!(
+            "Kaleido can't replace itself here. Download the update instead."
+        )),
     };
-    let _ = std::fs::remove_file(&archive);
+    let _ = std::fs::remove_file(&download);
+    // Only when empty. On Windows it lies inside the installer's folder.
+    let _ = std::fs::remove_dir(&cache);
     result
 }
 
+fn update_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kaleido")
+        .join("update")
+}
+
 /// Whether this process can create files in `dir`.
+#[cfg(not(target_os = "macos"))]
 fn is_writable(dir: &Path) -> bool {
     let probe = dir.join(".kaleido-update-probe");
     match std::fs::File::create(&probe) {
@@ -403,13 +549,110 @@ mv -f "$2.new" "$2""#;
 /// The exit status `ROOT_INSTALL` uses when the copy doesn't match.
 const ROOT_MISMATCH: i32 = 3;
 
-fn verify_and_replace(archive: &Path, expected: &str, dir: &Path, exe: &Path) -> Result<PathBuf> {
-    let binary = kaleido_from_archive(&read_verified_archive(archive, expected)?, MAX_BINARY)?;
+/// Puts the program in the verified archive where `exe` is.
+fn replace_from_archive(archive: &Path, expected: &str, exe: &Path) -> Result<PathBuf> {
+    let bytes = read_verified_archive(archive, expected)?;
+    // Windows releases are zips, the others tarballs.
+    let program = if archive.extension().is_some_and(|ext| ext == "zip") {
+        kaleido_from_zip(&bytes, MAX_BINARY)?
+    } else {
+        kaleido_from_archive(&bytes, MAX_BINARY)?
+    };
+    replace_program(exe, &program)
+}
+
+/// Puts the verified AppImage where the running one is, under the same name, so launchers keep
+/// finding it.
+fn replace_appimage(download: &Path, expected: &str, image: &Path) -> Result<PathBuf> {
+    let bytes = read_verified_archive(download, expected)?;
+    anyhow::ensure!(bytes.starts_with(b"\x7fELF"), "the download isn't a Linux program");
+    replace_program(image, &bytes)
+}
+
+/// Replaces the runnable file at `path` with `program`.
+fn replace_program(path: &Path, program: &[u8]) -> Result<PathBuf> {
     // Next to the running one, so the rename stays on one filesystem.
-    let staged = dir.join(format!(".kaleido-update-{}", rand::random::<u64>()));
-    write_executable(&staged, &binary)?;
-    std::fs::rename(&staged, exe).with_context(|| format!("couldn't replace {}", exe.display()))?;
-    Ok(exe.to_path_buf())
+    let staged = beside(path, "new")?;
+    write_executable(&staged, program)?;
+    // Windows won't write over a running program, but does let it be renamed.
+    let swapped = if cfg!(windows) {
+        swap_aside(&staged, path)
+    } else {
+        std::fs::rename(&staged, path)
+    };
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    swapped.with_context(|| format!("couldn't replace {}", path.display()))?;
+    Ok(path.to_path_buf())
+}
+
+/// A new hidden file name in the folder of `path`.
+fn beside(path: &Path, kind: &str) -> Result<PathBuf> {
+    let dir = path.parent().context("the running Kaleido has no folder")?;
+    Ok(dir.join(format!(".kaleido-{kind}-{}", rand::random::<u64>())))
+}
+
+/// Moves `path` out of the way, then `staged` into its place; puts `path` back if that fails.
+fn swap_aside(staged: &Path, path: &Path) -> std::io::Result<()> {
+    let old = beside(path, "old").map_err(std::io::Error::other)?;
+    std::fs::rename(path, &old)?;
+    std::fs::rename(staged, path).inspect_err(|_| {
+        let _ = std::fs::rename(&old, path);
+    })
+}
+
+/// How old a leftover must be before it is deleted, so another copy's running update is left alone.
+const STALE: Duration = Duration::from_secs(60 * 60);
+
+/// Deletes, in the background, what an update cut short by a quit left behind, and the programs
+/// Windows couldn't delete while they still ran.
+pub fn remove_leftovers() {
+    std::thread::spawn(|| {
+        sweep(&update_cache_dir(), |_| true, STALE);
+        match install_method() {
+            Install::Bundle(bundle) => {
+                if let Some(dir) = bundle.parent() {
+                    sweep(dir, |name| numbered(name, ".kaleido-update-"), STALE);
+                }
+            }
+            Install::AppImage(path)
+            | Install::Binary {
+                exe: path,
+                writable: true,
+            } => {
+                if let Some(dir) = path.parent() {
+                    sweep(dir, |name| numbered(name, ".kaleido-new-"), STALE);
+                    sweep(dir, |name| numbered(name, ".kaleido-old-"), Duration::ZERO);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Whether `name` is `prefix` and a number, as updates name their files.
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deletes the entries of `dir` that are `ours` and at least `age` old.
+fn sweep(dir: &Path, ours: impl Fn(&str) -> bool, age: Duration) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !ours(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        // The entry itself, not what a link points to.
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|old| old >= age)) {
+            let _ = if meta.is_dir() {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                std::fs::remove_file(entry.path())
+            };
+        }
+    }
 }
 
 /// Reads the whole archive once and checks those exact bytes. Callers unpack these bytes, never
@@ -455,7 +698,27 @@ fn kaleido_from_archive(archive: &[u8], max: u64) -> Result<Vec<u8>> {
     anyhow::bail!("the download has no kaleido binary in it");
 }
 
-/// Writes `bytes` to `path` and makes the file runnable. Only Linux gets here (see `install_now`).
+/// The `kaleido.exe` inside a verified zip, checked to be a Windows program.
+fn kaleido_from_zip(archive: &[u8], max: u64) -> Result<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).context("the download isn't a zip")?;
+    let mut entry = zip
+        .by_name("kaleido.exe")
+        .context("the download has no kaleido.exe in it")?;
+    let mut program = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, max + 1), &mut program)
+        .context("couldn't unpack the new Kaleido")?;
+    anyhow::ensure!(
+        program.len() as u64 <= max,
+        "the kaleido program in the download is too large"
+    );
+    anyhow::ensure!(
+        program.starts_with(b"MZ"),
+        "the file in the download isn't a Windows program"
+    );
+    Ok(program)
+}
+
+/// Writes `bytes` to `path` and makes the file runnable.
 fn write_executable(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -577,7 +840,7 @@ mod tests {
                 ("x86_64-apple-darwin", "Kaleido_1.0.32_x64.dmg"),
             ] {
                 assert_eq!(
-                    parse_for_target(&packages(&names), target)
+                    parse_for_target(&packages(&names), target, false)
                         .unwrap()
                         .archive
                         .unwrap()
@@ -586,6 +849,22 @@ mod tests {
                 );
             }
             names.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn an_appimage_is_updated_with_an_appimage_of_its_architecture() {
+        let names = [
+            "kaleido-v1.0.32-x86_64-unknown-linux-gnu.tar.gz",
+            "kaleido_1.0.32_aarch64.AppImage",
+            "kaleido_1.0.32_x86_64.AppImage",
+        ];
+        for (target, expected) in [
+            ("x86_64-unknown-linux-gnu", "kaleido_1.0.32_x86_64.AppImage"),
+            ("aarch64-unknown-linux-gnu", "kaleido_1.0.32_aarch64.AppImage"),
+        ] {
+            let release = parse_for_target(&packages(&names), target, true).unwrap();
+            assert_eq!(release.archive.unwrap().name, expected);
         }
     }
 
@@ -614,7 +893,8 @@ mod tests {
         assert!(
             parse_for_target(
                 &packages(&["Kaleido_1.0.32_x64.dmg", "kaleido-v1.0.32-x86_64-apple-darwin.tar.gz"]),
-                "aarch64-apple-darwin"
+                "aarch64-apple-darwin",
+                false
             )
             .unwrap()
             .archive
@@ -622,7 +902,7 @@ mod tests {
         );
         let legacy = "kaleido-v1.0.32-aarch64-apple-darwin.tar.gz";
         assert_eq!(
-            parse_for_target(&packages(&[legacy]), "aarch64-apple-darwin")
+            parse_for_target(&packages(&[legacy]), "aarch64-apple-darwin", false)
                 .unwrap()
                 .archive
                 .unwrap()
@@ -649,7 +929,7 @@ mod tests {
         .zip(names)
         {
             assert_eq!(
-                parse_for_target(&packages(&names), target)
+                parse_for_target(&packages(&names), target, false)
                     .unwrap()
                     .archive
                     .unwrap()
@@ -798,7 +1078,7 @@ mod install_tests {
         std::fs::write(&exe, b"old").unwrap();
         let archive = dir.join("a.tar.gz");
         let sum = tarball(&archive, "kaleido", &elf());
-        assert_eq!(verify_and_replace(&archive, &sum, &dir, &exe).unwrap(), exe);
+        assert_eq!(replace_from_archive(&archive, &sum, &exe).unwrap(), exe);
         assert_eq!(std::fs::read(&exe).unwrap(), elf());
         #[cfg(unix)]
         {
@@ -815,7 +1095,7 @@ mod install_tests {
         std::fs::write(&exe, b"old").unwrap();
         let archive = dir.join("a.tar.gz");
         tarball(&archive, "kaleido", &elf());
-        assert!(verify_and_replace(&archive, &"0".repeat(64), &dir, &exe).is_err());
+        assert!(replace_from_archive(&archive, &"0".repeat(64), &exe).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -827,7 +1107,7 @@ mod install_tests {
         std::fs::write(&exe, b"old").unwrap();
         let archive = dir.join("a.tar.gz");
         let sum = tarball(&archive, "README", b"hello");
-        assert!(verify_and_replace(&archive, &sum, &dir, &exe).is_err());
+        assert!(replace_from_archive(&archive, &sum, &exe).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -859,9 +1139,155 @@ mod install_tests {
         std::fs::write(&exe, b"old").unwrap();
         let archive = dir.join("a.tar.gz");
         let sum = tarball(&archive, "kaleido", b"#!/bin/sh\necho hi\n");
-        assert!(verify_and_replace(&archive, &sum, &dir, &exe).is_err());
+        assert!(replace_from_archive(&archive, &sum, &exe).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         assert!(!dir.join(".kaleido-update").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn zip_of(path: &Path, member: &str, body: &[u8]) -> String {
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        writer
+            .start_file(member, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut writer, body).unwrap();
+        writer.finish().unwrap();
+        hex::encode(Sha256::digest(std::fs::read(path).unwrap()))
+    }
+
+    #[test]
+    fn a_checked_zip_replaces_the_program() {
+        let dir = scratch("zip");
+        let exe = dir.join("kaleido.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        let archive = dir.join("a.zip");
+        let sum = zip_of(&archive, "kaleido.exe", b"MZ-new");
+        replace_from_archive(&archive, &sum, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        let sum = zip_of(&archive, "kaleido.exe", b"not a program");
+        assert!(replace_from_archive(&archive, &sum, &exe).is_err());
+        let sum = zip_of(&archive, "README", b"MZ");
+        assert!(replace_from_archive(&archive, &sum, &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_moved_aside_is_deleted_later_and_put_back_when_the_swap_fails() {
+        let dir = scratch("aside");
+        let exe = dir.join("kaleido.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        assert!(swap_aside(&dir.join("missing"), &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        let staged = dir.join("staged");
+        std::fs::write(&staged, b"new").unwrap();
+        swap_aside(&staged, &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        sweep(&dir, |name| numbered(name, ".kaleido-old-"), Duration::ZERO);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_old_leftovers_of_an_update_are_swept() {
+        let dir = scratch("sweep");
+        std::fs::create_dir(dir.join(".kaleido-update-7")).unwrap();
+        std::fs::write(dir.join(".kaleido-update-7/old"), b"x").unwrap();
+        std::fs::write(dir.join(".kaleido-update-notes"), b"someone's own").unwrap();
+        std::fs::write(dir.join("kaleido"), b"program").unwrap();
+        let ours = |name: &str| numbered(name, ".kaleido-update-");
+        sweep(&dir, ours, STALE);
+        assert!(dir.join(".kaleido-update-7").exists(), "still fresh");
+        sweep(&dir, ours, Duration::ZERO);
+        assert!(!dir.join(".kaleido-update-7").exists());
+        assert!(dir.join(".kaleido-update-notes").exists());
+        assert!(dir.join("kaleido").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_check_does_not_replace_an_install_in_progress() {
+        assert!(!State::Idle.is_installing());
+        assert!(!State::UpToDate.is_installing());
+        let release = parse_for_target(
+            r#"{"tag_name":"v9.0.0","html_url":"","body":null,"assets":[]}"#,
+            "x86_64-unknown-linux-gnu",
+            false,
+        )
+        .unwrap();
+        assert!(State::Installed(release, "kaleido".into()).is_installing());
+    }
+
+    #[test]
+    fn a_checked_appimage_replaces_the_running_one() {
+        let dir = scratch("appimage");
+        let image = dir.join("kaleido.AppImage");
+        std::fs::write(&image, b"old").unwrap();
+        let download = dir.join("new.AppImage");
+        std::fs::write(&download, elf()).unwrap();
+        let sum = hex::encode(Sha256::digest(elf()));
+        assert!(replace_appimage(&download, &"0".repeat(64), &image).is_err());
+        assert_eq!(std::fs::read(&image).unwrap(), b"old");
+        replace_appimage(&download, &sum, &image).unwrap();
+        assert_eq!(std::fs::read(&image).unwrap(), elf());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_programs_appimage_is_never_taken_for_ours() {
+        let dir = scratch("foreign");
+        let image = dir.join("terminal.AppImage");
+        std::fs::write(&image, b"not ours").unwrap();
+        let mount = Some(PathBuf::from("/tmp/.mount_term"));
+        let found = |exe: &str, mount| own_appimage(Some(image.clone()), mount, Path::new(exe));
+        assert_eq!(found("/usr/bin/kaleido", mount.clone()), None);
+        assert_eq!(found("/usr/bin/kaleido", None), None);
+        assert_eq!(found("/usr/bin/kaleido", Some(PathBuf::new())), None);
+        assert_eq!(found("/tmp/.mount_term/usr/bin/kaleido", mount), Some(image.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_what_needs_no_password_is_installed_silently() {
+        let binary = |writable| Install::Binary {
+            exe: "kaleido".into(),
+            writable,
+        };
+        assert!(binary(true).silent());
+        assert!(Install::AppImage("a".into()).silent());
+        assert!(!binary(false).silent());
+        assert!(!Install::Manual.silent());
+        assert!(!Install::AppImage("a".into()).takes("kaleido-v1-x86_64-unknown-linux-gnu.tar.gz"));
+    }
+
+    #[test]
+    fn a_program_is_replaced_while_it_runs() {
+        const WAIT: &str = "KALEIDO_UPDATE_TEST_WAIT";
+        // The second process: this test binary, only staying alive.
+        if std::env::var_os(WAIT).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let dir = scratch("running");
+        let exe = dir.join(format!("kaleido{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let mut running = std::process::Command::new(&exe)
+            .args(["--exact", "update::install_tests::a_program_is_replaced_while_it_runs"])
+            .env(WAIT, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let replaced = replace_program(&exe, b"new");
+        let alive = running.try_wait().unwrap().is_none();
+        running.kill().unwrap();
+        running.wait().unwrap();
+        replaced.unwrap();
+        assert!(alive, "the old copy stopped");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        sweep(&dir, |name| numbered(name, ".kaleido-old-"), Duration::ZERO);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

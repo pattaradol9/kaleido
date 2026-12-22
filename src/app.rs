@@ -596,6 +596,8 @@ pub struct App {
     pub toasts: Vec<Toast>,
     /// The About dialog's update check and download, kept while the dialog is closed.
     pub update: update::State,
+    /// Set once this run has installed a release on its own.
+    update_attempted: bool,
     /// The istioctl programs found on this machine and an install under way, for Preferences.
     pub istioctl_setup: ui::prefs::IstioctlSetup,
     /// The k6 programs found on this machine and an install under way, for Preferences.
@@ -694,6 +696,7 @@ impl App {
             toasts: Vec::new(),
             // One check at launch, so the top bar can offer an update without About being opened.
             update: update::State::check(&cc.egui_ctx),
+            update_attempted: false,
             istioctl_setup: Default::default(),
             k6_setup: Default::default(),
             helm_setup: Default::default(),
@@ -774,6 +777,7 @@ impl App {
             dialog: None,
             toasts: Vec::new(),
             update: Default::default(),
+            update_attempted: false,
             istioctl_setup: Default::default(),
             k6_setup: Default::default(),
             helm_setup: Default::default(),
@@ -825,7 +829,10 @@ impl App {
                 crate::tray::Command::Show => self.show_window(ctx),
                 crate::tray::Command::CheckUpdates => {
                     self.show_window(ctx);
-                    self.update = update::State::check(ctx);
+                    // Checking over an install would lose track of it and offer it again.
+                    if !self.update.is_installing() {
+                        self.update = update::State::check(ctx);
+                    }
                     self.dialog = Some(Dialog::About);
                 }
                 crate::tray::Command::ResourceUsage => {
@@ -1606,8 +1613,8 @@ impl App {
             Action::AskAiAbout(target) => self.ask_ai_about(target),
             Action::ShowAbout => self.dialog = Some(Dialog::About),
             Action::ShowChangelog => self.dialog = Some(Dialog::Changelog),
-            Action::Restart(path) => match std::process::Command::new(&path).spawn() {
-                Ok(_) => self.quit(ctx),
+            Action::Restart(path) => match update::relaunch(&path) {
+                Ok(()) => self.quit(ctx),
                 Err(err) => self.toast(format!("Couldn't start the new Kaleido: {err}"), true),
             },
             Action::Pin(id) => {
@@ -1912,6 +1919,10 @@ impl App {
         // The check made at launch, and any made since: without this the top bar would only learn
         // of an update once About or Preferences had been opened.
         self.update.poll();
+        // Only the first time: after a failure the user is offered the button instead.
+        if !self.update_attempted {
+            self.update_attempted = self.update.install_unattended(ctx);
+        }
 
         let mut finished = Vec::new();
         self.ops.retain_mut(|op| match op.task.take() {
