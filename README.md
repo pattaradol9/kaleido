@@ -64,8 +64,18 @@ Builds are not code-signed, so macOS Gatekeeper and Windows SmartScreen warn on 
 
 Kaleido checks GitHub for a newer release at launch, and on demand from **About**, **Preferences > About**, or the tray menu (**Check for updates**).
 
-- **Linux (plain binary install):** if Kaleido is not running from an AppImage and its folder is writable, **Download and install** downloads the `.tar.gz`, verifies its SHA-256 checksum against GitHub's asset digest, replaces the binary in place, and lets you **Restart now** into the new version.
-- **macOS, Windows, AppImage, and package-manager installs:** **Download** saves the installer or archive to your Downloads folder (verifying its SHA-256 checksum when provided) and opens the installer or folder so you can update manually. On Apple Silicon Macs running the Intel build under Rosetta, Kaleido picks the native Apple Silicon `.dmg` automatically.
+A published build installs a newer release as soon as it finds one: it downloads the file for this copy, verifies its SHA-256 checksum against GitHub's asset digest and swaps it in, with nothing to click. The new version runs from the next start; **Restart now** switches at once. No installer is run.
+
+| Installed as | Update |
+| --- | --- |
+| macOS `Kaleido.app` | The bundle is replaced from the `.dmg`. |
+| Linux AppImage | The AppImage is replaced, keeping its file name. |
+| Linux `.tar.gz` binary | The binary is replaced. |
+| Windows NSIS `-setup.exe` or `.zip` | `kaleido.exe` is replaced from the `.zip`. The version under Windows **Installed apps** stays that of the installer. |
+| Linux `.deb` or pacman | **Download and install** asks for your password, since root owns the program. |
+| Windows `.msi`, or any folder you can't write to (except Linux above) | **Download** saves the file to your Downloads folder to install by hand. |
+
+A development build never replaces itself on its own. On Apple Silicon Macs running the Intel build under Rosetta, Kaleido picks the native Apple Silicon `.dmg`.
 
 ## Build and run
 
@@ -250,7 +260,7 @@ executables. A new style also needs an entry in `src/app_icon.rs`.
 - `src/loadtest/` and `src/ui/loadtest/`: the Load Test page (checks, running k6, recording, reports).
 - `src/security/` and `src/ui/security/`: Security Advisor and CIS Benchmarks (scanning, findings, auto-fix patches).
 - `src/ai/` and `src/ui/chat.rs`: AI Assistant (provider clients, tool calling, chat UI).
-- `src/update.rs`: GitHub release checker, checksum verification, and Linux in-place updater.
+- `src/update.rs`: GitHub release checker, checksum verification, and in-place updater (`src/update/mac.rs` for the app bundle).
 - `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
 - `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
   command palette and preferences. `src/ui/mod.rs` holds the shared widgets and the spacing,

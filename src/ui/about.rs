@@ -191,7 +191,7 @@ fn installed(ui: &mut egui::Ui, version: &str, path: &std::path::Path, p: &Palet
     ui.add(
         egui::Label::new(
             RichText::new(format!(
-                "Restart Kaleido to run it. The new binary is at {}.",
+                "Restart Kaleido to run it. The new version is at {}.",
                 path.display()
             ))
             .color(p.muted),

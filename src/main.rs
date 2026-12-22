@@ -54,6 +54,9 @@ fn main() -> Result<()> {
     // Before the runtime starts any thread: Finder- and desktop-launched apps lack the shell's PATH.
     shell_env::import_login_path();
 
+    // Before an update can move the program: see `own_exe`.
+    let _ = kaleido::update::own_exe();
+
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("mcp") {
         tracing_subscriber::fmt().with_writer(std::io::stderr).init();
@@ -74,6 +77,8 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     disable_transparent_huge_pages();
+
+    kaleido::update::remove_leftovers();
 
     // Published builds and MCP subprocesses never participate in desktop instance replacement.
     let instance = if option_env!("KALEIDO_BUILD_ID").is_some() {

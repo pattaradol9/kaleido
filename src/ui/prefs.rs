@@ -2275,14 +2275,9 @@ fn mcp(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>)
 }
 
 fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<Action>) {
-    let binary = std::env::var("APPIMAGE")
-        .ok()
-        .filter(|path| !path.is_empty())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned())
-        });
+    let binary = crate::update::appimage()
+        .or_else(crate::update::own_exe)
+        .map(|path| path.to_string_lossy().into_owned());
     group(ui, p, "Local server", |ui| {
         fact(
             ui,
@@ -3169,7 +3164,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                     path.display()
                 ),
             ),
-            State::Failed(message) => ("The check failed", p.error, message.clone()),
+            State::Failed(message) => ("The update failed", p.error, message.clone()),
         };
         let busy = matches!(
             state,
