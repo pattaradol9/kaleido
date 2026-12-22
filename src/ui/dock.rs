@@ -880,6 +880,24 @@ fn log_search(
         let field_width = (ui.available_width() * 0.30).clamp(super::width::SEARCH * 0.65, super::width::LOG_SEARCH);
         let previous_mode = search.mode;
         let previous = search.text.clone();
+        // ⌘F or Ctrl+F on macOS, Ctrl+F elsewhere. The Logs tab is the only one on screen that
+        // takes it: the dock shows one tab at a time.
+        let find = ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::F) | i.consume_key(egui::Modifiers::CTRL, egui::Key::F)
+        });
+        if find {
+            super::selection::request(ui.ctx());
+        }
+        // A highlight over several lines searches for the first: matches are found line by line.
+        let highlighted = super::selection::take(ui.ctx())
+            .and_then(|text| text.lines().find(|line| !line.trim().is_empty()).map(str::to_owned));
+        let found_highlight = highlighted.is_some();
+        // The highlight is text to find as it stands, not a pattern.
+        let mut left_regex = false;
+        if let Some(text) = highlighted {
+            search.text = text;
+            left_regex = std::mem::take(&mut search.regex);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::XS;
             for (mode, icon, label) in [
@@ -895,6 +913,11 @@ fn log_search(
             }
         });
         let field = super::search_field(ui, &mut search.text, "Search logs", field_width, p);
+        if find || found_highlight {
+            // All selected, so that typing starts a new search.
+            select_all(ui.ctx(), field.id, &search.text);
+            field.request_focus();
+        }
         let advanced = search.mode == LogSearchMode::Search;
         let options_changed = advanced
             && ui
@@ -908,7 +931,7 @@ fn log_search(
                 .inner;
         let has_query = !search.text.is_empty();
         let cleared = !previous.is_empty() && !has_query;
-        if previous != search.text || options_changed || search.mode != previous_mode {
+        if previous != search.text || options_changed || left_regex || search.mode != previous_mode {
             search.update_pattern();
             search.paused_follow = has_query;
         }
@@ -936,6 +959,16 @@ fn log_search(
         LogSearchResults { jump, cleared }
     })
     .inner
+}
+
+/// Selects everything in the text field `id`.
+fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(0),
+        egui::text::CCursor::new(text.chars().count()),
+    )));
+    state.store(ctx, id);
 }
 
 fn log_option(ui: &mut egui::Ui, icon: super::Icon, label: &str, selected: bool, p: &Palette) -> egui::Response {
@@ -1071,7 +1104,7 @@ fn log_rows(ui: &mut egui::Ui, index: &mut LogIndex, options: LogRowsOptions<'_>
             }
             let font = egui::FontId::monospace(options.font_size);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));
-            let draw = |ui: &mut egui::Ui, index, row: &LogRow| {
+            let draw_line = |ui: &mut egui::Ui, index, row: &LogRow| {
                 let text = row.line.text.as_str();
                 let wrap_mode = if options.wrap {
                     egui::TextWrapMode::Wrap
@@ -1122,6 +1155,12 @@ fn log_rows(ui: &mut egui::Ui, index: &mut LogIndex, options: LogRowsOptions<'_>
                     let text = RichText::new(text).font(font.clone()).color(p.terminal_fg);
                     ui.add(egui::Label::new(text).wrap_mode(wrap_mode));
                 }
+            };
+            // Each row's widgets are named after its line, not after where it is drawn, so that a
+            // highlight stays on its line while new ones push it along.
+            let draw = |ui: &mut egui::Ui, index, row: &LogRow| {
+                let id = ui.scope_id().with(("log-line", row.id));
+                ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| draw_line(ui, index, row));
             };
             if options.wrap {
                 let area = egui::ScrollArea::vertical()
@@ -1184,7 +1223,11 @@ fn log_rows(ui: &mut egui::Ui, index: &mut LogIndex, options: LogRowsOptions<'_>
                             }
                             ui.ctx().request_repaint();
                         }
-                        ui.set_min_height(((offsets[rows.len()] - origin) as f32 - spacing).max(0.0));
+                        // The rows below those drawn keep their room, so the scroll bar covers the
+                        // whole log. Only what is left of it: the content ends where the log does.
+                        let drawn = f64::from(ui.cursor().top() - top);
+                        let total = offsets[rows.len()] - origin - f64::from(spacing);
+                        ui.add_space((total - drawn).max(0.0) as f32);
                         if options.bottom {
                             ui.scroll_to_rect_animation(
                                 ui.min_rect(),
@@ -1868,6 +1911,173 @@ mod tests {
         );
         if !wrap {
             assert!((center.x - viewport.center().x).abs() < 6.0, "{center:?}, {viewport:?}");
+        }
+    }
+
+    #[test]
+    fn find_shortcut_searches_what_is_highlighted_or_typed_in_both_modes() {
+        let mut buffer = LogBuffer::default();
+        for text in ["starting up", "ไทย v1 (deprecated)", "all done"] {
+            buffer.lines.push_back(Arc::new(LogLine {
+                text: text.into(),
+                pod: None,
+            }));
+        }
+        let buffer = Mutex::new(buffer);
+        for (mode, modifiers) in [
+            (LogSearchMode::Filter, egui::Modifiers::COMMAND),
+            (LogSearchMode::Search, egui::Modifiers::CTRL),
+        ] {
+            let mut load_fonts = true;
+            let mut h = Harness::builder()
+                .with_max_steps(20)
+                .with_size(egui::vec2(760.0, 360.0))
+                .build_ui_state(
+                    |ui, search: &mut LogSearch| {
+                        if std::mem::take(&mut load_fonts) {
+                            crate::theme::install_fonts(ui.ctx());
+                            return;
+                        }
+                        let p = &crate::theme::THEMES[0].palette;
+                        let results = log_search(ui, search, &buffer, None, p);
+                        log_rows(
+                            ui,
+                            &mut search.index,
+                            LogRowsOptions {
+                                jump: results.jump,
+                                bottom: results.cleared,
+                                active: search.active,
+                                pattern: search.pattern.as_ref(),
+                                follow: false,
+                                wrap: false,
+                                font_size: 12.0,
+                                empty: false,
+                            },
+                            p,
+                        );
+                    },
+                    LogSearch {
+                        mode,
+                        regex: true,
+                        ..Default::default()
+                    },
+                );
+            h.run();
+
+            // Nothing highlighted: the shortcut opens the field for typing.
+            h.key_press_modifiers(modifiers, egui::Key::F);
+            h.run();
+            h.event(egui::Event::Text("done".into()));
+            h.run();
+            assert_eq!(h.state().text, "done");
+
+            // Again, over an old search: typing replaces it.
+            h.key_press_modifiers(modifiers, egui::Key::F);
+            h.run();
+            h.event(egui::Event::Text("x".into()));
+            h.run();
+            assert_eq!(h.state().text, "x");
+            h.state_mut().text.clear();
+            h.state_mut().update_pattern();
+            h.run();
+
+            // Drag over a line, then the shortcut: that text is searched for, as it stands.
+            let line = h.get_by_label("ไทย v1 (deprecated)").rect();
+            h.drag_at(line.left_center() + egui::vec2(0.5, 0.0));
+            h.run();
+            h.hover_at(line.right_center() - egui::vec2(0.5, 0.0));
+            h.run();
+            h.drop_at(line.right_center() - egui::vec2(0.5, 0.0));
+            h.run();
+            h.key_press_modifiers(modifiers, egui::Key::F);
+            let mut copied = false;
+            for _ in 0..4 {
+                h.step();
+                copied |= h
+                    .output()
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::OutputCommand::CopyText(_)));
+            }
+            assert_eq!(h.state().text, "ไทย v1 (deprecated)");
+            assert!(!h.state().regex);
+            assert_eq!(h.state().index.rows.len() < 3, mode == LogSearchMode::Filter);
+            assert!(!copied, "the clipboard must be left alone");
+        }
+    }
+
+    #[test]
+    fn a_highlight_stays_on_its_line_while_the_log_scrolls() {
+        let line = |i: usize| {
+            Arc::new(LogLine {
+                text: format!("request {i} served"),
+                pod: None,
+            })
+        };
+        for wrap in [false, true] {
+            let mut buffer = LogBuffer::default();
+            buffer.lines.extend((0..100).map(line));
+            let buffer = Mutex::new(buffer);
+            let mut load_fonts = true;
+            let mut h = Harness::builder()
+                .with_max_steps(20)
+                .with_size(egui::vec2(760.0, 360.0))
+                .build_ui_state(
+                    |ui, search: &mut LogSearch| {
+                        if std::mem::take(&mut load_fonts) {
+                            crate::theme::install_fonts(ui.ctx());
+                            return;
+                        }
+                        let p = &crate::theme::THEMES[0].palette;
+                        let results = log_search(ui, search, &buffer, None, p);
+                        log_rows(
+                            ui,
+                            &mut search.index,
+                            LogRowsOptions {
+                                jump: results.jump,
+                                bottom: results.cleared,
+                                active: search.active,
+                                pattern: search.pattern.as_ref(),
+                                follow: true,
+                                wrap,
+                                font_size: 12.0,
+                                empty: false,
+                            },
+                            p,
+                        );
+                    },
+                    LogSearch::default(),
+                );
+            h.run();
+            let last = buffer.lock().unwrap().lines.back().unwrap().text.clone();
+            let newest = h.get_by_label(&last).rect();
+            assert!(
+                newest.min.y > 0.0 && newest.max.y < 360.0,
+                "wrap {wrap}: following must show the newest line, it is at {newest:?}"
+            );
+            let target = format!(
+                "request {} served",
+                last.split(' ').nth(1).unwrap().parse::<usize>().unwrap() - 5
+            );
+            let rect = h.get_by_label(&target).rect();
+            h.drag_at(rect.left_center() + egui::vec2(0.5, 0.0));
+            h.run();
+            h.hover_at(rect.right_center() - egui::vec2(0.5, 0.0));
+            h.run();
+            h.drop_at(rect.right_center() - egui::vec2(0.5, 0.0));
+            h.run();
+            // New lines push the highlighted one up.
+            {
+                let mut buffer = buffer.lock().unwrap();
+                let next = buffer.lines.len();
+                buffer.lines.extend((next..next + 3).map(line));
+                buffer.revision += 1;
+            }
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+            h.run();
+            assert_eq!(h.state().text, target, "wrap {wrap}");
         }
     }
 
