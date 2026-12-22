@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Version of the agent this build of the app installs. It is also the image tag, so bump it only
 /// together with a new agent image.
-pub const AGENT_VERSION: &str = "0.0.1-beta.2";
+pub const AGENT_VERSION: &str = "0.0.1-beta.3";
 /// Image repository the app installs from unless the user points it elsewhere.
 pub const IMAGE_REPO: &str = "ghcr.io/pattaradol9/kaleido-agent";
 /// Namespace that holds everything the app installs. Deleting it uninstalls the lot.
@@ -18,6 +18,8 @@ pub const DAEMONSET: &str = "kaleido-agent";
 pub const APP_LABEL: (&str, &str) = ("app.kubernetes.io/name", "kaleido-agent");
 /// Port the agent listens on, on the node's loopback only.
 pub const AGENT_PORT: u16 = 7788;
+/// Read-only browser listener. Never forward the command socket to a browser.
+pub const WEB_PORT: u16 = 7789;
 
 /// A reserved record length that can never be a captured packet. The first eight
 /// bytes carry the number of missed records instead of the timestamp.
@@ -43,6 +45,9 @@ pub struct Command {
     /// Only report traffic where the client or the server is one of these addresses. Empty means all.
     #[serde(default)]
     pub ips: Vec<String>,
+    /// Per-connection browser credential. Absent on probes, recordings and older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_token: Option<String>,
     /// Only check that the agent is serving: it answers with a hello and does not start capturing.
     /// This is what the pod's health probe sends.
     #[serde(default)]
@@ -217,6 +222,8 @@ pub enum Event {
         /// Interfaces the agent listens on.
         interfaces: Vec<String>,
     },
+    /// The agent registered this capture on its loopback web listener.
+    WebReady,
     Http(Box<HttpExchange>),
     Dns(Box<DnsExchange>),
     Query(Box<QueryExchange>),

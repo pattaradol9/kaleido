@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.1-beta.11 — 2026-12-23
+
+### Added
+- Traffic shows the source IP address for each request.
+- Open web displays live traffic in a browser. Kaleido forwards the web port to localhost when capture starts. Upgrade existing agents to 0.0.1-beta.3 to enable this view.
+- In the browser, filter requests, explore connections on the workload map and export raw traffic records.
+
+### Changed
+- Traffic aligns filter fields and actions, wraps controls on smaller windows and leaves more room for requests.
+
 ## 0.0.1-beta.10 — 2026-12-22
 
 Updating from 0.0.1-beta.9 or earlier still takes one manual install. From this version on, Kaleido updates itself.

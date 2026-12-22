@@ -98,8 +98,36 @@ Without the TLS level, encrypted traffic shows its addresses and ports but not i
 
 ## 5. Security model
 
-- **What leaves the cluster:** nothing, except the event stream to the app, which goes through a
-  port-forward that the kubeconfig's permissions authorise. The app does not expose a port.
+- **Browser access** uses a separate read-only HTTP listener on the node at `127.0.0.1:7789` in
+  agent 0.0.1-beta.3 and later. If that port is busy, desktop capture still works. No Service,
+  Ingress or additional Kubernetes permission is required.
+- **Start and Resume capture** bind one free local IPv4 loopback port per supporting agent. The
+  Kubernetes API opens a tunnel to that agent when the browser connects. **Open web** opens one
+  tab for the connected agents. The link carries a short-lived bearer credential per node in the
+  URL fragment. Treat the link as sensitive. The page clears the fragment and sends credentials
+  only in request headers. Each stream uses the capture's IP scope and agent redaction settings.
+- **Pause capture** closes the forwards and revokes subscriptions. Open the page again from
+  Kaleido after a reload, resume or agent reconnect. Already displayed rows stay in the tab
+  until cleared or closed. The page receives new events only, retains up to 1,000 exchanges
+  in memory subject to a size limit, and shows the newest 250 matches. Its filters are independent
+  of desktop display filters.
+- **Filter traffic** uses the desktop query parser, suggestions and quick filters. The tab sends
+  records to an authenticated loopback endpoint on the desktop for matching. The endpoint only
+  accepts requests from the forwarded page origin. Kubernetes names and AI providers are taken
+  when the filter session opens. Resume capture and reopen the tab to refresh them. If a query
+  is invalid the last valid query stays active. **Ask AI** needs a configured desktop provider and
+  confirmation in Kaleido. The provider receives the displayed question and query context.
+- **List and Map** share the same query and **Inbound only** filter. Inbound means that the
+  cluster resolver cannot identify the caller. **Both sidecar views** shows both sides of a
+  meshed call. **Include DNS lookups** adds DNS to the map. Lines group requests by workload
+  pair. Width represents volume and colour represents error rate. Select a workload to focus,
+  or select a line to list that pair and export its matches. **Agent details** shows the
+  connection state and agent notes for each capture node.
+- **Export raw** freezes the retained browser records when clicked. Choose **Filtered matches**
+  or **All retained exchanges**, including rows beyond the 250 shown. JSON produces an array
+  and NDJSON writes one wire event per line. Both retain the numeric exchange IDs, captured
+  bodies, truncation flags and redaction. Use an integer-preserving JSON reader for 64-bit IDs.
+  Exports are decoded exchanges. Use the desktop pcap action for packets.
 - **The agent's own port:** the agent listens on `127.0.0.1:7788` inside the pod. Because the pod uses
   host networking, that is the **node's loopback**. Any other pod on the same node that also uses host
   networking can connect to it and read the events while a capture is running. The agent has no

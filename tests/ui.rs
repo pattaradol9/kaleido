@@ -1713,6 +1713,8 @@ fn traffic_map_draws_workloads_and_their_calls() {
 fn traffic_names_the_caller_of_a_call_that_came_through_a_sidecar() {
     let mut h = harness(1440.0, 900.0);
     go(&mut h, Page::Traffic);
+    assert!(h.query_by_label("FROM IP ADDRESS").is_some());
+    assert!(h.query_all_by_label_contains("10.42.").next().is_some());
     // The sidecar hands the call to the gateway from 127.0.0.6; the service account its
     // certificate names (storefront) says who it was.
     ask(&mut h, "limit=50");
@@ -2910,6 +2912,48 @@ fn the_query_bar_suggests_fields_and_values_as_you_type() {
             .is_some(),
         "the capture's own names are suggested"
     );
+}
+
+#[test]
+fn traffic_filter_columns_align_and_leave_room_for_the_table() {
+    for width in [1024.0, 1440.0, 1920.0] {
+        let mut h = harness(width, 800.0);
+        go(&mut h, Page::Traffic);
+        let action = h.get_by_label("Agents").rect();
+        let label = h.get_by_label("Capture session").rect();
+        for (name, button) in [
+            ("Filter traffic", "Syntax"),
+            ("Quick filters", "Build filter"),
+            ("Ask AI", "Suggest query"),
+        ] {
+            let left = h.get_by_label(name).rect();
+            let right = h.get_by_label(button).rect();
+            assert!(
+                (left.left() - label.left()).abs() < 1.0,
+                "{name} at {width}: {left:?} {label:?}"
+            );
+            assert!(
+                (right.left() - action.left()).abs() < 1.0 && (right.right() - action.right()).abs() < 1.0,
+                "{button} at {width}: {right:?} {action:?}"
+            );
+            assert!(right.right() <= width);
+        }
+        let query = query_bar_node(&h).rect();
+        let ask = h
+            .get_by(|n| n.placeholder().is_some_and(|v| v.starts_with("Ask in plain language")))
+            .rect();
+        assert!(
+            (query.left() - ask.left()).abs() < 1.0 && (query.right() - ask.right()).abs() < 1.0,
+            "{width}: {query:?} {ask:?}"
+        );
+        let details = h.get_by_label("Agent details").rect();
+        let inbound = h.get_by_label("Inbound only").rect();
+        assert!(inbound.right() < details.left() || inbound.bottom() <= details.top());
+        assert!(h.get_by_label("METHOD").rect().top() > details.bottom());
+        h.get_by_label("Build filter").click();
+        settle(&mut h);
+        assert!(h.get_by_role_and_label(Role::Button, "Add condition").rect().right() <= width);
+    }
 }
 
 #[test]

@@ -150,6 +150,14 @@ Which platforms and clusters it works on, the privileges each option needs, and 
 - **Capture** only runs while you have the page's capture switched on. The app reaches each agent through
   a port-forward, so nothing is exposed on the network and your kubeconfig's permissions apply. When the
   last client hangs up, the agent stops reading packets.
+- **Open web** shows live traffic in a browser tab. Start or resume capture and Kaleido automatically
+  forwards the web port of each compatible agent (0.0.1-beta.3 or newer) to a free local loopback
+  port. Click a path for exchange details. Keep the desktop capture running while using the tab.
+  The web filter uses the desktop query language, quick filters, syntax examples and Ctrl+Space
+  suggestions. Switch to **Map** to see calls between workloads. Click a box to highlight its
+  connections or a line to see the requests in **List**. **Export raw** saves filtered or all
+  retained exchanges as JSON or NDJSON.
+  Pause closes the forwards. See [browser access](docs/traffic-capture.md#5-security-model).
 - **What it reads:** HTTP/1.x and cleartext HTTP/2 (so gRPC too, with its service, method and
   `grpc-status`), each request paired with its response; **database commands** for Redis, PostgreSQL and
   MySQL/MariaDB, each with its result and timing; and DNS lookups. It reads the node's pod-facing

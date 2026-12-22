@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "kaleido"
-version = "0.0.1-beta.10"
+version = "0.0.1-beta.11"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3214,6 +3214,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "toml_edit",
  "tracing",
@@ -3231,11 +3232,13 @@ dependencies = [
 
 [[package]]
 name = "kaleido-agent"
-version = "0.0.1-beta.2"
+version = "0.0.1-beta.3"
 dependencies = [
  "anyhow",
+ "axum",
  "aya",
  "fluke-hpack",
+ "futures-util",
  "httparse",
  "kaleido-observe-proto",
  "libc",

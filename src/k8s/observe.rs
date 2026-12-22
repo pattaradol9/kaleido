@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eframe::egui;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Namespace, Pod};
@@ -24,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
 
 use super::conn::Connection;
+use super::portforward::{Forward, Target};
 use super::util;
 
 const MANAGER: &str = "kaleido";
@@ -472,6 +474,8 @@ pub struct Feed {
     /// Events agents dropped because we couldn't keep up.
     pub lagged: u64,
     pub nodes: BTreeMap<String, NodeState>,
+    // Credentials stay out of agent notes, logs and the HTTP request URL.
+    web: BTreeMap<String, (u16, String)>,
     /// What each agent last said about itself, by node and topic (the words before the colon), such
     /// as what TLS decryption covers.
     pub notes: BTreeMap<(String, String), String>,
@@ -499,15 +503,37 @@ impl Feed {
         self.revision += 1;
     }
 
+    pub fn web_url(&self) -> Option<String> {
+        let (first, _) = self.web.values().next()?;
+        let nodes = self
+            .web
+            .values()
+            .map(|(port, key)| format!("{port}.{key}"))
+            .collect::<Vec<_>>();
+        Some(format!("http://127.0.0.1:{first}/#{}", nodes.join(",")))
+    }
+
     fn set_node(&mut self, node: &str, state: NodeState) {
+        if !matches!(state, NodeState::Capturing) {
+            self.web.remove(node);
+            self.notes.remove(&(node.to_string(), "Web".into()));
+        }
         self.nodes.insert(node.to_string(), state);
         self.revision += 1;
     }
 }
 
+/// Local query endpoint for the origin of an open Traffic tab. Dropping the capture revokes it.
+pub struct WebFilters {
+    pub origin: String,
+    pub address: String,
+    pub(crate) _stop: tokio_util::sync::DropGuard,
+}
+
 /// Live capture sessions, one per agent. Dropping it hangs up on every agent, which stops them
 /// capturing.
 pub struct Capture {
+    pub(crate) filters: Option<WebFilters>,
     pub feed: Arc<Mutex<Feed>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -517,6 +543,9 @@ impl Drop for Capture {
         for task in &self.tasks {
             task.abort();
         }
+        let mut feed = self.feed.lock().unwrap();
+        feed.web.clear();
+        feed.notes.retain(|(_, topic), _| topic != "Web");
     }
 }
 
@@ -531,12 +560,17 @@ impl Capture {
                 tokio::spawn(session(conn.clone(), pod, ips.clone(), feed.clone(), ctx.clone()))
             })
             .collect();
-        Self { feed, tasks }
+        Self {
+            feed,
+            tasks,
+            filters: None,
+        }
     }
 
     /// A capture holding fixed rows, for demo mode and tests.
     pub fn fixed(feed: Feed) -> Self {
         Self {
+            filters: None,
             feed: Arc::new(Mutex::new(feed)),
             tasks: Vec::new(),
         }
@@ -553,7 +587,7 @@ async fn session(
 ) {
     let repaint = || ctx.request_repaint_after(Duration::from_millis(80));
     loop {
-        let result = stream(&conn, &pod, &ips, &feed, &repaint).await;
+        let result = stream(&conn, &pod, &ips, &feed, &ctx).await;
         let message = match result {
             Ok(()) => "the agent closed the connection".to_string(),
             Err(err) => format!("{err:#}"),
@@ -567,12 +601,16 @@ async fn session(
 }
 
 async fn stream(
-    conn: &Connection,
+    conn: &Arc<Connection>,
     pod: &AgentPod,
     ips: &[String],
     feed: &Mutex<Feed>,
-    repaint: &impl Fn(),
+    ctx: &egui::Context,
 ) -> Result<()> {
+    let repaint = || ctx.request_repaint_after(Duration::from_millis(80));
+    let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    // The forward and every open browser connection end with this specific agent stream.
+    let mut web = None;
     let pods: Api<Pod> = Api::namespaced(conn.client.clone(), NAMESPACE);
     let mut forwarder = pods.portforward(&pod.name, &[AGENT_PORT]).await?;
     let socket = forwarder
@@ -581,6 +619,7 @@ async fn stream(
     let (read, mut write) = tokio::io::split(socket);
     let mut command = serde_json::to_string(&Command {
         ips: ips.to_vec(),
+        web_token: Some(token.clone()),
         ..Default::default()
     })?;
     command.push('\n');
@@ -590,8 +629,33 @@ async fn stream(
         let Ok(event) = serde_json::from_str::<Event>(&line) else {
             continue;
         };
+        if matches!(event, Event::WebReady) && web.is_none() {
+            web = Some(
+                Forward::start(
+                    conn.clone(),
+                    Target::Pod,
+                    NAMESPACE.into(),
+                    pod.name.clone(),
+                    kaleido_observe_proto::WEB_PORT,
+                    0,
+                    ctx.clone(),
+                )
+                .await,
+            );
+        }
         let mut feed = feed.lock().unwrap();
         match event {
+            Event::WebReady => {
+                let note = match web.as_ref().expect("forward attempted on WebReady") {
+                    Ok(forward) => {
+                        feed.web.insert(pod.node.clone(), (forward.local_port, token.clone()));
+                        format!("Web: 127.0.0.1:{}", forward.local_port)
+                    }
+                    Err(err) => format!("Web: {err}"),
+                };
+                feed.notes.insert((pod.node.clone(), "Web".into()), note);
+                feed.revision += 1;
+            }
             Event::Hello { version, .. } => {
                 feed.notes
                     .insert((pod.node.clone(), "Version".into()), format!("Version: {version}"));
@@ -1115,6 +1179,112 @@ mod tests {
     use kaleido_observe_proto::Endpoint;
 
     use super::*;
+
+    // Emulate the Kubernetes port-forward handshake and its two multiplexed channels.
+    async fn tunnel(
+        api: &tokio::net::TcpListener,
+        port: u16,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        };
+
+        let (socket, _) = api.accept().await.unwrap();
+        #[allow(clippy::result_large_err)]
+        let upgrade = |req: &Request, mut res: Response| {
+            assert!(req.uri().path().ends_with("/pods/agent-a/portforward"));
+            assert!(req.uri().query().unwrap().contains(&format!("ports={port}")));
+            res.headers_mut()
+                .insert("sec-websocket-protocol", "v4.channel.k8s.io".parse().unwrap());
+            Ok(res)
+        };
+        let mut ws = tokio_tungstenite::accept_hdr_async(socket, upgrade).await.unwrap();
+        let [low, high] = port.to_le_bytes();
+        for channel in [0, 1] {
+            ws.send(Message::binary(vec![channel, low, high])).await.unwrap();
+        }
+        ws
+    }
+
+    #[tokio::test]
+    async fn starting_and_resuming_forward_the_web_port_until_pause() {
+        tokio::time::timeout(Duration::from_secs(10), exercise_web_forward())
+            .await
+            .unwrap();
+    }
+
+    async fn exercise_web_forward() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::Message;
+        let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = egui::Context::default();
+        let mut conn = crate::demo::connection(ctx.clone()).unwrap();
+        conn.client = kube::Client::try_from(kube::Config::new(
+            format!("http://{}", api.local_addr().unwrap()).parse().unwrap(),
+        ))
+        .unwrap();
+        let conn = Arc::new(conn);
+        let pod = AgentPod {
+            name: "agent-a".into(),
+            node: "a".into(),
+        };
+        let mut previous = None;
+        for _ in 0..2 {
+            let capture = Capture::start(conn.clone(), vec![pod.clone()], vec!["10.0.0.1".into()], ctx.clone());
+            let mut command = tunnel(&api, AGENT_PORT).await;
+            let bytes = command.next().await.unwrap().unwrap().into_data();
+            let request: Command = serde_json::from_slice(&bytes[1..]).unwrap();
+            assert_eq!(request.ips, ["10.0.0.1"]);
+            let key = request.web_token.unwrap();
+            assert_ne!(Some(&key), previous.as_ref());
+            assert!(capture.feed.lock().unwrap().web_url().is_none());
+            command
+                .send(Message::binary(format!("\0{}", Event::WebReady.to_line()).into_bytes()))
+                .await
+                .unwrap();
+            let port = loop {
+                if let Some((port, token)) = capture.feed.lock().unwrap().web.get("a") {
+                    assert_eq!(token, &key);
+                    break *port;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let mut browser = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            browser.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut web = tunnel(&api, kaleido_observe_proto::WEB_PORT).await;
+            let data = web.next().await.unwrap().unwrap().into_data();
+            assert!(data[1..].starts_with(b"GET /"));
+            web.send(Message::binary(b"\0OK".to_vec())).await.unwrap();
+            let mut buf = [0; 2];
+            browser.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"OK");
+            drop(capture);
+            assert_eq!(browser.read(&mut buf).await.unwrap(), 0);
+            assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+            previous = Some(key);
+        }
+    }
+
+    #[test]
+    fn web_link_tracks_connected_nodes_and_expires_on_pause() {
+        let mut feed = Feed::default();
+        assert!(feed.web_url().is_none());
+        feed.web.insert("a".into(), (32100, "first".into()));
+        feed.web.insert("b".into(), (32101, "second".into()));
+        assert_eq!(
+            feed.web_url().unwrap(),
+            "http://127.0.0.1:32100/#32100.first,32101.second"
+        );
+        feed.set_node("a", NodeState::Failed("offline".into()));
+        assert_eq!(feed.web_url().unwrap(), "http://127.0.0.1:32101/#32101.second");
+        let capture = Capture::fixed(feed);
+        let paused = capture.feed.clone();
+        drop(capture);
+        assert!(paused.lock().unwrap().web_url().is_none());
+    }
 
     fn opts(redact: bool) -> InstallOptions {
         InstallOptions {

@@ -1,6 +1,8 @@
 //! The Traffic page: installs Kaleido's agent in the cluster and shows the HTTP and DNS traffic
 //! it captures, live.
 
+mod web;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,8 +30,21 @@ const STATUS_POLL: Duration = Duration::from_secs(2);
 /// How long an uninstall is waited on before the page shows whatever the cluster still says.
 const REMOVAL_WAIT: Duration = Duration::from_secs(120);
 
-/// Shared right-hand column for the two header actions.
-const HEADER_ACTION_WIDTH: f32 = 104.0;
+/// Align the labels, flexible inputs and trailing actions across the capture card.
+const HEADER_LABEL_WIDTH: f32 = 112.0;
+const HEADER_ACTION_WIDTH: f32 = 120.0;
+
+fn header_label(ui: &mut egui::Ui, label: &str, color: egui::Color32) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(HEADER_LABEL_WIDTH, super::size::CONTROL),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(HEADER_LABEL_WIDTH);
+            ui.label(RichText::new(label).semibold().color(color))
+        },
+    )
+    .inner
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -46,7 +61,7 @@ pub enum View {
 }
 
 /// What the rows were filtered by, so the list is rebuilt only when it could have changed.
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct FilterKey {
     feed: u64,
     resolver: u64,
@@ -435,19 +450,9 @@ pub fn show(
     }
     super::card(ui, p, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = space::M;
-        toolbar(ui, state, conn, &status, p);
+        ui.spacing_mut().item_spacing.y = space::S;
+        toolbar(ui, state, conn, &status, settings, p);
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Filter traffic").semibold().color(p.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Ctrl+Space for suggestions")
-                        .size(super::text::XS)
-                        .color(p.muted),
-                );
-            });
-        });
         query_bar(ui, state, settings, p);
     });
     // With the line gap the ui adds after it, this makes the block's gap below one `space::M`.
@@ -516,41 +521,87 @@ pub fn show(
     }
     let rows = state.shown.as_ref().map(|(_, r)| r.as_slice()).unwrap_or(&[]);
 
-    node_notes(ui, &nodes, &notes, total, lagged, rows.len(), p);
-
-    ui.horizontal(|ui| {
+    let attention = notes.values().any(|note| note.contains("is off"));
+    let mut details = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.make_persistent_id("traffic-agent-details"),
+        attention,
+    );
+    let capturing = nodes.values().filter(|s| **s == NodeState::Capturing).count();
+    let warning = if attention { "Agent attention needed · " } else { "" };
+    let summary = format!(
+        "{warning}{total} captured · {} shown · {capturing}/{} nodes capturing",
+        rows.len(),
+        nodes.len()
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S, space::XS);
         for (view, label) in [(View::List, "List"), (View::Map, "Map")] {
             if super::tab(ui, label, state.view == view, p).clicked() {
                 state.view = view;
             }
         }
-        ui.add_space(space::M);
+        ui.separator();
         super::checkbox(ui, &mut state.inbound_only, "Inbound only", p).on_hover_text(
             "Show only traffic from outside the cluster. Requests between in-cluster workloads \
              — health checks, DNS lookups and pod-to-pod calls — are hidden.",
         );
         if notes.keys().any(|(_, topic)| topic == "Sidecars") {
-            ui.add_space(space::M);
+            ui.add_space(space::XS);
             super::checkbox(ui, &mut state.both_legs, "Both sidecar views", p).on_hover_text(
                 "A call between two meshed workloads is read in the caller's pod and in the callee's. Showing one is enough; tick this to see both.",
             );
         }
         if state.view == View::Map {
-            ui.add_space(space::M);
+            ui.add_space(space::XS);
             let before = state.include_dns;
             super::checkbox(ui, &mut state.include_dns, "Include DNS lookups", p);
             if before != state.include_dns {
                 state.graph = None;
             }
         } else if let Some((from, to)) = state.pair.clone() {
-            ui.add_space(space::M);
+            ui.add_space(space::XS);
             super::pill(ui, &format!("{from} → {to}"), p.accent, p);
             if super::mini_close(ui, "Show all traffic again", p) {
                 state.pair = None;
             }
         }
+        let summary = ui.painter().layout_no_wrap(summary, egui::FontId::proportional(super::text::S), if attention { p.warning } else { p.muted });
+        let button_space = if notes.is_empty() { 0.0 } else { HEADER_ACTION_WIDTH + space::S };
+        if ui.available_size_before_wrap().x < summary.size().x + button_space + space::L {
+            ui.end_row();
+            ui.set_row_height(super::size::CONTROL);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !notes.is_empty() && ui.add(super::Button::new("Agent details", p).min_width(HEADER_ACTION_WIDTH)).clicked() {
+                details.toggle(ui);
+            }
+            ui.add(egui::Label::new(summary).truncate());
+        });
     });
-    ui.add_space(space::S);
+    if !notes.is_empty() {
+        details.show_body_unindented(ui, |ui| agent_notes(ui, &notes, p));
+    }
+    if lagged > 0 {
+        ui.label(
+            RichText::new(format!("{lagged} dropped (too fast to keep up)"))
+                .size(super::text::S)
+                .color(p.warning),
+        );
+    }
+    for (node, state) in &nodes {
+        if let NodeState::Failed(why) = state {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{node}: {why}"))
+                        .size(super::text::S)
+                        .color(p.error),
+                )
+                .wrap(),
+            );
+        }
+    }
+    ui.add_space(space::M - ui.spacing().item_spacing.y);
 
     if let Some(selected) = state.selected.clone() {
         let mut close = false;
@@ -612,13 +663,16 @@ pub fn show(
         super::empty(ui, title, detail, p);
         return;
     }
+    // Keep enough room for timestamps and source addresses when Path has to shrink.
+    let narrow = ui.available_width() < 820.0;
     let headers = [
-        ("Time", Some(104.0)),
-        ("", Some(64.0)),
+        ("Time", Some(if narrow { 96.0 } else { 112.0 })),
+        ("From IP Address", Some(if narrow { 120.0 } else { 144.0 })),
+        ("Method", Some(if narrow { 64.0 } else { 80.0 })),
         ("Path", None),
-        ("Status", Some(150.0)),
-        ("Latency", Some(80.0)),
-        ("Size", Some(76.0)),
+        ("Status", Some(if narrow { 104.0 } else { 168.0 })),
+        ("Latency", Some(if narrow { 68.0 } else { 88.0 })),
+        ("Size", Some(if narrow { 52.0 } else { 72.0 })),
     ];
     let mut open = None;
     let mut add_term = None;
@@ -848,16 +902,17 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
     let mut example = None;
     super::control_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = space::S;
+        header_label(ui, "Filter traffic", p.text).on_hover_text("Ctrl+Space for suggestions");
         // Right to left: the button sits against the edge, and the field takes what is left.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             syntax_help(ui, &mut example, p);
             let (out, rect) = query_field(
                 ui,
                 &mut state.query,
-                ui.available_width().max(200.0),
+                ui.available_width().max(super::width::SEARCH_NARROW_MIN),
                 id,
                 !suggestions.items.is_empty(),
-                "Query the traffic… e.g. status:5xx service:checkout",
+                "Query the traffic… e.g. status:5xx service:checkout   ·   Ctrl+Space for suggestions",
                 p,
             );
             field_rect = rect;
@@ -869,30 +924,38 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         });
     });
 
-    // The one-click quick filters directly under the field, with the guided builder as the last
-    // chip of the row, so every easy path sits in one place.
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), super::size::CONTROL_S),
-        Layout::left_to_right(Align::Center).with_main_wrap(true),
-        |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
-            ui.label(RichText::new("Quick filters").size(super::text::S).color(p.muted));
-            for (label, term) in CHIPS {
-                let on = term_position(&state.query, term).is_some();
-                if chip(ui, label, on, p).on_hover_text(term).clicked() {
-                    toggle_term(&mut state.query, term);
-                    state.caret = state.query.chars().count();
-                    state.reparse();
+    super::control_row(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = space::S;
+        header_label(ui, "Quick filters", p.muted);
+        let available = ui.available_width() - HEADER_ACTION_WIDTH - space::S;
+        ui.allocate_ui_with_layout(
+            egui::vec2(available, super::size::CONTROL),
+            Layout::left_to_right(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.set_min_width(available);
+                ui.spacing_mut().item_spacing = egui::vec2(space::S, space::XS);
+                for (label, term) in CHIPS {
+                    let on = term_position(&state.query, term).is_some();
+                    if chip(ui, label, on, p).on_hover_text(term).clicked() {
+                        toggle_term(&mut state.query, term);
+                        state.caret = state.query.chars().count();
+                        state.reparse();
+                    }
                 }
-            }
-            if chip(ui, "Build filter", state.filter_builder_open, p)
-                .on_hover_text("Choose a field and value; Kaleido writes the term for you")
-                .clicked()
-            {
-                state.filter_builder_open = !state.filter_builder_open;
-            }
-        },
-    );
+            },
+        );
+        if ui
+            .add(
+                super::Button::new("Build filter", p)
+                    .icon(super::Icon::Sliders)
+                    .min_width(HEADER_ACTION_WIDTH),
+            )
+            .on_hover_text("Choose a field and value; Kaleido writes the term for you")
+            .clicked()
+        {
+            state.filter_builder_open = !state.filter_builder_open;
+        }
+    });
     if state.filter_builder_open {
         let field_help = traffic_query::FIELDS
             .get(state.filter_builder_field)
@@ -918,7 +981,7 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                 ui.add_space(space::S);
                 ui.separator();
                 ui.add_space(space::S);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = space::M;
                     let fields = traffic_query::FIELDS;
                     if state.filter_builder_field >= fields.len() {
@@ -960,7 +1023,8 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                             });
                         });
                     });
-                    let input_width = (ui.available_width() - 112.0).clamp(160.0, 380.0);
+                    let input_width = (ui.available_size_before_wrap().x - HEADER_ACTION_WIDTH - space::M)
+                        .max(super::width::SEARCH_NARROW_MIN);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("VALUE").size(super::text::XS).semibold().color(p.muted));
                         ui.add_sized(
@@ -972,7 +1036,12 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                     ui.vertical(|ui| {
                         ui.label(" ");
                         if ui
-                            .add_enabled(valid, super::Button::new("Add condition", p).primary())
+                            .add_enabled(
+                                valid,
+                                super::Button::new("Add condition", p)
+                                    .primary()
+                                    .min_width(HEADER_ACTION_WIDTH),
+                            )
                             .clicked()
                         {
                             let name = fields[state.filter_builder_field].name;
@@ -1103,8 +1172,8 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
 
     super::control_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = space::S;
-        ui.label(RichText::new("Ask AI").semibold().color(p.accent));
-        let field_width = (ui.available_width() - 124.0).max(120.0);
+        header_label(ui, "Ask AI", p.accent);
+        let field_width = (ui.available_width() - HEADER_ACTION_WIDTH - space::S).max(super::width::SEARCH_NARROW_MIN);
         let (response, _) = query_field(
             ui,
             &mut state.ai_question,
@@ -1116,7 +1185,10 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
         );
         let can_ask = state.ai_task.is_none() && !state.ai_question.trim().is_empty();
         let clicked = ui
-            .add_enabled(can_ask, super::Button::new("Suggest query", p))
+            .add_enabled(
+                can_ask,
+                super::Button::new("Suggest query", p).min_width(HEADER_ACTION_WIDTH),
+            )
             .clicked();
         let enter = response.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if clicked || (enter && can_ask) {
@@ -1139,10 +1211,13 @@ fn query_bar(ui: &mut egui::Ui, state: &mut NetworkState, settings: &Settings, p
                 .await
             }));
         }
-        if state.ai_task.is_some() {
-            ui.add(egui::Spinner::new());
-        }
     });
+    if state.ai_task.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Suggesting a query…").color(p.muted));
+        });
+    }
     if let Some(proposal) = state.ai_proposal.clone() {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Suggested:").color(p.muted));
@@ -1766,12 +1841,20 @@ fn manage_agents(
     });
 }
 
-fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, status: &Status, p: &Palette) {
+fn toolbar(
+    ui: &mut egui::Ui,
+    state: &mut NetworkState,
+    conn: &Arc<Connection>,
+    status: &Status,
+    settings: &Settings,
+    p: &Palette,
+) {
     let ctx = ui.ctx().clone();
-    super::control_row(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = space::S;
-        let compact = ui.available_width() < 800.0;
-        ui.label(RichText::new("Capture session").semibold().color(p.text));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S, space::S);
+        ui.set_row_height(super::size::CONTROL);
+        let stacked = ui.available_width() < 800.0;
+        header_label(ui, "Capture session", p.text);
         let capturing = state.capture.is_some();
         super::pill(
             ui,
@@ -1795,13 +1878,18 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
         if status.mesh {
             hover.push_str(" · reading inside mesh pods");
         }
-        if !compact {
-            super::pill(ui, &text, color, p).on_hover_text(hover);
+        super::pill(ui, &text, color, p).on_hover_text(hover);
+        if stacked {
+            ui.end_row();
+            ui.set_row_height(super::size::CONTROL);
         }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
             if ui
-                .add(super::Button::new("Agents", p).min_width(HEADER_ACTION_WIDTH))
+                .add(
+                    super::Button::new("Agents", p)
+                        .icon(super::Icon::Server)
+                        .min_width(HEADER_ACTION_WIDTH),
+                )
                 .on_hover_text("View nodes, upgrade or uninstall the agent")
                 .clicked()
             {
@@ -1829,7 +1917,6 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
                 };
                 state.target_image = status.image.clone();
             }
-            ui.add_space(space::M);
             if state.recording.is_some() {
                 if super::tool_button(ui, "Stop pcap", p).clicked()
                     && let Some(recording) = state.recording.take()
@@ -1864,9 +1951,49 @@ fn toolbar(ui: &mut egui::Ui, state: &mut NetworkState, conn: &Arc<Connection>, 
                 state.shown = None;
             }
 
-            if state.capture.is_some() {
+            if let Some(capture) = &mut state.capture {
+                if !state.fixed {
+                    let url = capture.feed.lock().unwrap().web_url();
+                    if ui
+                        .add_enabled(
+                            url.is_some(),
+                            super::Button::new("Open web", p).icon(super::Icon::Globe),
+                        )
+                        .on_hover_text("Open live traffic from connected web agents in the browser")
+                        .on_disabled_hover_text(
+                            "Waiting for web support. Check agent versions and port forwards in Agent details.",
+                        )
+                        .clicked()
+                        && let Some(url) = url
+                    {
+                        let origin = url.split_once("/#").unwrap().0;
+                        if capture.filters.as_ref().is_none_or(|f| f.origin != origin) {
+                            match observe::WebFilters::start(
+                                origin.to_owned(),
+                                Resolver::build(conn),
+                                capture.feed.clone(),
+                                settings.ai_attempts(),
+                            ) {
+                                Ok(filters) => capture.filters = Some(filters),
+                                Err(err) => {
+                                    capture
+                                        .feed
+                                        .lock()
+                                        .unwrap()
+                                        .notes
+                                        .insert(("Local".into(), "Web".into()), format!("Web filtering is off: {err}"));
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(filters) = &capture.filters {
+                            ui.ctx()
+                                .open_url(egui::OpenUrl::new_tab(format!("{url};{}", filters.address)));
+                        }
+                    }
+                }
                 if ui
-                    .add(super::Button::new("Pause capture", p).icon(super::Icon::Close))
+                    .add(super::Button::new("Pause capture", p).icon(super::Icon::Pause))
                     .clicked()
                 {
                     state.capture = None;
@@ -1899,72 +2026,37 @@ fn plural(n: i32) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// A line under the toolbar: how much was captured, and any agent that isn't streaming.
-fn node_notes(
-    ui: &mut egui::Ui,
-    nodes: &std::collections::BTreeMap<String, NodeState>,
-    notes: &std::collections::BTreeMap<(String, String), String>,
-    total: u64,
-    lagged: u64,
-    shown: usize,
-    p: &Palette,
-) {
-    let capturing = nodes.values().filter(|s| **s == NodeState::Capturing).count();
-    let mut line = format!(
-        "{total} captured · {shown} shown · {capturing}/{} nodes capturing",
-        nodes.len()
-    );
-    if lagged > 0 {
-        line.push_str(&format!(" · {lagged} dropped (too fast to keep up)"));
-    }
-    ui.label(RichText::new(line).size(12.0).color(p.muted));
-    if !notes.is_empty() {
-        let attention = notes.values().any(|note| note.contains("is off"));
-        egui::CollapsingHeader::new(if attention {
-            "Agent details · attention needed"
-        } else {
-            "Agent details"
-        })
-        .default_open(attention)
-        .id_salt("traffic-agent-details")
-        .show(ui, |ui| {
-            // What each agent said about itself; the same for every node is said once.
-            let mut said: Vec<(&String, Vec<&String>)> = Vec::new();
-            let nodes_total = notes
-                .keys()
-                .map(|(n, _)| n)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len();
-            for ((node, _), note) in notes {
-                match said.iter_mut().find(|(n, _)| *n == note) {
-                    Some((_, nodes)) => nodes.push(node),
-                    None => said.push((note, vec![node])),
-                }
-            }
-            for (note, on) in said {
-                let text = if on.len() == nodes_total {
-                    note.clone()
-                } else {
-                    format!("{note} (on {} of {} nodes)", on.len(), nodes_total)
-                };
-                let bad = text.contains("is off");
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(text)
-                            .size(12.0)
-                            .color(if bad { p.warning } else { p.muted }),
-                    )
-                    .wrap(),
-                );
-            }
-        });
-    }
-    for (node, state) in nodes {
-        if let NodeState::Failed(why) = state {
-            ui.add(egui::Label::new(RichText::new(format!("{node}: {why}")).size(12.0).color(p.error)).wrap());
+/// Group identical notices from agents so the expanded details stay compact.
+fn agent_notes(ui: &mut egui::Ui, notes: &std::collections::BTreeMap<(String, String), String>, p: &Palette) {
+    // What each agent said about itself; the same for every node is said once.
+    let mut said: Vec<(&String, Vec<&String>)> = Vec::new();
+    let nodes_total = notes
+        .keys()
+        .map(|(n, _)| n)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    for ((node, _), note) in notes {
+        match said.iter_mut().find(|(n, _)| *n == note) {
+            Some((_, nodes)) => nodes.push(node),
+            None => said.push((note, vec![node])),
         }
     }
-    ui.add_space(space::S);
+    for (note, on) in said {
+        let text = if on.len() == nodes_total {
+            note.clone()
+        } else {
+            format!("{note} (on {} of {} nodes)", on.len(), nodes_total)
+        };
+        let bad = text.contains("is off");
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .size(super::text::S)
+                    .color(if bad { p.warning } else { p.muted }),
+            )
+            .wrap(),
+        );
+    }
 }
 
 /// Whether a row passes the page's filters.
@@ -2063,6 +2155,15 @@ fn label(resolver: Option<&Resolver>, t: &Traffic, client: bool) -> (String, Str
     }
 }
 
+fn source_ip(t: &Traffic) -> Option<&str> {
+    let ip = ends(t).0.ip.as_str();
+    // An inbound sidecar's loopback address identifies the proxy, not the caller.
+    if t.mesh().is_some_and(|m| m.leg == "in") && ip.parse::<std::net::IpAddr>().is_ok_and(|addr| addr.is_loopback()) {
+        return None;
+    }
+    (!ip.is_empty()).then_some(ip)
+}
+
 fn cell(
     ui: &mut egui::Ui,
     t: &Arc<Traffic>,
@@ -2084,6 +2185,10 @@ fn cell(
             );
         }
         1 => {
+            let ip = source_ip(t).unwrap_or("—");
+            ui.add(egui::Label::new(RichText::new(ip).monospace().size(super::text::S).color(p.muted)).truncate());
+        }
+        2 => {
             let (text, color) = match &**t {
                 Traffic::Http(h) => (method_label(h), p.accent),
                 Traffic::Dns(_) => ("DNS", p.warning),
@@ -2092,7 +2197,7 @@ fn cell(
             let text: String = text.chars().take(8).collect();
             super::tag(ui, &text, color, p);
         }
-        2 => {
+        3 => {
             let text = match &**t {
                 Traffic::Http(h) => {
                     let scheme = if h.tls { "https://" } else { "" };
@@ -2108,7 +2213,7 @@ fn cell(
                 *open = Some(t.clone());
             }
         }
-        3 => match &**t {
+        4 => match &**t {
             Traffic::Http(h) => {
                 let (text, color) = status_look(h, p);
                 super::pill(ui, &text, color, p);
@@ -2130,7 +2235,7 @@ fn cell(
                 super::pill(ui, &text, color, p).on_hover_text(&q.result);
             }
         },
-        4 => {
+        5 => {
             let us = match &**t {
                 Traffic::Http(h) => h.latency_us,
                 Traffic::Dns(d) => d.latency_us,
@@ -2165,13 +2270,18 @@ fn filter_choices(t: &Traffic, column: usize) -> Vec<(String, String)> {
         out.push((format!("Hide {what}"), traffic_query::term(field, value, true)));
     };
     match column {
-        1 => match t {
+        1 => {
+            if let Some(ip) = source_ip(t) {
+                both(format!("source {ip}"), "src.ip", ip);
+            }
+        }
+        2 => match t {
             Traffic::Http(h) if h.is_grpc() => both("gRPC calls".into(), "proto", "grpc"),
             Traffic::Http(h) => both(format!("{} requests", h.method), "method", &h.method),
             Traffic::Dns(_) => both("DNS lookups".into(), "proto", "dns"),
             Traffic::Query(q) => both(format!("{} commands", q.operation), "op", &q.operation),
         },
-        2 => match t {
+        3 => match t {
             Traffic::Http(h) => {
                 let path = h.path.split('?').next().unwrap_or(&h.path);
                 both(format!("path {path}"), "path", path);
@@ -2182,7 +2292,7 @@ fn filter_choices(t: &Traffic, column: usize) -> Vec<(String, String)> {
             Traffic::Dns(d) => both(format!("lookups of {}", d.name), "dns", &d.name),
             Traffic::Query(q) => both(format!("{} commands", q.operation), "op", &q.operation),
         },
-        3 => match t {
+        4 => match t {
             Traffic::Http(h) => match h.grpc_status {
                 Some(code) => both(format!("gRPC {}", grpc_status_name(code)), "grpc", &code.to_string()),
                 None => both(format!("status {}", h.status), "status", &h.status.to_string()),
@@ -2538,18 +2648,21 @@ mod tests {
             rcode: Some("NXDOMAIN".into()),
             answers: vec![],
         });
-        for column in 1..=3 {
+        for column in 1..=4 {
             let choices = filter_choices(&dns, column);
             assert!(!choices.is_empty(), "column {column} offers nothing");
             for (text, term) in choices {
                 assert!(Query::parse(&term).is_ok(), "{text}: {term:?} can't be read");
             }
         }
-        let status = filter_choices(&dns, 3);
+        let source = filter_choices(&dns, 1);
+        assert_eq!(source[0].1, "src.ip:10.0.0.1");
+        assert_eq!(source[1].1, "-src.ip:10.0.0.1");
+        let status = filter_choices(&dns, 4);
         assert_eq!(status[0].1, "rcode:NXDOMAIN");
         assert_eq!(status[1].1, "-rcode:NXDOMAIN");
         assert!(filter_choices(&dns, 0).is_empty());
-        assert!(filter_choices(&dns, 4).is_empty());
+        assert!(filter_choices(&dns, 5).is_empty());
     }
 
     #[test]

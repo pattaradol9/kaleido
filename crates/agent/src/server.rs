@@ -52,6 +52,7 @@ struct Running {
 }
 
 pub struct Hub {
+    web: crate::web::Sessions,
     config: Config,
     events: broadcast::Sender<Arc<Event>>,
     raw: broadcast::Sender<Arc<Raw>>,
@@ -63,6 +64,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(config: Config) -> Arc<Self> {
         Arc::new(Self {
+            web: Default::default(),
             config,
             events: broadcast::channel(BACKLOG).0,
             raw: broadcast::channel(RAW_BACKLOG).0,
@@ -252,6 +254,9 @@ fn run(
 
 pub async fn serve(hub: Arc<Hub>, bind: &str) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
+    if let Err(err) = hub.web.listen(hub.events.clone()).await {
+        tracing::warn!("Traffic web unavailable: {err}");
+    }
     tracing::info!(%bind, "listening");
     loop {
         let (socket, peer) = listener.accept().await?;
@@ -313,7 +318,17 @@ async fn client(hub: Arc<Hub>, socket: TcpStream) -> Result<()> {
             return Ok(());
         }
     };
-    let result = stream(&hub, &mut subscription, &mut write, &mut reader, &ips).await;
+    let registration = command.web_token.and_then(|token| hub.web.register(token, ips.clone()));
+    let result = stream(
+        &hub,
+        &mut subscription,
+        &mut write,
+        &mut reader,
+        &ips,
+        registration.is_some(),
+    )
+    .await;
+    drop(registration);
     let hub2 = hub.clone();
     let _ = tokio::task::spawn_blocking(move || hub2.leave()).await;
     result
@@ -434,6 +449,7 @@ async fn stream(
     write: &mut tokio::net::tcp::OwnedWriteHalf,
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     ips: &[String],
+    web_ready: bool,
 ) -> Result<()> {
     let hello = Event::Hello {
         node: hub.config.node.clone(),
@@ -441,6 +457,9 @@ async fn stream(
         interfaces: std::mem::take(&mut subscription.interfaces),
     };
     write.write_all(hello.to_line().as_bytes()).await?;
+    if web_ready {
+        write.write_all(Event::WebReady.to_line().as_bytes()).await?;
+    }
     loop {
         tokio::select! {
             // The client hanging up (or sending anything) is the signal to stop.

@@ -1,11 +1,13 @@
 [package]
 name = "kaleido-agent"
-version = "0.0.1-beta.2"
+version = "0.0.1-beta.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "Captures pod traffic on a node and streams it to the Kaleido app"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = "0.3"
 anyhow = "1"
 fluke-hpack = "0.3"
 httparse = "1"

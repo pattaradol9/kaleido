@@ -15,6 +15,7 @@ mod reassembly;
 mod redis;
 mod server;
 mod tls;
+mod web;
 
 use std::time::Duration;
 

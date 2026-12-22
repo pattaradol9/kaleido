@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Traffic · Kaleido</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:dark;--bg:#101115;--panel:#191a20;--line:#30313b;--muted:#adb2c2;--link:#a4aaff;--ok:#47dfad;--bad:#ff8585}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#f0f2fa;font:14px system-ui,sans-serif}
+header,section,nav{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+header{padding:16px 3vw;border-bottom:1px solid var(--line);font-weight:600}
+strong{font-size:17px;letter-spacing:-.5px}
+small,output,th{color:var(--muted)}
+small{font-size:13px;font-weight:500}
+#state{margin-left:auto}
+main{margin:26px 3vw}
+h1{font-size:24px;letter-spacing:-.6px;margin:0}
+section{margin:20px 0;gap:10px}
+input,button,select{background:#22242d;color:inherit;border:1px solid #383b48;border-radius:7px;padding:9px 13px;font:inherit}
+input{flex:1;min-width:200px;background:var(--panel)}
+button,select{cursor:pointer}
+button:hover,tr:hover td{background:#292c3a}
+:focus-visible{outline:2px solid var(--link)}
+article,dialog{background:var(--panel);border:1px solid var(--line);border-radius:12px}
+article{overflow:auto;max-height:calc(100vh - 230px)}
+table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;font-variant-numeric:tabular-nums}
+th,td{padding:11px 14px;border-bottom:1px solid var(--line);font-size:13px}
+th{text-transform:uppercase;font-size:11px;letter-spacing:.6px;background:#1f2029;position:sticky;top:0}
+td:first-child,td:nth-child(2){font:12px monospace;color:#c2c6d4}
+td button{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:42vw;display:block;color:var(--link);padding:0;background:none;border:none}
+td:nth-child(3){color:var(--link);font-weight:600}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+#empty{text-align:center;padding:52px;color:var(--muted)}
+dialog{width:min(750px,94vw);padding:22px;color:inherit}
+dialog::backdrop{background:#0009}
+dialog nav{justify-content:space-between}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 monospace;color:#d4d9ea}
+[hidden]{display:none!important}
+main{margin:20px 3vw}
+nav{gap:10px}
+#count{margin-right:auto;font-size:13px}
+#export,#save,#use,#builder button{background:#595fd1;border-color:#747aec;color:white;font-weight:600}
+.filters{display:grid;gap:12px;margin:16px 0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;font-size:13px}
+.line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.line:first-child{justify-content:space-between}
+.line small{font-size:12px}
+input,select,button{font-size:13px;padding:7px 11px}
+input{min-width:0;background:#14151b}
+.query{position:relative;flex:1;min-width:180px}
+#search{width:100%}
+#syntax,#suggest{min-width:110px}
+#chips button{border-radius:20px;padding:3px 11px;color:var(--muted);background:transparent}
+#chips button:hover,#chips [aria-pressed=true],#chips [aria-expanded=true]{background:#282b4e;color:#b8bdff;border-color:#636acb}
+#ask b,dt{color:var(--link)}
+#ask input{flex:1;min-width:165px}
+button:disabled{opacity:.48;cursor:default}
+#builder{padding:14px;background:var(--bg);border-radius:9px}
+#builder .line{align-items:flex-end;margin:10px 0}
+label{display:grid;gap:5px;color:var(--muted);font-size:12px}
+#builder label:last-of-type{flex:1}
+#completions{position:absolute;z-index:3;top:calc(100% + 5px);width:100%;background:#202129;border:1px solid #414452;box-shadow:0 12px 28px #0006;border-radius:9px;max-height:255px;overflow:auto}
+#completions button{display:flex;text-align:left;width:100%;border:0;gap:14px;color:var(--link);background:transparent}
+#completions [aria-selected=true],#completions button:hover{background:#333654}
+#guide,#download{line-height:1.55}
+#download{max-width:450px}
+#download label{margin:15px 0}
+#examples{display:flex;gap:6px;flex-wrap:wrap}
+#guide dl{display:grid;grid-template-columns:110px 1fr;gap:8px}
+dd{margin:0;color:var(--muted)}
+#problem,#proposal output{overflow-wrap:anywhere}
+article{max-height:max(320px,calc(100vh - 330px))}
+@media(max-width:600px){.filters{padding:12px}.line:first-child small{display:none}h1{font-size:18px}#count{order:3;width:100%}#syntax{min-width:0}}
+#export{display:inline-flex;gap:7px;align-items:center}
+#agents{font-size:13px;margin:0 0 8px}
+#agents summary{cursor:pointer;width:fit-content;color:var(--muted);list-style:none}
+#agents summary::-webkit-details-marker{display:none}
+#agents summary::before{content:"+";display:inline-block;width:16px}
+#agents[open] summary::before{content:"−"}
+#agentRows{margin-top:8px;border-left:2px solid var(--line);padding-left:12px}
+#agentRows p{margin:5px 0;overflow-wrap:anywhere}
+#views{gap:16px;margin:12px 0}
+#views label{display:flex;align-items:center;gap:7px;font-size:13px;color:inherit;cursor:pointer}
+#views input{accent-color:#777cff;margin:0;width:14px;height:14px}
+#views [aria-pressed]{color:var(--muted);background:none;border:0;border-radius:0;border-bottom:2px solid transparent;padding:7px 3px}
+#views [aria-pressed=true]{color:#fff;border-color:#777cff;font-weight:600}
+#pair{color:var(--link);border:1px solid #434674;background:#232642;border-radius:16px;padding:3px 10px;overflow-wrap:anywhere}
+#mapHelp{margin-bottom:12px;gap:14px}
+#mapHelp small{font-size:12px}
+#mapHelp small:first-child{margin-right:auto}
+#mapHelp i{display:inline-block;border-radius:50%;height:8px;width:8px;background:var(--ok)}
+#mapHelp small:nth-child(3) i{background:#ffc573}
+#mapHelp small:last-child i{background:var(--bad)}
+#canvas,#trafficList{max-height:max(320px,calc(100vh - 460px))}
+#canvas{background:#15161c;min-height:180px}
+#canvas svg{display:block;margin:auto}
+#canvas p{text-align:center;color:var(--muted);margin:70px auto}
+#canvas g[role=button]{cursor:pointer;outline:none}
+.workload rect{fill:#1e2029;stroke:#373b48}
+.workload:hover rect,.workload:focus-visible rect,.workload[aria-pressed=true] rect{stroke:#898eff;stroke-width:2}
+#canvas text{fill:#eef0f7;font:500 13px system-ui,sans-serif;pointer-events:none}
+#canvas .scope{fill:var(--muted);font-size:11px}
+#canvas .badge{font-size:11px;text-anchor:middle}
+.edge:hover .wire,.edge:focus-visible .wire{filter:brightness(1.45);stroke-width:8}
+.dim{opacity:.2}
+.dim:hover,.dim:focus-visible{opacity:1}
+</style>
+<header><strong>Kaleido</strong><small>Network / Traffic</small><output id="state" role="status">Connecting…</output></header>
+<main>
+<nav><h1>Live traffic</h1><output id="count"></output><button id="clear">Clear</button><button id="export"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h6"/></svg>Export raw</button></nav>
+<section class="filters">
+  <div class="line"><b>Filter traffic</b><small>Ctrl+Space for suggestions</small></div>
+  <div class="line">
+    <div class="query">
+      <input id="search" type="search" maxlength="1024" autocomplete="off" spellcheck="false" aria-label="Filter traffic" placeholder="Query the traffic… e.g. status:5xx service:checkout" aria-controls="completions">
+      <div id="completions" role="listbox" hidden></div>
+    </div>
+    <button id="syntax">Syntax</button>
+  </div>
+  <div class="line" id="chips"><small>Quick filters</small><button id="builderToggle" aria-expanded="false">Build filter</button></div>
+  <form id="builder" hidden>
+    <b>Add a condition</b> <small>New conditions are combined with AND</small>
+    <div class="line">
+      <label>Field<select id="field"></select></label>
+      <label>Match<select id="match"><option value="">contains</option><option value="=">exactly</option><option value=">">greater than</option><option value="<">less than</option></select></label>
+      <label>Value<input id="value" list="values" required placeholder="Type a value…"></label>
+      <datalist id="values"></datalist><button>Add condition</button>
+    </div>
+    <small id="fieldHelp"></small>
+  </form>
+  <div role="alert" class="bad" id="problem" hidden></div>
+  <form class="line" id="ask">
+    <b>Ask AI</b>
+    <input id="question" aria-label="Ask AI" placeholder="Ask in plain language… e.g. failed requests to checkout in the last 5 minutes" maxlength="1024">
+    <button id="suggest" disabled>Suggest query</button>
+  </form>
+  <div class="line" id="proposal" hidden><output></output><button id="use">Use query</button><button id="dismiss">Dismiss</button></div>
+</section>
+<dialog id="guide"><nav><strong>Query syntax</strong><button data-close>Close</button></nav>
+<p>Combine terms with AND (or a space), OR and parentheses. Use - or NOT to exclude. Quote phrases, match wildcards with *, exact values with = and regular expressions with ~.</p>
+<p>Use commas for alternatives, 400..499 for ranges and units such as 250ms, 10KiB and 5m.</p>
+<div id="examples"></div><h3>Fields</h3><dl></dl></dialog>
+<dialog id="download">
+  <nav><strong>Export raw traffic</strong><button data-close>Close</button></nav>
+  <p id="snapshot"></p>
+  <label>Rows<select id="scope"><option value="filtered">Filtered matches</option><option value="all">All retained exchanges</option></select></label>
+  <label>Format<select id="format"><option value="ndjson">NDJSON · one exchange per line</option><option value="json">JSON · array of exchanges</option></select></label>
+  <p>Includes captured headers and bodies with the agent’s redaction and truncation. Bodies may contain sensitive information. The file stays on this device.</p>
+  <button id="save">Download</button>
+</dialog>
+<details id="agents">
+  <summary>Agent details</summary>
+  <div id="agentRows"></div>
+</details>
+<div class="line" id="views">
+  <button id="listTab" aria-pressed="true" aria-controls="trafficList">List</button>
+  <button id="mapTab" aria-pressed="false" aria-controls="map">Map</button>
+  <label title="Only calls from outside the cluster"><input type="checkbox" id="inbound">Inbound only</label>
+  <label hidden><input type="checkbox" id="both">Both sidecar views</label>
+  <label hidden><input type="checkbox" id="dns">Include DNS lookups</label>
+  <button id="pair" hidden title="Show all traffic again"></button>
+</div>
+<div id="map" hidden>
+  <div class="line" id="mapHelp">
+    <small>Select a workload to highlight its calls or a line to see requests. Thicker lines carry more traffic.</small>
+    <small><i></i> No errors</small><small><i></i> Under 25%</small><small><i></i> 25% or more</small>
+  </div>
+  <article id="canvas" aria-label="Service map"></article>
+</div>
+<article id="trafficList"><table><thead><tr><th>Time</th><th>From IP Address</th><th>Method</th><th>Path</th><th>Status</th><th>Latency</th><th>Size</th><th>Node</th></tr></thead><tbody></tbody></table>
+<div id="empty">Waiting for requests…</div></article>
+</main>
+<dialog id="details"><nav><strong>Exchange details</strong><button id="close">Close</button></nav><pre></pre></dialog>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const [agents,bridge] = location.hash.slice(1).split(';');
+const targets = agents.split(',').filter(t => /^\d{1,5}\.[\w-]{43}$/.test(t));
+history.replaceState(null, '', '/');
+const rows = new Map(), connected = new Set();
+let bytes = 0, missed = 0, dirty = true;
+let mapView=false, pair=null, focusKey=null, graph=null, hasMesh=false;
+function options() {
+  return {map:mapView, inbound:$('#inbound').checked, dns:$('#dns').checked, both:$('#both').checked, pair};
+}
+function needsFilter() {
+  return active || mapView || pair || $('#inbound').checked || hasMesh;
+}
+async function agentDetails() {
+  const box=$('#agentRows');
+  try {
+    const {nodes,sidecars}=await request('agents');
+    if (sidecars) $('#both').parentElement.hidden=false;
+    box.replaceChildren();
+    for (const node of nodes) {
+      const p=document.createElement('p'), info=document.createElement('small');
+      p.textContent=node.name+' · '+node.status;
+      info.textContent=node.notes.length?' · '+node.notes.join(' · '):'';
+      p.append(info);box.append(p);
+    }
+    if (!nodes.length) box.textContent=[...new Set([...rows.values()].map(r=>r.e.node))].join(' · ') || 'Waiting for agents…';
+  } catch { box.textContent='Agent details unavailable. Check the desktop connection.'; }
+}
+$('#agents').ontoggle=()=>{ if ($('#agents').open) agentDetails(); };
+setInterval(()=>{if ($('#agents').open) agentDetails();},5000);
+
+function switchView(map,selected=null) {
+  mapView=map; pair=selected;
+  $('#map').hidden=!map; $('#trafficList').hidden=map;
+  $('#mapTab').setAttribute('aria-pressed',map);
+  $('#listTab').setAttribute('aria-pressed',!map);
+  $('#dns').parentElement.hidden=!map;
+  $('#pair').hidden=!pair;
+  if (pair) $('#pair').textContent=pair.join(' to ')+'  ×';
+  focusKey=null;
+  refreshView();
+}
+function refreshView() {
+  clearTimeout(debounce);
+  revision++;
+  $('#export').disabled=true;
+  evaluate(active,true);
+}
+$('#listTab').onclick=()=>switchView(false);
+$('#mapTab').onclick=()=>switchView(true);
+$('#pair').onclick=()=>switchView(false);
+$('#views').onchange=refreshView;
+
+function svgElement(tag,attrs={},text) {
+  const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for (const [key,value] of Object.entries(attrs)) el.setAttribute(key,value);
+  if (text!=null) el.textContent=text;
+  return el;
+}
+function mapButton(kind,label,action) {
+  const g=svgElement('g',{class:kind,role:'button',tabindex:0,'aria-label':label});
+  g.append(svgElement('title',{},label));
+  g.onclick=action;
+  g.onkeydown=e=>{if (e.key==='Enter'||e.key===' ') {e.preventDefault();action();}};
+  return g;
+}
+function drawMap() {
+  const canvas=$('#canvas');
+  if (!graph?.edges.length) {
+    const empty=document.createElement('p');
+    empty.textContent='No calls between workloads yet. Check the filters or include DNS lookups.';
+    canvas.replaceChildren(empty);return;
+  }
+  const {nodes,edges,layers}=graph;
+  const tallest=Math.max(...layers), w=168, h=50, step=80;
+  const gap=Math.max(100,Math.min(158,Math.floor((canvas.clientWidth-56-layers.length*w)/Math.max(1,layers.length-1))));
+  const width=56+layers.length*(w+gap)-gap, height=56+tallest*step-(step-h);
+  const svg=svgElement('svg',{width,height,role:'group','aria-label':'Workloads and calls'});
+  const boxes=nodes.map(n=>({...n,x:28+n.column*(w+gap),y:28+(n.row+(tallest-layers[n.column])/2)*step}));
+  if (!nodes.some(n=>n.key===focusKey)) focusKey=null;
+  const neighbours=new Set([focusKey]);
+  const badges=[];
+  for (const e of edges) {
+    const a=boxes[e.from],b=boxes[e.to];
+    const live=!focusKey || a.key===focusKey || b.key===focusKey;
+    if (live) {neighbours.add(a.key); neighbours.add(b.key);}
+    const rate=e.errors/e.requests;
+    const color=rate>=.25?'#ff8585':rate?'#ffc573':'#47dfad';
+    const thickness=Math.min(7,1.2+1.3*Math.log2(1+e.requests));
+    const forward=b.x>a.x, x=a.x+(forward?w:0), y=a.y+h/2;
+    const end=b.x+(forward?0:w), bottom=b.y+h/2;
+    const pull=(end-x)/2;
+    // Route calls that skip a column or close a cycle around intervening workloads.
+    const detour=b.column!==a.column+1;
+    const lane=forward?15:height-15;
+    const turn=(forward?1:-1)*gap*.42;
+    const d=detour
+      ? 'M '+x+' '+y+' C '+(x+turn)+' '+y+' '+(x+turn)+' '+lane+' '+(x+turn*2)+' '+lane+
+        ' H '+(end-turn*2)+' C '+(end-turn)+' '+lane+' '+(end-turn)+' '+bottom+' '+end+' '+bottom
+      : 'M '+x+' '+y+' C '+(x+pull)+' '+y+' '+(end-pull)+' '+bottom+' '+end+' '+bottom;
+    const ms=v=>v==null?'—':(v/1000).toFixed(2)+' ms';
+    const label=a.name+' to '+b.name+' · '+e.requests+' '+e.kind+' requests · '+e.errors+' errors · Avg '+ms(e.average)+' · p95 '+ms(e.p95);
+    const action=()=>switchView(false,[a.key,b.key]);
+    const edge=mapButton('edge'+(live?'':' dim'),label,action);
+    edge.append(svgElement('path',{d,fill:'none',stroke:'transparent','stroke-width':16}),
+      svgElement('path',{d,fill:'none',stroke:color,'stroke-width':thickness,class:'wire'}),
+      svgElement('circle',{cx:end+(forward?-5:5),cy:bottom,r:4,fill:color}));
+    svg.append(edge);
+    if (!live) continue;
+    const text=e.requests+(e.errors?' · '+e.errors+' err':'');
+    const bw=text.length*6.4+15;
+    // Keep counts separate when two curves cross at the same midpoint.
+    let cx=(x+end)/2,cy=(y+bottom)/2;
+    for (const t of [.5,.36,.64,.24,.76]) {
+      const pos=t*t*(3-2*t);
+      cx=x+(end-x)*(1.5*t-1.5*t*t+t*t*t); cy=y+(bottom-y)*pos;
+      if (detour) {cx=x+(end-x)*t;cy=lane;}
+      if (!badges.some(p=>Math.abs(p.cx-cx)<(p.bw+bw)/2+3 && Math.abs(p.cy-cy)<21)) break;
+    }
+    const badge=svgElement('g',{style:'cursor:pointer'});
+    badge.onclick=action;
+    badge.append(svgElement('title',{},label),
+      svgElement('rect',{x:cx-bw/2,y:cy-10,width:bw,height:20,rx:10,stroke:color,fill:'#121319'}),
+      svgElement('text',{x:cx,y:cy+4,class:'badge'},text));
+    badges.push({cx,cy,bw,badge});
+  }
+  svg.append(...badges.map(p=>p.badge));
+  for (const n of boxes) {
+    const button=mapButton('workload'+(neighbours.has(n.key)?'':' dim'),n.name+' · '+n.scope,()=>{
+      focusKey=focusKey===n.key?null:n.key;
+      drawMap();
+    });
+    button.setAttribute('aria-pressed',focusKey===n.key);
+    const short=(str,len)=>str.length>len?str.slice(0,len-1)+'…':str;
+    button.append(svgElement('rect',{x:n.x,y:n.y,width:w,height:h,rx:8}),
+      svgElement('text',{x:n.x+11,y:n.y+21},short(n.name,20)),
+      svgElement('text',{x:n.x+11,y:n.y+38,class:'scope'},short(n.scope,23)));
+    svg.append(button);
+  }
+  const focused=canvas.contains(document.activeElement)?document.activeElement.getAttribute('aria-label'):null;
+  canvas.replaceChildren(svg);
+  if (focused) [...svg.querySelectorAll('[role=button]')].find(el=>el.getAttribute('aria-label')===focused)?.focus({preventScroll:true});
+}
+
+window.addEventListener('resize',()=>{if (mapView) drawMap();});
+
+function status() {
+  const label = $('#state');
+  label.textContent = !targets.length ? 'Open web from a running capture in Kaleido' :
+    connected.size ? connected.size + '/' + targets.length + ' nodes live' :
+    'Disconnected · Open web again from Kaleido';
+  if (missed) label.textContent += ' · ' + missed + ' missed';
+  label.className = connected.size === targets.length && connected.size ? 'ok' : 'bad';
+}
+function receive(line) {
+  // Keep the full 64-bit exchange ID when deduplicating across nodes.
+  const e = JSON.parse(line.replace(/([,{]"id":)(\d+)(?=[,}])/, '$1"$2"'));
+  if (e.type === 'lagged') { missed += e.missed; status(); return; }
+  if (!['http','dns','query'].includes(e.type) || rows.has(e.id)) return;
+  if (e.mesh) {hasMesh=true;$('#both').parentElement.hidden=false;}
+  const host = e.request_headers?.find(([k]) => k.toLowerCase()==='host' || k===':authority')?.[1] || '';
+  const path = e.statement ?? e.name ?? (host + e.path);
+  const ip = e.mesh?.leg==='in' && /^(127\.|::1$)/.test(e.client.ip) ? '—' : e.client.ip;
+  const result = e.grpc_status != null ? 'gRPC ' + e.grpc_status : e.rcode ?? e.result ?? (e.status ? e.status+' '+e.reason : 'No response');
+  const error = e.type==='dns' ? e.rcode!=='NOERROR' : e.type==='query' ? !e.ok :
+    e.grpc_status != null ? e.grpc_status!==0 : !e.status || e.status>=400;
+  const cells = [new Date(e.time_ms).toISOString().slice(11,23), ip, e.method ?? e.operation ?? e.qtype,
+    path, result, (e.latency_us/1000).toFixed(2)+' ms', e.response_body ? e.response_body.size+' B' : '—', e.node];
+  rows.set(e.id, {e, cells, raw:line, error, size:line.length});
+  bytes += line.length;
+  while (rows.size > 1000 || bytes > 8000000) {
+    const key = rows.keys().next().value;
+    bytes -= rows.get(key).size;
+    rows.delete(key);
+  }
+  dirty = true;
+}
+async function subscribe(target) {
+  const [port, token] = target.split('.');
+  try {
+    const response = await fetch('http://127.0.0.1:'+port+'/events', {
+      headers:{Authorization:'Bearer '+token}, credentials:'omit', redirect:'error'
+    });
+    if (!response.ok) return;
+    connected.add(port); status();
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    for (;;) {
+      const {value,done} = await reader.read();
+      if (done) break;
+      const lines = (buffer+value).split('\n');
+      buffer = lines.pop();
+      for (const line of lines) if (line) receive(line);
+    }
+  } catch (err) {
+    if (!(err instanceof TypeError)) console.error(err.message);
+  } finally {
+    connected.delete(port); status();
+  }
+}
+function render() {
+  if (!dirty) return;
+  dirty = false;
+  const visible = visibleRows();
+  if (mapView) {
+    $('#count').textContent=(graph?.nodes.length||0)+' workloads · '+visible.length+' matches · '+rows.size+' retained';
+    drawMap();
+    return;
+  }
+  const body = document.createDocumentFragment();
+  for (const row of visible.slice(0,250)) {
+    const tr = document.createElement('tr');
+    row.cells.forEach((text,i) => {
+      const cell = tr.insertCell();
+      if (i===3) {
+        const button = document.createElement('button');
+        button.textContent = text;
+        button.onclick = () => {
+          $('#details pre').textContent = JSON.stringify(row.e,null,2);
+          $('#details').showModal();
+        };
+        cell.append(button);
+      } else cell.textContent = text;
+      if (i===4) cell.className = row.error ? 'bad' : 'ok';
+    });
+    body.append(tr);
+  }
+  $('tbody').replaceChildren(body);
+  $('#empty').hidden = visible.length > 0;
+  $('#empty').textContent = rows.size ? 'No matches' : 'Waiting for requests…';
+  $('#count').textContent = Math.min(250,visible.length)+' shown · '+visible.length+' matches · '+rows.size+' retained · UTC';
+}
+const search = $('#search'), list = $('#completions');
+let active = '', timed = false, lastTick = 0, evaluating = false, revision = 0;
+let chips = [], fields = [], completion, selected, completionId = 0, debounce;
+function showError(message) {
+  $('#problem').textContent = message;
+  $('#problem').hidden = !message;
+}
+async function request(path, payload = {}) {
+  if (!bridge || !/^\d{1,5}\.[\w-]{43}$/.test(bridge)) throw Error('Open web from an updated Kaleido desktop app to use filters.');
+  const [port,key] = bridge.split('.');
+  const response = await fetch('http://127.0.0.1:'+port+'/'+path, {
+    method:'POST', credentials:'omit', redirect:'error',
+    headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+    body:typeof payload==='string' ? payload : JSON.stringify(payload)
+  });
+  if (!response.ok) throw Error('Filter request failed ('+response.status+'). Check the capture and reopen the tab.');
+  return response.json();
+}
+function visibleRows() {
+  return [...rows.values()].reverse().filter(r => !needsFilter() || (r.checked===active && r.match));
+}
+// Send the wire records intact so 64-bit IDs survive the round trip to Rust.
+function filterRows(query, batch) {
+  return request('filter','{"view":'+JSON.stringify(options())+',"query":'+JSON.stringify(query)+',"rows":['+batch.map(r=>r.raw).join(',')+']}');
+}
+async function evaluate(query, editing) {
+  const version = revision;
+  const batch = [...rows.values()];
+  if (mapView && !editing && !timed && !batch.some(r=>r.checked!==query)) return;
+  const pending = batch.filter(r => mapView || editing || timed || r.checked!==query);
+  if (!editing && !pending.length) return;
+  if (!editing) evaluating = true;
+  try {
+    const data = await filterRows(query,pending);
+    if (version!==revision) return;
+    if (data.error) {
+      showError(data.error+' · Showing the last valid query.');
+      return;
+    }
+    if (editing) {
+      active = query;
+      timed = data.timed;
+      showError('');
+    }
+    if (mapView) graph=data.graph;
+    const matches = new Set(data.matched);
+    pending.forEach((r,i)=>{r.checked=query;r.match=matches.has(i);});
+    dirty=true;
+    lastTick=Date.now();
+    render();
+  } catch (err) {
+    if (version===revision) showError(err.message+' · Showing the last valid results.');
+  } finally {
+    if (!editing) evaluating=false;
+    if (editing && version===revision) $('#export').disabled=false;
+  }
+}
+function tick() {
+  if (!mapView) render();
+  if (needsFilter() && !evaluating && !$('#export').disabled && (!timed || Date.now()-lastTick>=950)) evaluate(active,false);
+}
+function change(value, immediate=true) {
+  revision++;
+  clearTimeout(debounce);
+  search.value=value;
+  closeList();
+  for (const button of document.querySelectorAll('[data-term]')) button.setAttribute('aria-pressed',value.split(/\s+/).includes(button.dataset.term));
+  if (!value.trim()) {
+    active=''; timed=false; showError('');
+    if (needsFilter()) refreshView();
+    else { $('#export').disabled=false; dirty=true; render(); }
+    return;
+  }
+  $('#export').disabled=true;
+  debounce=setTimeout(()=>evaluate(value,true),immediate?0:160);
+}
+function append(term) { change((search.value.trimEnd()+' '+term).trim()); }
+function closeList() { completionId++; list.hidden=true; }
+function pick(index) {
+  const chars=Array.from(search.value), item=completion.items[index][0];
+  const prefix=chars.slice(0,completion.start).join('')+item;
+  change(prefix+chars.slice(completion.end).join(''));
+  search.focus();
+  search.setSelectionRange(prefix.length,prefix.length);
+  if (item.endsWith(':')) complete(); else closeList();
+}
+function highlight() {
+  [...list.children].forEach((el,i)=>el.setAttribute('aria-selected',i===selected));
+  list.children[selected]?.scrollIntoView({block:'nearest'});
+}
+async function complete() {
+  const current=++completionId;
+  const query=search.value, caret=Array.from(query.slice(0,search.selectionStart)).length;
+  try {
+    const data=await request('suggest',{query,caret});
+    if (current!==completionId || document.activeElement!==search) return;
+    completion=data; selected=0;
+    list.replaceChildren();
+    data.items.forEach(([item,help],i)=>{
+      const button=document.createElement('button'), desc=document.createElement('small');
+      button.type='button'; button.setAttribute('role','option');
+      button.textContent=item; desc.textContent=help; button.append(desc);
+      button.onmousedown=e=>e.preventDefault();
+      button.onclick=()=>pick(i);
+      list.append(button);
+    });
+    list.hidden=!data.items.length;
+    highlight();
+  } catch { closeList(); }
+}
+search.oninput=()=>{change(search.value,false);complete();};
+search.onfocus=search.onclick=complete;
+search.onblur=closeList;
+search.onkeydown=e=>{
+  if (e.ctrlKey && e.code==='Space') {e.preventDefault();complete();return;}
+  if (list.hidden) return;
+  const count=completion.items.length;
+  if (e.key==='Escape') {e.preventDefault();closeList();}
+  if (e.key==='ArrowDown' || e.key==='ArrowUp') {
+    e.preventDefault();selected=(selected+(e.key==='ArrowDown'?1:-1)+count)%count;highlight();
+  }
+  if (e.key==='Enter' || e.key==='Tab') {e.preventDefault();pick(selected);}
+};
+$('#syntax').onclick=()=>$('#guide').showModal();
+document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
+$('#builderToggle').onclick=()=>{
+  $('#builder').hidden=!$('#builder').hidden;
+  $('#builderToggle').setAttribute('aria-expanded',!$('#builder').hidden);
+};
+$('#field').onchange=()=>{
+  const [,help,values]=fields[$('#field').selectedIndex];
+  $('#fieldHelp').textContent=help;
+  $('#values').replaceChildren(...values.map(v=>new Option(v,v)));
+};
+$('#builder').onsubmit=e=>{
+  e.preventDefault();
+  const field=$('#field').value, value=$('#value').value.trim();
+  if (!value) return;
+  const quoted=/[\s"]/.test(value)?JSON.stringify(value):value;
+  append(field+':'+$('#match').value+quoted);
+  $('#value').value='';
+};
+async function init() {
+  const info=await request('help');
+  chips=info.chips; fields=info.fields;
+  for (const [label,term] of chips) {
+    const button=document.createElement('button');
+    button.textContent=label; button.dataset.term=term; button.title=term;
+    button.setAttribute('aria-pressed',false);
+    button.onclick=()=>{
+      const words=search.value.split(/\s+/);
+      if (words.includes(term)) {
+        const pos=search.value.matchAll(/\S+/g);
+        const at=[...pos].find(m=>m[0]===term).index;
+        change((search.value.slice(0,at).trimEnd()+' '+search.value.slice(at+term.length).trimStart()).trim());
+      } else append(term);
+    };
+    $('#builderToggle').before(button);
+  }
+  for (const [name,help] of fields) {
+    $('#field').add(new Option(name,name));
+    const dt=document.createElement('dt'), dd=document.createElement('dd');
+    dt.textContent=name; dd.textContent=help; $('#guide dl').append(dt,dd);
+  }
+  $('#field').onchange();
+  for (const [label,query] of info.examples) {
+    const button=document.createElement('button');
+    button.textContent=label; button.title=query;
+    button.onclick=()=>{change(query);$('#guide').close();};
+    $('#examples').append(button);
+  }
+  if (!info.ai) {
+    $('#question').disabled=true;
+    $('#question').placeholder='Configure a connection in Kaleido AI preferences to suggest queries';
+  }
+}
+$('#question').oninput=()=>{$('#suggest').disabled=!$('#question').value.trim();};
+$('#ask').onsubmit=async e=>{
+  e.preventDefault();
+  if ($('#suggest').disabled) return;
+  $('#suggest').disabled=true;
+  $('#proposal').hidden=false; $('#use').hidden=true;
+  $('#proposal output').textContent='Confirm in Kaleido to request a suggestion…';
+  try {
+    const data=await request('ask',{question:$('#question').value,query:active});
+    $('#proposal output').textContent=data.error||data.query;
+    $('#use').hidden=!data.query;
+  } catch(err) { $('#proposal output').textContent=err.message; }
+  finally { $('#question').oninput(); }
+};
+$('#use').onclick=()=>{change($('#proposal output').textContent);$('#proposal').hidden=true;};
+$('#dismiss').onclick=()=>{$('#proposal').hidden=true;};
+let snapshot;
+$('#export').onclick=async ()=>{
+  const all=[...rows.values()].reverse(), query=active;
+  let filtered=all;
+  const version=revision;
+  $('#export').disabled=true;
+  try {
+    if (needsFilter()) {
+      const data=await filterRows(query,all);
+      if (data.error) throw Error(data.error);
+      filtered=data.matched.map(i=>all[i]);
+    }
+  } catch {
+    if (all.every(r=>r.checked===query)) filtered=all.filter(r=>r.match);
+    else filtered=null;
+  } finally {
+    if (version===revision) $('#export').disabled=false;
+  }
+  if (version!==revision) return;
+  const terms=[query,$('#inbound').checked?'Inbound only':'',pair?.join(' to '),mapView && !$('#dns').checked?'Excluding DNS':''];
+  snapshot={all,filtered,query:terms.filter(Boolean).join(' · ')};
+  $('#scope').options[0].disabled=!filtered;
+  $('#scope').value='filtered';
+  $('#scope').onchange();
+  $('#download').showModal();
+};
+$('#scope').onchange=()=>{
+  const count=snapshot[$('#scope').value]?.length??0;
+  const label=$('#scope').value==='all'?'All retained':snapshot.query||'No active filter';
+  $('#snapshot').textContent=count+' exchanges · '+label;
+  if (!snapshot.filtered && $('#scope').value==='filtered') $('#snapshot').textContent+=' · The filter is offline. Select all retained rows explicitly to continue.';
+  $('#save').disabled=!count;
+};
+$('#download').onclose=()=>{snapshot=null;};
+$('#save').onclick=()=>{
+  const lines=snapshot[$('#scope').value].map(r=>r.raw);
+  const format=$('#format').value, json=format==='json';
+  const file=new Blob([json?'[\n'+lines.join(',\n')+'\n]\n':lines.join('\n')+'\n'],
+    {type:json?'application/json':'application/x-ndjson'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(file);
+  a.download='kaleido-traffic-'+$('#scope').value+'-'+Date.now()+'.'+format;
+  a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  $('#download').close();
+};
+$('#close').onclick=()=>$('#details').close();
+$('#clear').onclick=()=>{
+  revision++; clearTimeout(debounce); $('#export').disabled=false;
+  rows.clear();graph=null;focusKey=null;bytes=missed=0;dirty=true;status();render();
+};
+init().catch(e=>showError(e.message));
+setInterval(tick,500);
+if (!targets.length) status();
+targets.forEach(subscribe);
+</script>
+</html>
