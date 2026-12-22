@@ -1476,7 +1476,11 @@ fn preferences_about_checks_for_updates() {
     use kaleido::update::{Asset, Release, State};
     let mut h = harness(1280.0, 800.0);
     open_prefs_section(&mut h, "About");
-    for label in ["Installed version", "Check for updates"] {
+    for label in [
+        "Installed version",
+        "Install updates automatically",
+        "Check for updates",
+    ] {
         assert!(
             h.query_all_by_label_contains(label).next().is_some(),
             "the About page has no {label:?}"

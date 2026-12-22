@@ -49,6 +49,9 @@ pub struct Settings {
     pub window_fitted: bool,
     pub log_tail_lines: i64,
     pub log_timestamps: bool,
+    /// Installs a new release as soon as it is found, where that needs no password. Off, Kaleido
+    /// only says that one is out.
+    pub auto_update: bool,
     pub terminal_font_size: f32,
     pub terminal_font_family: String,
     pub log_font_size: f32,
@@ -234,6 +237,7 @@ impl Default for Settings {
             // Same initial window as Lens' pod log view.
             log_tail_lines: 500,
             log_timestamps: false,
+            auto_update: true,
             terminal_font_size: 13.0,
             terminal_font_family: crate::theme::DEFAULT_TERMINAL_FONT.into(),
             log_font_size: 12.5,

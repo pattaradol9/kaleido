@@ -64,7 +64,9 @@ Builds are not code-signed, so macOS Gatekeeper and Windows SmartScreen warn on 
 
 Kaleido checks GitHub for a newer release at launch, and on demand from **About**, **Preferences > About**, or the tray menu (**Check for updates**).
 
-A published build installs a newer release as soon as it finds one: it downloads the file for this copy, verifies its SHA-256 checksum against GitHub's asset digest and swaps it in, with nothing to click. The new version runs from the next start; **Restart now** switches at once. No installer is run.
+A published build installs a newer release as soon as it finds one: it downloads the file for this copy, checks it against the release's signed manifest, runs the new program once to see that it starts, and swaps it in, with nothing to click. The new version runs from the next start; **Restart now** switches at once. No installer is run. Turn this off with **Install updates automatically** in **Preferences > About**.
+
+The program replaced is kept until the new one has stayed up for ten seconds or been closed normally. If a new version fails to get that far twice, the third start puts the previous one back and that version is not installed unasked again. This does not apply to installs that need a password.
 
 | Installed as | Update |
 | --- | --- |
@@ -74,6 +76,10 @@ A published build installs a newer release as soon as it finds one: it downloads
 | Windows NSIS `-setup.exe` or `.zip` | `kaleido.exe` is replaced from the `.zip`. The version under Windows **Installed apps** stays that of the installer. |
 | Linux `.deb` or pacman | **Download and install** asks for your password, since root owns the program. |
 | Windows `.msi`, or any folder you can't write to (except Linux above) | **Download** saves the file to your Downloads folder to install by hand. |
+
+A release is installed only if `kaleido-update.txt`, which lists its version and every file's SHA-256, carries a valid Ed25519 signature. **Download** to the Downloads folder checks GitHub's checksum only.
+
+The release workflow signs with the `KALEIDO_UPDATE_KEY` repository secret, an Ed25519 private key in PEM form whose public half is `PUBLIC_KEY` in `src/update/signed.rs`. Without it the release fails. Keep a backup of the key: installed copies accept no other, so losing it means every user has to update by hand once.
 
 A development build never replaces itself on its own. On Apple Silicon Macs running the Intel build under Rosetta, Kaleido picks the native Apple Silicon `.dmg`.
 
@@ -260,7 +266,7 @@ executables. A new style also needs an entry in `src/app_icon.rs`.
 - `src/loadtest/` and `src/ui/loadtest/`: the Load Test page (checks, running k6, recording, reports).
 - `src/security/` and `src/ui/security/`: Security Advisor and CIS Benchmarks (scanning, findings, auto-fix patches).
 - `src/ai/` and `src/ui/chat.rs`: AI Assistant (provider clients, tool calling, chat UI).
-- `src/update.rs`: GitHub release checker, checksum verification, and in-place updater (`src/update/mac.rs` for the app bundle).
+- `src/update.rs`: GitHub release checker and in-place updater, with `src/update/signed.rs` (release signatures), `rollback.rs` (going back to the previous version) and `mac.rs` (the app bundle).
 - `src/term.rs`: PTY and pod-exec sessions feeding a vt100 parser. `src/ui/terminal.rs` draws it.
 - `src/ui/`: catalog and hotbar, cluster frame, lists, details drawer, dock, overviews, Helm,
   command palette and preferences. `src/ui/mod.rs` holds the shared widgets and the spacing,

@@ -182,7 +182,7 @@ pub fn show(root: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>) {
                     Section::Kubeconfig => changed |= kubeconfig(ui, app, actions, &p),
                     Section::Clusters => changed |= clusters(ui, app, &p),
                     Section::Resources => resources(ui, app, &p),
-                    Section::About => about(ui, app, actions, &p),
+                    Section::About => changed |= about(ui, app, actions, &p),
                 }
                 ui.add_space(space::XL);
             });
@@ -3093,7 +3093,7 @@ fn clusters(ui: &mut egui::Ui, app: &mut App, p: &Palette) -> bool {
 }
 
 /// The logo, the version and the update check.
-fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) {
+fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palette) -> bool {
     use crate::update::State;
 
     app.update.poll();
@@ -3115,8 +3115,24 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
     ui.add_space(space::XL);
 
     let mut next = None;
+    let mut changed = false;
     group(ui, p, "Updates", |ui| {
         fact(ui, p, "Installed version", "", env!("CARGO_PKG_VERSION"));
+        changed |= setting(
+            ui,
+            p,
+            "Install updates automatically",
+            "When off, Kaleido only says that a new version is out",
+            |ui| {
+                let on = &mut app.settings.auto_update;
+                let response = super::checkbox(ui, on, "", p);
+                // The row's title is the box's name.
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, "Install updates automatically")
+                });
+                response.changed()
+            },
+        );
         let state = &app.update;
         let (title, color, hint) = match state {
             State::Idle => (
@@ -3130,6 +3146,10 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
                 "A new version is available",
                 p.accent,
                 match &r.archive {
+                    _ if crate::update::failed_to_start(&r.version) => format!(
+                        "Version {} didn't start on this computer, so it isn't installed on its own.",
+                        r.version
+                    ),
                     Some(asset) if crate::update::can_install(asset) => {
                         format!("Version {} can be installed here.", r.version)
                     }
@@ -3256,6 +3276,7 @@ fn about(ui: &mut egui::Ui, app: &mut App, actions: &mut Vec<Action>, p: &Palett
             }
         });
     }
+    changed
 }
 
 /// What the app uses of the machine, and what it is holding on to for the clusters.
