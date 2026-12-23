@@ -286,6 +286,7 @@ fn kind_columns(key: &str) -> Vec<ColumnDef> {
             col("Type", 200.0, |o, _| Cell::text(str_at(o, "/type"))),
         ],
         "HorizontalPodAutoscaler.autoscaling" => vec![
+            col("Metrics", 200.0, |o, _| Cell::text(hpa_metrics(o))),
             col("Min Pods", 70.0, |o, _| {
                 opt_num(i64_at(o, "/spec/minReplicas").or(Some(1)))
             }),
@@ -788,6 +789,81 @@ pub fn default_sort(key: &str, columns: &[ColumnDef]) -> (usize, bool) {
     (0, false)
 }
 
+/// Configured and current metrics of an HPA as `(label, reading)` pairs, shared by table and drawer.
+pub fn hpa_metric_entries(obj: &DynamicObject) -> Vec<(String, String)> {
+    let specs = arr_at(obj, "/spec/metrics");
+    if specs.is_empty() {
+        // Fallback for autoscaling/v1 HPAs.
+        return match i64_at(obj, "/spec/targetCPUUtilizationPercentage") {
+            Some(target) => {
+                let current = i64_at(obj, "/status/currentCPUUtilizationPercentage")
+                    .map_or_else(|| "<unknown>".to_string(), |v| format!("{v}%"));
+                vec![("cpu".to_string(), format!("{current}/{target}%"))]
+            }
+            None => Vec::new(),
+        };
+    }
+    let currents = arr_at(obj, "/status/currentMetrics");
+    specs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, spec)| {
+            let ty = vstr(spec, "/type");
+            let (section, name_path) = match ty {
+                "Resource" => ("resource", "/resource/name"),
+                "ContainerResource" => ("containerResource", "/containerResource/name"),
+                "Pods" => ("pods", "/pods/metric/name"),
+                "Object" => ("object", "/object/metric/name"),
+                "External" => ("external", "/external/metric/name"),
+                _ => return None,
+            };
+            let name = vstr(spec, name_path);
+            let target_base = format!("/{section}/target");
+            let current = currents
+                .iter()
+                .find(|c| vstr(c, "/type") == ty && vstr(c, name_path) == name)
+                .or_else(|| currents.get(idx).filter(|c| vstr(c, "/type") == ty));
+            let cur_base = format!("/{section}/current");
+            let reading = if let Some(target) = vi64(spec, &format!("{target_base}/averageUtilization")) {
+                let cur = current
+                    .and_then(|c| vi64(c, &format!("{cur_base}/averageUtilization")))
+                    .map_or_else(|| "<unknown>".to_string(), |v| format!("{v}%"));
+                format!("{cur}/{target}%")
+            } else {
+                let target = ["averageValue", "value"]
+                    .iter()
+                    .map(|k| vstr(spec, &format!("{target_base}/{k}")))
+                    .find(|v| !v.is_empty())
+                    .unwrap_or("–");
+                let cur = current
+                    .and_then(|c| {
+                        ["averageValue", "value"]
+                            .iter()
+                            .map(|k| vstr(c, &format!("{cur_base}/{k}")))
+                            .find(|v| !v.is_empty())
+                    })
+                    .unwrap_or("<unknown>");
+                format!("{cur}/{target}")
+            };
+            let label = if name.is_empty() { ty } else { name };
+            Some((label.to_string(), reading))
+        })
+        .collect()
+}
+
+/// Summarizes an HPA's configured and current metrics (e.g. `cpu: 45%/80%, memory: 60%/70%`).
+fn hpa_metrics(obj: &DynamicObject) -> String {
+    let parts: Vec<String> = hpa_metric_entries(obj)
+        .into_iter()
+        .map(|(name, reading)| format!("{name}: {reading}"))
+        .collect();
+    if parts.is_empty() {
+        "–".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,5 +948,50 @@ mod tests {
     fn natural_sort() {
         assert_eq!(natural_cmp("pod-2", "pod-10"), Ordering::Less);
         assert_eq!(natural_cmp("Pod-a", "pod-b"), Ordering::Less);
+    }
+
+    #[test]
+    fn hpa_metrics_formats_v2_and_v1() {
+        let v2: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "web"},
+            "spec": {
+                "metrics": [
+                    {"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 80}}},
+                    {"type": "Resource", "resource": {"name": "memory", "target": {"type": "AverageValue", "averageValue": "512Mi"}}},
+                    {"type": "Pods", "pods": {"metric": {"name": "http_rps"}, "target": {"type": "AverageValue", "averageValue": "100"}}}
+                ]
+            },
+            "status": {
+                "currentMetrics": [
+                    {"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": 45}}},
+                    {"type": "Pods", "pods": {"metric": {"name": "http_rps"}, "current": {"averageValue": "120"}}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            hpa_metrics(&v2),
+            "cpu: 45%/80%, memory: <unknown>/512Mi, http_rps: 120/100"
+        );
+
+        let v1: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "autoscaling/v1",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "legacy"},
+            "spec": {"targetCPUUtilizationPercentage": 70},
+            "status": {"currentCPUUtilizationPercentage": 35}
+        }))
+        .unwrap();
+        assert_eq!(hpa_metrics(&v1), "cpu: 35%/70%");
+
+        let empty: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "empty"}
+        }))
+        .unwrap();
+        assert_eq!(hpa_metrics(&empty), "–");
     }
 }

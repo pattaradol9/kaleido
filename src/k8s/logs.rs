@@ -61,6 +61,10 @@ pub struct LogBuffer {
     pub first_line: usize,
     /// The pods discovered for a deployment, including pods that haven't produced a log yet.
     pub pods: Option<Vec<String>>,
+    /// The containers discovered for a deployment, across its pods.
+    pub containers: Option<Vec<String>>,
+    /// The containers discovered for each pod in a deployment.
+    pub pod_containers: Option<std::collections::BTreeMap<String, Vec<String>>>,
     pub error: Option<String>,
     pub finished: bool,
     pub revision: u64,
@@ -70,6 +74,7 @@ pub struct LogBuffer {
 pub struct LogLine {
     pub text: String,
     pub pod: Option<Arc<str>>,
+    pub container: Option<Arc<str>>,
 }
 
 pub struct LogStream {
@@ -134,18 +139,33 @@ async fn read_logs(
         LogTarget::Pod { name, container } => {
             params.container = Some(container.clone()).filter(|c| !c.is_empty());
             let stream = api.log_stream(name, &params).await?;
-            pump(lossy_lines(Box::pin(stream)), out, None, repaint).await
+            pump(lossy_lines(Box::pin(stream)), out, None, None, repaint).await
         }
         LogTarget::Deployment { uid, .. } => {
             let sources = deployment_sources(client, &api, &query.namespace, uid).await?;
-            out.lock().unwrap().pods = Some(
-                sources
-                    .iter()
-                    .map(|(pod, _)| pod.to_owned())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-            );
+            let mut pods = BTreeSet::new();
+            let mut containers = BTreeSet::new();
+            let mut pod_containers: std::collections::BTreeMap<String, BTreeSet<String>> =
+                std::collections::BTreeMap::new();
+            for (pod, container) in &sources {
+                pods.insert(pod.to_owned());
+                containers.insert(container.to_owned());
+                pod_containers
+                    .entry(pod.to_owned())
+                    .or_default()
+                    .insert(container.to_owned());
+            }
+            {
+                let mut buf = out.lock().unwrap();
+                buf.pods = Some(pods.into_iter().collect());
+                buf.containers = Some(containers.into_iter().collect());
+                buf.pod_containers = Some(
+                    pod_containers
+                        .into_iter()
+                        .map(|(p, cs)| (p, cs.into_iter().collect()))
+                        .collect(),
+                );
+            }
             ctx.request_repaint();
             // Bound connection setup. Once opened, every stream can be followed concurrently.
             let requests = Semaphore::new(CONCURRENT_LOG_REQUESTS);
@@ -157,6 +177,7 @@ async fn read_logs(
                     let (api, requests, repaint) = (&api, &requests, &repaint);
                     async move {
                         let pod: Arc<str> = pod.into();
+                        let container_arc: Arc<str> = container.clone().into();
                         let source = format!("[{pod}/{container}]");
                         let result = async {
                             let permit = requests.acquire().await?;
@@ -166,11 +187,16 @@ async fn read_logs(
                             drop(permit);
                             let lines =
                                 lossy_lines(Box::pin(stream)).map(|line| line.map(|line| format!("{source} {line}")));
-                            pump(lines, out, Some(&pod), repaint).await
+                            pump(lines, out, Some(&pod), Some(&container_arc), repaint).await
                         }
                         .await;
                         if let Err(err) = result {
-                            publish(out, [format!("{source} Couldn't read logs: {err:#}")], Some(&pod));
+                            publish(
+                                out,
+                                [format!("{source} Couldn't read logs: {err:#}")],
+                                Some(&pod),
+                                Some(&container_arc),
+                            );
                             ctx.request_repaint();
                         }
                     }
@@ -241,13 +267,19 @@ fn controller_uid<'a>(meta: &'a ObjectMeta, kind: &str) -> Option<&'a str> {
         .map(|owner| owner.uid.as_str())
 }
 
-fn publish(out: &Mutex<LogBuffer>, lines: impl IntoIterator<Item = String>, pod: Option<&Arc<str>>) {
+fn publish(
+    out: &Mutex<LogBuffer>,
+    lines: impl IntoIterator<Item = String>,
+    pod: Option<&Arc<str>>,
+    container: Option<&Arc<str>>,
+) {
     let mut buf = out.lock().unwrap();
     for text in lines {
         buf.total_bytes = buf.total_bytes.saturating_add(text.len());
         buf.lines.push_back(Arc::new(LogLine {
             text,
             pod: pod.cloned(),
+            container: container.cloned(),
         }));
     }
     let mut dropped = 0usize;
@@ -271,6 +303,7 @@ async fn pump(
     mut lines: impl Stream<Item = std::io::Result<String>> + Unpin,
     out: &Mutex<LogBuffer>,
     pod: Option<&Arc<str>>,
+    container: Option<&Arc<str>>,
     repaint: impl Fn(),
 ) -> anyhow::Result<()> {
     let mut batch = Vec::new();
@@ -292,7 +325,7 @@ async fn pump(
                 None => break,
             }
         }
-        publish(out, batch.drain(..), pod);
+        publish(out, batch.drain(..), pod, container);
         repaint();
         if let Some(result) = ended {
             return result.map_err(Into::into);
@@ -469,7 +502,7 @@ mod tests {
         // Lines and end are all there at once, so the end is met while draining.
         let reader = futures::io::Cursor::new(b"one\ntwo\nthree\n".to_vec());
         let out = Mutex::new(LogBuffer::default());
-        pump(lossy_lines(reader), &out, None, || {}).await.unwrap();
+        pump(lossy_lines(reader), &out, None, None, || {}).await.unwrap();
         assert!(
             out.lock()
                 .unwrap()
@@ -480,7 +513,7 @@ mod tests {
         );
 
         let empty = futures::io::Cursor::new(Vec::new());
-        pump(lossy_lines(empty), &out, None, || {}).await.unwrap();
+        pump(lossy_lines(empty), &out, None, None, || {}).await.unwrap();
         assert_eq!(out.lock().unwrap().lines.len(), 3);
     }
 
@@ -492,7 +525,7 @@ mod tests {
             Err(std::io::Error::other("connection reset")),
         ]);
         let out = Mutex::new(LogBuffer::default());
-        let err = pump(lines, &out, None, || {}).await.unwrap_err();
+        let err = pump(lines, &out, None, None, || {}).await.unwrap_err();
         assert!(err.to_string().contains("connection reset"), "{err}");
         assert!(
             out.lock()
@@ -508,7 +541,7 @@ mod tests {
     async fn only_the_newest_lines_are_kept() {
         let lines = futures::stream::iter((0..MAX_LINES + 5).map(|n| Ok(n.to_string())));
         let out = Mutex::new(LogBuffer::default());
-        pump(lines, &out, None, || {}).await.unwrap();
+        pump(lines, &out, None, None, || {}).await.unwrap();
         let buf = out.lock().unwrap();
         assert_eq!(buf.lines.len(), MAX_LINES);
         assert_eq!(buf.lines.front().map(|line| line.text.as_str()), Some("5"));

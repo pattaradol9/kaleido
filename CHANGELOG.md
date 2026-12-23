@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.1-beta.12 — 2026-12-24
+
+### Added
+- Pod drawer header includes an icon button to jump directly to its owning Deployment drawer (resolved directly or through its ReplicaSet).
+- Horizontal Pod Autoscalers list shows a `Metrics` column directly after `Namespace` with current and target values.
+- Horizontal Pod Autoscaler drawer displays a summary card (replicas, min/max pods, linked target), `Metrics`, and an `Advisor` section with min-pod standby recommendations and notes.
+- Deployment logs include equal-width multi-select checkbox dropdowns to filter by one or more pods and containers.
+- Traffic web view includes a Pause/Resume control that freezes updates and queues incoming exchanges until resumed.
+
+### Changed
+- Traffic web view replaces the `Node` column with `User-Agent`, adds the Kaleido logo to the header, refreshes component styling, and aligns main content margins evenly with the header. Upgrade existing agents to 0.0.1-beta.4 to get the updated web view.
+
 ## 0.0.1-beta.11 — 2026-12-23
 
 ### Added

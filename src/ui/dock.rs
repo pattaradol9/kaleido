@@ -1,7 +1,7 @@
 //! The bottom dock: terminals, pod logs and YAML editors as tabs, like Lens' dock.
 
 use super::{margin_xy, size, space};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align, Layout, Margin, RichText};
@@ -32,7 +32,8 @@ pub struct LogsTab {
     pub query: LogQuery,
     pub containers: Vec<String>,
     stream: LogStream,
-    selected_pod: Option<String>,
+    selected_pods: BTreeSet<String>,
+    selected_containers: BTreeSet<String>,
     search: LogSearch,
     wrap: bool,
     /// The query the current stream was started with; a change restarts the stream.
@@ -71,7 +72,8 @@ struct LogRow {
 
 #[derive(Default)]
 struct LogIndex {
-    pod: Option<String>,
+    pods: BTreeSet<String>,
+    containers: BTreeSet<String>,
     next: usize,
     rows: VecDeque<LogRow>,
     wrapped: WrappedRows,
@@ -81,13 +83,15 @@ impl LogIndex {
     fn update(
         &mut self,
         buffer: &Mutex<LogBuffer>,
-        pod: Option<&str>,
+        pods: &BTreeSet<String>,
+        containers: &BTreeSet<String>,
         pattern: Option<&regex::Regex>,
         mode: Option<LogSearchMode>,
     ) {
-        if self.pod.as_deref() != pod {
+        if &self.pods != pods || &self.containers != containers {
             *self = Self {
-                pod: pod.map(str::to_owned),
+                pods: pods.clone(),
+                containers: containers.clone(),
                 ..Default::default()
             };
         }
@@ -112,7 +116,10 @@ impl LogIndex {
         }
         let mut through = self.rows.back().map_or(0, |r| r.through);
         for (i, line) in added.into_iter().enumerate() {
-            if pod.is_some() && line.pod.as_deref() != pod {
+            if !pods.is_empty() && !line.pod.as_deref().is_some_and(|p| pods.contains(p)) {
+                continue;
+            }
+            if !containers.is_empty() && !line.container.as_deref().is_some_and(|c| containers.contains(c)) {
                 continue;
             }
             let matches = match mode {
@@ -329,7 +336,8 @@ impl DockKind {
             query,
             containers,
             stream,
-            selected_pod: None,
+            selected_pods: BTreeSet::new(),
+            selected_containers: BTreeSet::new(),
             search: LogSearch::default(),
             wrap: false,
         }))
@@ -736,11 +744,11 @@ fn logs_tab(
                 log_toggle(ui, super::Icon::Play, "Follow", &mut l.query.follow, p);
                 super::number_field(ui, &mut l.query.tail_lines, 0..=100_000, 50.0, 80.0, p);
                 ui.label(RichText::new("Tail lines").color(p.muted));
-                let source_width = (ui.available_width() * 0.5).min(super::width::LOG_SOURCE_PICKER);
-                ui.scope(|ui| {
-                    ui.set_max_width(source_width);
-                    match &mut l.query.target {
-                        LogTarget::Pod { container, .. } => {
+                match &mut l.query.target {
+                    LogTarget::Pod { container, .. } => {
+                        let source_width = (ui.available_width() * 0.5).min(super::width::LOG_SOURCE_PICKER);
+                        ui.scope(|ui| {
+                            ui.set_max_width(source_width);
                             if l.containers.len() > 1 {
                                 let current = container.clone();
                                 log_source_menu(ui, &current, source_width, p, |ui| {
@@ -754,15 +762,51 @@ fn logs_tab(
                                 ui.add(egui::Label::new(RichText::new(container.as_str()).color(p.muted)).truncate())
                                     .on_hover_text(container.as_str());
                             }
-                        }
-                        LogTarget::Deployment { .. } => {
-                            let pods = l.stream.buffer.lock().unwrap().pods.clone();
-                            if log_pod_select(ui, &mut l.selected_pod, pods.as_deref(), source_width, p) {
-                                l.search.active = None;
+                        });
+                    }
+                    LogTarget::Deployment { .. } => {
+                        let (pods, containers, pod_containers) = {
+                            let buf = l.stream.buffer.lock().unwrap();
+                            (buf.pods.clone(), buf.containers.clone(), buf.pod_containers.clone())
+                        };
+                        let filtered_containers: Option<Vec<String>> = match pod_containers.as_ref() {
+                            Some(map) if !l.selected_pods.is_empty() => {
+                                let mut set = BTreeSet::new();
+                                for pod in &l.selected_pods {
+                                    if let Some(cs) = map.get(pod) {
+                                        set.extend(cs.iter().cloned());
+                                    }
+                                }
+                                Some(set.into_iter().collect())
                             }
+                            _ => containers,
+                        };
+                        let picker_width =
+                            ((ui.available_width() - space::S) * 0.32).min(super::width::LOG_SOURCE_PICKER);
+                        if log_multi_select(
+                            ui,
+                            &mut l.selected_containers,
+                            filtered_containers.as_deref(),
+                            "All containers",
+                            "containers",
+                            picker_width,
+                            p,
+                        ) {
+                            l.search.active = None;
+                        }
+                        if log_multi_select(
+                            ui,
+                            &mut l.selected_pods,
+                            pods.as_deref(),
+                            "All pods",
+                            "pods",
+                            picker_width,
+                            p,
+                        ) {
+                            l.search.active = None;
                         }
                     }
-                });
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let source = format!("{}/{}", l.query.namespace, l.query.target.name());
                     let mut path = egui::text::LayoutJob::default();
@@ -796,7 +840,14 @@ fn logs_tab(
     if let Some(err) = error {
         ui.colored_label(p.error, err);
     }
-    let results = log_search(ui, &mut l.search, &l.stream.buffer, l.selected_pod.as_deref(), p);
+    let results = log_search(
+        ui,
+        &mut l.search,
+        &l.stream.buffer,
+        &l.selected_pods,
+        &l.selected_containers,
+        p,
+    );
     let resume = back_to_bottom || results.cleared;
     if resume {
         l.query.follow = true;
@@ -838,31 +889,59 @@ fn log_source_menu(ui: &mut egui::Ui, label: &str, width: f32, p: &Palette, add:
     });
 }
 
-fn log_pod_select(
+fn log_multi_select(
     ui: &mut egui::Ui,
-    selection: &mut Option<String>,
+    selection: &mut BTreeSet<String>,
     sources: Option<&[String]>,
+    all_label: &str,
+    plural: &str,
     width: f32,
     p: &Palette,
 ) -> bool {
-    let pods = sources.unwrap_or_default();
+    let items = sources.unwrap_or_default();
     let mut changed = false;
-    if sources.is_some() && selection.as_ref().is_some_and(|name| pods.binary_search(name).is_err()) {
-        *selection = None;
-        changed = true;
+    if sources.is_some() {
+        let before = selection.len();
+        selection.retain(|name| items.binary_search(name).is_ok());
+        changed |= selection.len() != before;
     }
-    let current = selection.as_deref();
-    let mut picked = current;
-    log_source_menu(ui, current.unwrap_or("All pods"), width, p, |ui| {
-        ui.selectable_value(&mut picked, None, "All pods");
-        for name in pods {
-            ui.selectable_value(&mut picked, Some(name.as_str()), name);
-        }
+    let label = match selection.len() {
+        0 => all_label.to_string(),
+        1 => selection.iter().next().cloned().unwrap_or_default(),
+        n => format!("{n} {plural}"),
+    };
+    super::select_multi(ui, &label, width, p, |ui| {
+        ui.set_max_width(ui.min_rect().width());
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = space::XS;
+                let mut all = selection.is_empty();
+                if super::checkbox(ui, &mut all, all_label, p).changed() {
+                    selection.clear();
+                    changed = true;
+                }
+                if !items.is_empty() {
+                    ui.separator();
+                }
+                for name in items {
+                    let mut checked = selection.contains(name);
+                    if super::checkbox(ui, &mut checked, name, p).changed() {
+                        if checked {
+                            selection.insert(name.clone());
+                        } else {
+                            selection.remove(name);
+                        }
+                        if !items.is_empty() && selection.len() == items.len() {
+                            selection.clear();
+                        }
+                        changed = true;
+                    }
+                }
+            });
     });
-    if picked != current {
-        *selection = picked.map(str::to_owned);
-        changed = true;
-    }
     changed
 }
 
@@ -870,7 +949,8 @@ fn log_search(
     ui: &mut egui::Ui,
     search: &mut LogSearch,
     buffer: &Mutex<LogBuffer>,
-    selected_pod: Option<&str>,
+    selected_pods: &BTreeSet<String>,
+    selected_containers: &BTreeSet<String>,
     p: &Palette,
 ) -> LogSearchResults {
     ui.horizontal_wrapped(|ui| {
@@ -940,7 +1020,8 @@ fn log_search(
         }
         search.index.update(
             buffer,
-            selected_pod,
+            selected_pods,
+            selected_containers,
             search.pattern.as_ref(),
             has_query.then_some(search.mode),
         );
@@ -1853,6 +1934,7 @@ mod tests {
                         _ => "context".into(),
                     },
                     pod: None,
+                    container: None,
                 }),
                 through: usize::from(id >= 50),
                 matches: usize::from(id == 50),
@@ -1921,6 +2003,7 @@ mod tests {
             buffer.lines.push_back(Arc::new(LogLine {
                 text: text.into(),
                 pod: None,
+                container: None,
             }));
         }
         let buffer = Mutex::new(buffer);
@@ -1939,7 +2022,7 @@ mod tests {
                             return;
                         }
                         let p = &crate::theme::THEMES[0].palette;
-                        let results = log_search(ui, search, &buffer, None, p);
+                        let results = log_search(ui, search, &buffer, &BTreeSet::new(), &BTreeSet::new(), p);
                         log_rows(
                             ui,
                             &mut search.index,
@@ -2013,6 +2096,7 @@ mod tests {
             Arc::new(LogLine {
                 text: format!("request {i} served"),
                 pod: None,
+                container: None,
             })
         };
         for wrap in [false, true] {
@@ -2030,7 +2114,7 @@ mod tests {
                             return;
                         }
                         let p = &crate::theme::THEMES[0].palette;
-                        let results = log_search(ui, search, &buffer, None, p);
+                        let results = log_search(ui, search, &buffer, &BTreeSet::new(), &BTreeSet::new(), p);
                         log_rows(
                             ui,
                             &mut search.index,
@@ -2097,17 +2181,20 @@ mod tests {
             buffer.lines.push_back(Arc::new(LogLine {
                 text: text.into(),
                 pod: Some(pod.clone()),
+                container: None,
             }));
         }
         buffer.lines.extend((0..100).map(|i| {
             Arc::new(LogLine {
                 text: format!("intervening line {i}"),
                 pod: Some(pod_a.clone()),
+                container: None,
             })
         }));
         buffer.lines.push_back(Arc::new(LogLine {
             text: "last error".into(),
             pod: Some(pod_a),
+            container: None,
         }));
 
         let pods = buffer.pods.clone();
@@ -2119,16 +2206,24 @@ mod tests {
                 .with_max_steps(20)
                 .with_size(egui::vec2(760.0, 360.0))
                 .build_ui_state(
-                    |ui, (search, pod): &mut (LogSearch, Option<String>)| {
+                    |ui, (search, pods_sel): &mut (LogSearch, BTreeSet<String>)| {
                         if std::mem::take(&mut load_fonts) {
                             crate::theme::install_fonts(ui.ctx());
                             return;
                         }
                         let p = &crate::theme::THEMES[0].palette;
-                        if log_pod_select(ui, pod, pods.as_deref(), super::super::width::LOG_SOURCE_PICKER, p) {
+                        if log_multi_select(
+                            ui,
+                            pods_sel,
+                            pods.as_deref(),
+                            "All pods",
+                            "pods",
+                            super::super::width::LOG_SOURCE_PICKER,
+                            p,
+                        ) {
                             search.active = None;
                         }
-                        let results = log_search(ui, search, &buffer, pod.as_deref(), p);
+                        let results = log_search(ui, search, &buffer, pods_sel, &BTreeSet::new(), p);
                         log_rows(
                             ui,
                             &mut search.index,
@@ -2145,12 +2240,14 @@ mod tests {
                             p,
                         );
                     },
-                    (LogSearch::default(), None),
+                    (LogSearch::default(), BTreeSet::new()),
                 );
             h.run();
             h.get_by_label("All pods").click();
             h.run();
             h.get_by_label("pod-a").click();
+            h.run();
+            h.key_press(egui::Key::Escape);
             h.run();
             let input = h.get_by(|node| node.placeholder() == Some("Search logs"));
             input.focus();
@@ -2217,6 +2314,7 @@ mod tests {
             Arc::new(LogLine {
                 text: text.into(),
                 pod: None,
+                container: None,
             })
         };
         let buffer = Mutex::new(LogBuffer {
@@ -2225,7 +2323,15 @@ mod tests {
         });
         let mut index = LogIndex::default();
         let pattern = regex::Regex::new("x").unwrap();
-        let update = |index: &mut LogIndex| index.update(&buffer, None, Some(&pattern), Some(LogSearchMode::Search));
+        let update = |index: &mut LogIndex| {
+            index.update(
+                &buffer,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                Some(&pattern),
+                Some(LogSearchMode::Search),
+            )
+        };
         update(&mut index);
         update(&mut index);
         assert_eq!(index.rows.len(), 3);

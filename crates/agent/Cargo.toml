@@ -1,6 +1,6 @@
 [package]
 name = "kaleido-agent"
-version = "0.0.1-beta.3"
+version = "0.0.1-beta.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "Captures pod traffic on a node and streams it to the Kaleido app"

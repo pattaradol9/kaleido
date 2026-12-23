@@ -478,8 +478,10 @@ fn contents(
                 })
                 .show(ui, |ui| match view.details_view.tab {
                     Tab::Overview => {
-                        // Pods and workloads open on a summary of their state; metadata comes after.
-                        let summary_first = matches!(target.key.as_str(), "Pod") || is_workload(&target.key);
+                        // Pods, HPAs and workloads open on a summary of their state; metadata comes after.
+                        let summary_first =
+                            matches!(target.key.as_str(), "Pod" | "HorizontalPodAutoscaler.autoscaling")
+                                || is_workload(&target.key);
                         if !summary_first {
                             metadata(ui, view, conn, &obj, p, actions);
                         }
@@ -593,6 +595,16 @@ fn header(
                         name: target.name.clone(),
                         uid: uid.clone(),
                     });
+                }
+                if target.key == "Pod"
+                    && let Some(deploy) = pod_deployment(conn, obj)
+                    && super::icon_button(ui, super::Icon::Layers, &format!("Open Deployment {deploy}"), p).clicked()
+                {
+                    actions.push(Action::Select(ObjRef::new(
+                        "Deployment.apps",
+                        &target.namespace,
+                        &deploy,
+                    )));
                 }
                 if target.key == "Service" {
                     service_forward(ui, conn, target, obj, forwards, p, actions);
@@ -727,6 +739,39 @@ fn owner_key(kind: &str) -> Option<&'static str> {
         "Node" => "Node",
         _ => return None,
     })
+}
+
+/// The Deployment that owns a pod, either directly or through its ReplicaSet.
+fn pod_deployment(conn: &Connection, obj: &DynamicObject) -> Option<String> {
+    conn.resource("Deployment.apps")?;
+    let ns = util::namespace(obj);
+    let rs_store = conn.store("ReplicaSet.apps");
+    let deploy_store = conn.store("Deployment.apps");
+    resolve_pod_deployment(
+        obj,
+        |name| rs_store.as_ref().and_then(|s| s.get(ns, name)),
+        |name| deploy_store.as_ref().and_then(|s| s.get(ns, name)).is_some(),
+    )
+}
+
+fn resolve_pod_deployment(
+    obj: &DynamicObject,
+    rs_lookup: impl FnOnce(&str) -> Option<Arc<DynamicObject>>,
+    deploy_exists: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let (kind, owner) = util::controlled_by(obj)?;
+    if kind == "Deployment" {
+        return Some(owner);
+    }
+    if kind != "ReplicaSet" {
+        return None;
+    }
+    if let Some(rs) = rs_lookup(&owner) {
+        return util::controlled_by(&rs).and_then(|(k, name)| (k == "Deployment").then_some(name));
+    }
+    // Without the ReplicaSet loaded yet, match `<deployment>-<hash>` only if that Deployment exists.
+    let (base, _) = owner.rsplit_once('-')?;
+    deploy_exists(base).then(|| base.to_string())
 }
 
 fn link(ui: &mut egui::Ui, text: &str, p: &Palette) -> bool {
@@ -1055,6 +1100,7 @@ fn specifics(
         "Node" => node(ui, conn, obj, p, actions),
         "ConfigMap" => config_map(ui, obj, p),
         "Secret" => secret(ui, view, obj, p),
+        "HorizontalPodAutoscaler.autoscaling" => hpa(ui, conn, obj, p, actions),
         "Ingress.networking.k8s.io" => ingress(ui, obj, p, actions),
         "VirtualService.networking.istio.io" => virtual_service(ui, obj, p),
         "Event" => event(ui, obj, p),
@@ -1154,6 +1200,398 @@ fn istio_labels(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &P
             });
         });
     });
+}
+
+fn hpa(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, actions: &mut Vec<Action>) {
+    let min_replicas = util::i64_at(obj, "/spec/minReplicas").unwrap_or(1);
+    let max_replicas = util::i64_at(obj, "/spec/maxReplicas");
+    let current = util::i64_at(obj, "/status/currentReplicas");
+    let desired = util::i64_at(obj, "/status/desiredReplicas");
+    let replicas = match (current, desired) {
+        (Some(c), Some(d)) => format!("{c}/{d}"),
+        (Some(c), None) => c.to_string(),
+        _ => "–".to_string(),
+    };
+    let target_kind = str_at(obj, "/spec/scaleTargetRef/kind");
+    let target_name = str_at(obj, "/spec/scaleTargetRef/name");
+    let mut target_fact = Stat::new("Target", format!("{target_kind}/{target_name}"));
+    if !target_name.is_empty()
+        && let Some(key) = owner_key(target_kind).filter(|k| conn.resource(k).is_some())
+    {
+        target_fact = target_fact.link(Action::Select(ObjRef::new(key, util::namespace(obj), target_name)));
+    }
+    summary_card(
+        ui,
+        vec![
+            Stat::new("Replicas", replicas),
+            Stat::new("Min Pods", min_replicas.to_string()),
+            Stat::new(
+                "Max Pods",
+                max_replicas.map_or_else(|| "–".to_string(), |v| v.to_string()),
+            ),
+        ],
+        vec![target_fact],
+        p,
+        actions,
+    );
+
+    let metrics = columns::hpa_metric_entries(obj);
+    section(ui, "Metrics", p);
+    super::card_rows(ui, p, |ui| {
+        if metrics.is_empty() {
+            kv(ui, "Configured", "–", p);
+        } else {
+            for (name, reading) in metrics {
+                kv(ui, &name, reading, p);
+            }
+        }
+    });
+
+    let target_workload = (!target_name.is_empty())
+        .then(|| {
+            owner_key(target_kind)
+                .and_then(|key| conn.store(key))
+                .and_then(|store| store.get(util::namespace(obj), target_name))
+        })
+        .flatten();
+    let advice = build_hpa_advice(obj, target_workload.as_deref());
+    section(ui, "Advisor", p);
+    let badge_color = p.health(advice.health);
+    super::card_rows(ui, p, |ui| {
+        super::kv_row(ui, "Goal", p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                super::pill(ui, advice.status, badge_color, p);
+                ui.label(
+                    RichText::new(format!("Standby at {min_replicas} pods"))
+                        .size(super::text::S)
+                        .color(p.muted),
+                );
+            });
+        });
+        super::kv_row(ui, "Summary", p, |ui| {
+            ui.add(egui::Label::new(RichText::new(&advice.summary).color(p.text)).wrap());
+        });
+        for (label, value) in &advice.items {
+            kv(ui, label, value, p);
+        }
+        if !advice.notes.is_empty() {
+            super::kv_row(ui, "Notes", p, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = space::XS;
+                    for note in &advice.notes {
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("• {note}")).size(super::text::S).color(p.muted))
+                                .wrap(),
+                        );
+                    }
+                });
+            });
+        }
+    });
+
+    conditions(ui, obj, p);
+}
+
+struct HpaAdvice {
+    status: &'static str,
+    health: util::Health,
+    summary: String,
+    items: Vec<(&'static str, String)>,
+    notes: Vec<String>,
+}
+
+fn round_up_cpu(millis: f64) -> f64 {
+    if millis <= 0.0 {
+        return 0.0;
+    }
+    let step = if millis < 100.0 {
+        10.0
+    } else if millis < 300.0 {
+        25.0
+    } else if millis < 1000.0 {
+        50.0
+    } else {
+        100.0
+    };
+    (millis / step).ceil() * step
+}
+
+fn round_up_bytes(bytes: f64) -> f64 {
+    if bytes <= 0.0 {
+        return 0.0;
+    }
+    let mib = 1024.0 * 1024.0;
+    let mb = bytes / mib;
+    let step = if mb < 128.0 {
+        16.0
+    } else if mb < 512.0 {
+        32.0
+    } else if mb < 1024.0 {
+        64.0
+    } else {
+        128.0
+    };
+    ((mb / step).ceil() * step) * mib
+}
+
+fn condition<'a>(obj: &'a DynamicObject, ty: &str) -> Option<&'a Value> {
+    arr_at(obj, "/status/conditions")
+        .iter()
+        .find(|c| vstr(c, "/type") == ty)
+}
+
+fn build_hpa_advice(obj: &DynamicObject, target_workload: Option<&DynamicObject>) -> HpaAdvice {
+    let min_pods = util::i64_at(obj, "/spec/minReplicas").unwrap_or(1).max(1);
+    let max_pods = util::i64_at(obj, "/spec/maxReplicas").unwrap_or(min_pods);
+    let current_pods = util::i64_at(obj, "/status/currentReplicas").unwrap_or(min_pods).max(1);
+
+    let scaling_limited = condition(obj, "ScalingLimited")
+        .is_some_and(|c| vstr(c, "/status") == "True" && vstr(c, "/reason") == "TooManyReplicas");
+    let stabilizing = condition(obj, "AbleToScale")
+        .is_some_and(|c| vstr(c, "/status") == "True" && vstr(c, "/reason") == "ScaleDownStabilized");
+
+    let mut workload_cpu_req = 0.0;
+    let mut workload_mem_req = 0.0;
+    let mut container_count = 0usize;
+    let mut has_proxy_container = false;
+    if let Some(wl) = target_workload {
+        for c in arr_at(wl, "/spec/template/spec/containers") {
+            container_count += 1;
+            let cname = vstr(c, "/name");
+            if cname.contains("proxy") {
+                has_proxy_container = true;
+            }
+            workload_cpu_req += util::cpu_millis(vstr(c, "/resources/requests/cpu"));
+            workload_mem_req += util::bytes(vstr(c, "/resources/requests/memory"));
+        }
+    }
+
+    let specs = arr_at(obj, "/spec/metrics");
+    let currents = arr_at(obj, "/status/currentMetrics");
+    let mut items = Vec::new();
+    let mut notes = Vec::new();
+    let mut needs_higher_request = false;
+    let mut uses_pod_resource_metric = false;
+    let mut low_cpu_request = false;
+
+    for (idx, spec) in specs.iter().enumerate() {
+        let ty = vstr(spec, "/type");
+        if ty != "Resource" {
+            continue;
+        }
+        uses_pod_resource_metric = true;
+        let name = vstr(spec, "/resource/name");
+        let Some(target_pct) = vi64(spec, "/resource/target/averageUtilization") else {
+            continue;
+        };
+        if target_pct <= 0 {
+            continue;
+        }
+        let current = currents
+            .iter()
+            .find(|c| vstr(c, "/type") == "Resource" && vstr(c, "/resource/name") == name)
+            .or_else(|| currents.get(idx).filter(|c| vstr(c, "/type") == "Resource"));
+        let Some(current) = current else {
+            continue;
+        };
+        let cur_pct = vi64(current, "/resource/current/averageUtilization").unwrap_or(0);
+
+        if name == "cpu" {
+            let cur_avg_m = util::cpu_millis(vstr(current, "/resource/current/averageValue"));
+            let mut total_m = util::cpu_millis(vstr(current, "/resource/current/value"));
+            if total_m <= 0.0 && cur_avg_m > 0.0 {
+                total_m = cur_avg_m * current_pods as f64;
+            }
+            if total_m <= 0.0 {
+                continue;
+            }
+            // Prefer the denominator Kubernetes HPA actually used (includes sidecars like istio-proxy).
+            let req_per_pod_m = if cur_avg_m > 0.0 && cur_pct > 0 {
+                cur_avg_m / (cur_pct as f64 / 100.0)
+            } else {
+                workload_cpu_req
+            };
+            if req_per_pod_m > 0.0 && req_per_pod_m <= 50.0 {
+                low_cpu_request = true;
+            }
+            let at_min_m = total_m / min_pods as f64;
+            let min_req_m = at_min_m / (target_pct as f64 / 100.0);
+            let rec_req_m = round_up_cpu(min_req_m * 1.25);
+            let projected_pct = if req_per_pod_m > 0.0 {
+                (at_min_m / req_per_pod_m * 100.0).round() as i64
+            } else {
+                0
+            };
+
+            if req_per_pod_m > 0.0 {
+                items.push((
+                    "Current CPU",
+                    format!(
+                        "{} total · ~{}/pod (req {}/pod)",
+                        util::fmt_cpu(total_m),
+                        util::fmt_cpu(at_min_m),
+                        util::fmt_cpu(req_per_pod_m)
+                    ),
+                ));
+                items.push((
+                    "At min pods (CPU)",
+                    format!("~{projected_pct}% of request (target {target_pct}%)"),
+                ));
+            } else {
+                items.push((
+                    "Current CPU",
+                    format!(
+                        "{} total · ~{}/pod at {min_pods} pods",
+                        util::fmt_cpu(total_m),
+                        util::fmt_cpu(at_min_m)
+                    ),
+                ));
+            }
+
+            if projected_pct >= target_pct || req_per_pod_m <= 0.0 {
+                needs_higher_request = true;
+                items.push((
+                    "CPU request target",
+                    format!(
+                        "≥ {}/pod · suggest {}/pod (25% headroom)",
+                        util::fmt_cpu(min_req_m),
+                        util::fmt_cpu(rec_req_m)
+                    ),
+                ));
+            } else {
+                items.push((
+                    "CPU request target",
+                    format!(
+                        "OK · stays below {target_pct}% (safe min {}/pod)",
+                        util::fmt_cpu(min_req_m)
+                    ),
+                ));
+            }
+        } else if name == "memory" {
+            let cur_avg_b = util::bytes(vstr(current, "/resource/current/averageValue"));
+            let mut total_b = util::bytes(vstr(current, "/resource/current/value"));
+            if total_b <= 0.0 && cur_avg_b > 0.0 {
+                total_b = cur_avg_b * current_pods as f64;
+            }
+            if total_b <= 0.0 {
+                continue;
+            }
+            let req_per_pod_b = if cur_avg_b > 0.0 && cur_pct > 0 {
+                cur_avg_b / (cur_pct as f64 / 100.0)
+            } else {
+                workload_mem_req
+            };
+            let at_min_b = total_b / min_pods as f64;
+            let min_req_b = at_min_b / (target_pct as f64 / 100.0);
+            let rec_req_b = round_up_bytes(min_req_b * 1.25);
+            let projected_pct = if req_per_pod_b > 0.0 {
+                (at_min_b / req_per_pod_b * 100.0).round() as i64
+            } else {
+                0
+            };
+
+            if req_per_pod_b > 0.0 {
+                items.push((
+                    "At min pods (Mem)",
+                    format!(
+                        "~{projected_pct}% of {} (target {target_pct}%)",
+                        util::fmt_bytes(req_per_pod_b)
+                    ),
+                ));
+            }
+            if projected_pct >= target_pct || req_per_pod_b <= 0.0 {
+                needs_higher_request = true;
+                items.push((
+                    "Mem request target",
+                    format!(
+                        "≥ {}/pod · suggest {}/pod (25% headroom)",
+                        util::fmt_bytes(min_req_b),
+                        util::fmt_bytes(rec_req_b)
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Legacy autoscaling/v1 fallback when spec.metrics is empty.
+    if specs.is_empty()
+        && let (Some(target_pct), Some(cur_pct)) = (
+            util::i64_at(obj, "/spec/targetCPUUtilizationPercentage"),
+            util::i64_at(obj, "/status/currentCPUUtilizationPercentage"),
+        )
+        && target_pct > 0
+    {
+        let projected_pct = ((cur_pct as f64 * current_pods as f64) / min_pods as f64).round() as i64;
+        items.push((
+            "At min pods (CPU)",
+            format!("~{projected_pct}% of request (target {target_pct}%)"),
+        ));
+        if projected_pct >= target_pct {
+            needs_higher_request = true;
+        }
+    }
+
+    if scaling_limited {
+        notes.push(format!(
+            "Reached maxReplicas ({max_pods}) — TooManyReplicas condition is active."
+        ));
+    }
+    if stabilizing {
+        notes.push(
+            "ScaleDownStabilized is active; HPA is waiting for the stabilization window before reducing replicas."
+                .to_string(),
+        );
+    }
+    if low_cpu_request {
+        notes.push(
+            "CPU request per pod is very low (≤ 50m); small spikes cause large HPA utilization jumps.".to_string(),
+        );
+    }
+    if uses_pod_resource_metric && (container_count > 1 || has_proxy_container) {
+        notes.push("Uses pod-level Resource metrics (includes sidecars such as istio-proxy/cloud-sql-proxy). Consider ContainerResource for the app container.".to_string());
+    }
+
+    let (status, health, summary) = if current_pods <= min_pods && !needs_higher_request {
+        (
+            "Healthy at min",
+            util::Health::Ok,
+            format!("Already standing by at {min_pods} pods with headroom below target."),
+        )
+    } else if needs_higher_request {
+        (
+            "Increase request",
+            util::Health::Warning,
+            format!(
+                "At {min_pods} pods current load would exceed target. Raise resource requests to keep standby at {min_pods} pods."
+            ),
+        )
+    } else if stabilizing {
+        (
+            "Scaling down",
+            util::Health::Pending,
+            format!("Current load fits within {min_pods} pods; waiting for scale-down stabilization window."),
+        )
+    } else if current_pods > min_pods {
+        (
+            "Above min pods",
+            util::Health::Pending,
+            format!("Running {current_pods} pods, though current load fits within {min_pods} pods."),
+        )
+    } else {
+        (
+            "No metric data",
+            util::Health::Neutral,
+            "Waiting for HPA currentMetrics to compute min-pod standby recommendations.".to_string(),
+        )
+    };
+
+    HpaAdvice {
+        status,
+        health,
+        summary,
+        items,
+        notes,
+    }
 }
 
 fn pod(
@@ -2859,5 +3297,171 @@ mod tests {
         assert!(f.frame(true).unwrap() < 0.05);
         let mid = f.frame(true).unwrap();
         assert!(mid > 0.0 && mid < 1.0, "part way after one frame, was {mid}");
+    }
+
+    fn obj_with_owner(kind: &str, name: &str) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "sample",
+                "namespace": "default",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": kind,
+                    "name": name,
+                    "uid": "uid-1",
+                    "controller": true
+                }]
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pod_deployment_resolves_through_replicaset() {
+        let pod = obj_with_owner("ReplicaSet", "web-7d9f8c");
+        let rs = Arc::new(obj_with_owner("Deployment", "web"));
+        assert_eq!(
+            resolve_pod_deployment(&pod, |n| (n == "web-7d9f8c").then(|| rs.clone()), |_| false),
+            Some("web".to_string())
+        );
+    }
+
+    #[test]
+    fn pod_deployment_ignores_standalone_replicaset() {
+        let pod = obj_with_owner("ReplicaSet", "web-7d9f8c");
+        let rs: Arc<DynamicObject> = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": { "name": "web-7d9f8c", "namespace": "default" }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(resolve_pod_deployment(&pod, |_| Some(rs.clone()), |_| true), None);
+    }
+
+    #[test]
+    fn pod_deployment_falls_back_when_replicaset_missing_only_if_deployment_exists() {
+        let pod = obj_with_owner("ReplicaSet", "web-7d9f8c");
+        assert_eq!(
+            resolve_pod_deployment(&pod, |_| None, |name| name == "web"),
+            Some("web".to_string())
+        );
+        assert_eq!(resolve_pod_deployment(&pod, |_| None, |_| false), None);
+    }
+
+    #[test]
+    fn pod_deployment_handles_direct_owner_and_other_kinds() {
+        let direct = obj_with_owner("Deployment", "api");
+        assert_eq!(
+            resolve_pod_deployment(&direct, |_| None, |_| false),
+            Some("api".to_string())
+        );
+        let ds = obj_with_owner("DaemonSet", "node-exporter");
+        assert_eq!(resolve_pod_deployment(&ds, |_| None, |_| true), None);
+    }
+
+    #[test]
+    fn hpa_advisor_recommends_higher_cpu_request_for_min_pods() {
+        let hpa: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "user-profile-service", "namespace": "tagthai-prd-v2"},
+            "spec": {
+                "minReplicas": 2,
+                "maxReplicas": 5,
+                "metrics": [{
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "target": {"type": "Utilization", "averageUtilization": 80}
+                    }
+                }]
+            },
+            "status": {
+                "currentReplicas": 5,
+                "desiredReplicas": 5,
+                "currentMetrics": [{
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "current": {"averageUtilization": 41, "averageValue": "25m", "value": "123m"}
+                    }
+                }],
+                "conditions": [
+                    {"type": "AbleToScale", "status": "True", "reason": "ScaleDownStabilized"},
+                    {"type": "ScalingLimited", "status": "True", "reason": "TooManyReplicas"}
+                ]
+            }
+        }))
+        .unwrap();
+        let wl: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "user-profile-service"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {"name": "service", "resources": {"requests": {"cpu": "50m"}}},
+                            {"name": "cloud-sql-proxy", "resources": {"requests": {"cpu": "10m"}}}
+                        ]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let advice = build_hpa_advice(&hpa, Some(&wl));
+        assert_eq!(advice.status, "Increase request");
+        assert!(
+            advice
+                .items
+                .iter()
+                .any(|(k, v)| *k == "CPU request target" && v.contains("suggest 100m/pod")),
+            "items were {:?}",
+            advice.items
+        );
+        assert!(advice.notes.iter().any(|n| n.contains("TooManyReplicas")));
+        assert!(advice.notes.iter().any(|n| n.contains("ScaleDownStabilized")));
+        assert!(advice.notes.iter().any(|n| n.contains("ContainerResource")));
+    }
+
+    #[test]
+    fn hpa_advisor_reports_healthy_when_standing_by_at_min_pods() {
+        let hpa: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "auth-service"},
+            "spec": {
+                "minReplicas": 2,
+                "maxReplicas": 5,
+                "metrics": [{
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "target": {"type": "Utilization", "averageUtilization": 80}
+                    }
+                }]
+            },
+            "status": {
+                "currentReplicas": 2,
+                "desiredReplicas": 2,
+                "currentMetrics": [{
+                    "type": "Resource",
+                    "resource": {
+                        "name": "cpu",
+                        "current": {"averageUtilization": 10, "averageValue": "10m", "value": "20m"}
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        let advice = build_hpa_advice(&hpa, None);
+        assert_eq!(advice.status, "Healthy at min");
+        assert_eq!(advice.health, util::Health::Ok);
     }
 }

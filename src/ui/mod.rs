@@ -1457,6 +1457,25 @@ pub fn select(
     response
 }
 
+/// Like [`select`], but keeps the menu open while clicking items inside (e.g. multi-select checkboxes).
+pub fn select_multi(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    p: &Palette,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let response = select_field(ui, label, width, false, p);
+    egui::Popup::menu(&response)
+        .width(width)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(width - 2.0 * f32::from(ui.spacing().menu_margin.left));
+            add(ui)
+        });
+    response
+}
+
 /// One row of a [`select_menu`]: the label, a muted detail right of it, and a check on the chosen
 /// one. The chosen row is a neutral raised fill, the same treatment as the model menu.
 fn menu_row(ui: &mut egui::Ui, label: &str, detail: &str, chosen: bool, p: &Palette) -> egui::Response {
