@@ -1032,17 +1032,18 @@ fn top_bar(root: &mut egui::Ui, view: &mut ClusterView, conn: &Connection, p: &P
                         super::width::NAMESPACE_PICKER
                     };
                     let searchable = matches!(view.page, Page::Kind(_) | Page::HelmReleases | Page::HelmCharts);
+                    // The search field and the namespace picker are one width; a narrow bar splits
+                    // what room it has between them.
+                    let width = if searchable && namespaced {
+                        ((ui.available_width() - space::S) / 2.0).clamp(super::width::SEARCH_NARROW_MIN, picker_width)
+                    } else {
+                        picker_width.min(ui.available_width())
+                    };
                     if searchable {
-                        let width = match (narrow, namespaced) {
-                            (true, true) => (ui.available_width() - picker_width - space::S)
-                                .clamp(super::width::SEARCH_NARROW_MIN, 150.0),
-                            (true, false) => 150.0,
-                            (false, _) => super::width::SEARCH,
-                        };
                         super::search_field(ui, &mut view.search, "Filter by name or label", width, p);
                     }
                     if namespaced {
-                        namespace_picker(ui, view, conn, picker_width.min(ui.available_width()), p);
+                        namespace_picker(ui, view, conn, width.min(ui.available_width()), p);
                     }
                 });
             });

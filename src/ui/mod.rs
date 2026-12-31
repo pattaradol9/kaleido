@@ -140,11 +140,15 @@ pub mod width {
     pub const DIALOG: f32 = 460.0;
     /// A dialog that shows a form beside a preview.
     pub const DIALOG_WIDE: f32 = 680.0;
+    /// The widest a dialog grows when it shows navigation, a form and a preview side by side.
+    pub const DIALOG_XL: f32 = 1360.0;
+    /// The navigation column down the left of such a dialog.
+    pub const DIALOG_NAV: f32 = 176.0;
     /// A search field in a top bar.
     pub const SEARCH: f32 = 240.0;
     /// The search field under a page's header, wide enough to read a long name.
     pub const PAGE_SEARCH: f32 = 360.0;
-    /// The minimum search width when it shares a narrow top bar with the namespace picker.
+    /// The minimum width of the search field and namespace picker when a narrow top bar splits them.
     pub const SEARCH_NARROW_MIN: f32 = 100.0;
     /// Maximum width of the log search field.
     pub const LOG_SEARCH: f32 = 340.0;

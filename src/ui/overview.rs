@@ -1,6 +1,6 @@
 //! Cluster overview, workloads overview and the port forwarding page.
 
-use super::space;
+use super::{radius, size, space};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -156,7 +156,7 @@ fn summarize(conn: &Connection, view: &ClusterView, key: Key) -> Summary {
         .iter()
         .map(|n| {
             let usage = metrics.nodes.get(util::name(n));
-            let share = |used: f64, cap: f64| (cap > 0.0).then(|| (used / cap) as f32);
+            let share = |used: f64, cap: f64| (cap > 0.0).then_some((used / cap) as f32);
             NodeUsage {
                 name: util::name(n).to_string(),
                 cpu: usage.and_then(|u| share(u.cpu, util::cpu_millis(alloc(n, "cpu")))),
@@ -744,99 +744,193 @@ pub fn workloads(
     view.workloads.update(conn, &view.namespaces, &kinds);
     let cache = &view.workloads;
     super::scroll_to_edge(ui, space::XL, |ui| {
-        // Fixed-size cards in rows; a wrapped layout would stagger cards of different heights.
-        let per_row = ((ui.available_width() + 12.0) / 262.0).floor().max(1.0) as usize;
-        for row in kinds.chunks(per_row) {
-            ui.horizontal_top(|ui| {
-                for &(title, key) in row {
-                    let Some((_, counts)) = cache.counts.get(key) else {
-                        continue;
-                    };
-                    let count: usize = counts.values().sum();
-                    ui.vertical(|ui| {
-                        ui.set_width(250.0);
-                        card(ui, p, |ui| {
-                            ui.set_min_size(egui::vec2(222.0, 110.0));
-                            let title_text = RichText::new(format!("{title} ({})", count))
-                                .semibold()
-                                .size(super::text::L)
-                                .color(p.accent);
-                            if ui
-                                .add(egui::Label::new(title_text).sense(egui::Sense::click()))
-                                .clicked()
-                            {
-                                actions.push(Action::Navigate(Page::Kind(key.into())));
-                            }
-                            ui.add_space(space::S);
-                            let total = count.max(1) as f32;
-                            let width = ui.available_width();
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
-                            let mut x = rect.left();
-                            if count == 0 {
-                                ui.painter().rect_filled(rect, 3.0, p.border);
-                            }
-                            for (h, n) in counts {
-                                let w = rect.width() * (*n as f32 / total);
-                                let r =
-                                    egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
-                                ui.painter().rect_filled(r, 0.0, p.health(*h));
-                                x += w;
-                            }
-                            ui.add_space(space::XS);
-                            for (&h, n) in counts {
-                                ui.horizontal(|ui| {
-                                    super::dot(ui, p.health(h));
-                                    ui.label(format!("{}: {n}", health_label(key, h)));
-                                });
-                            }
-                        });
-                    });
+        let shown: Vec<_> = kinds
+            .iter()
+            .filter_map(|&(title, key)| Some((title, key, &cache.counts.get(key)?.1)))
+            .collect();
+        // Every kind on one line when there is room, otherwise at most four to a row, so the
+        // cards share the page's width and line up in columns.
+        let fit = ((ui.available_width() + super::CARD_GAP) / (WORKLOAD_CARD_MIN + super::CARD_GAP)).floor() as usize;
+        let per_row = if fit >= shown.len() { fit } else { fit.min(4) };
+        let per_row = per_row.min(shown.len()).max(1);
+        for row in shown.chunks(per_row) {
+            super::card_columns(ui, per_row, |cols| {
+                for (col, &(title, key, counts)) in cols.iter_mut().zip(row) {
+                    if workload_card(col, title, key, counts, p) {
+                        actions.push(Action::Navigate(Page::Kind(key.into())));
+                    }
                 }
             });
-            ui.add_space(space::S);
+            super::card_gap(ui);
         }
-        ui.add_space(space::S);
-        // Recent events, like the bottom of Lens' workloads overview.
-        let events = &cache.events;
-        card(ui, p, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Events").semibold().size(super::text::L));
-            ui.add_space(space::S);
-            if events.is_empty() {
-                ui.label(RichText::new("No recent events").color(p.muted));
-                return;
+        workload_events(ui, &cache.events, p, actions);
+    });
+}
+
+/// The narrowest a workload card gets before the row holds one fewer.
+const WORKLOAD_CARD_MIN: f32 = 220.0;
+/// The height of a workload card's content.
+const WORKLOAD_CARD_HEIGHT: f32 = 128.0;
+
+/// One kind of workload: how many there are, how they are doing and the split between states.
+/// The whole card opens the kind's list; returns whether it was clicked.
+fn workload_card(ui: &mut egui::Ui, title: &str, key: &str, counts: &BTreeMap<Health, usize>, p: &Palette) -> bool {
+    let count: usize = counts.values().sum();
+    let of = |health| counts.get(&health).copied().unwrap_or(0);
+    let unsettled = count - of(Health::Ok) - of(Health::Neutral);
+    let (state, state_color) = if count == 0 {
+        ("None".to_string(), p.muted)
+    } else if unsettled == 0 {
+        ("Healthy".to_string(), p.ok)
+    } else {
+        let color = if of(Health::Error) > 0 { p.error } else { p.warning };
+        (format!("{unsettled} to check"), color)
+    };
+    let icon = match key {
+        "Pod" => super::Icon::Cube,
+        "Deployment.apps" => super::Icon::Layers,
+        "DaemonSet.apps" => super::Icon::Server,
+        "StatefulSet.apps" => super::Icon::Database,
+        "ReplicaSet.apps" => super::Icon::Copy,
+        "Job.batch" => super::Icon::Play,
+        _ => super::Icon::History,
+    };
+
+    let frame = super::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // Room for a legend that takes two lines, so a row of cards is one height.
+        ui.set_min_height(WORKLOAD_CARD_HEIGHT);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            let (chip, _) = ui.allocate_exact_size(egui::Vec2::splat(size::CONTROL), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(chip, radius::M, p.tint(p.accent, p.card, 0.14));
+            icon.paint(ui.painter(), chip.center(), 16.0, p.accent);
+            ui.add(egui::Label::new(RichText::new(title).color(p.muted)).truncate());
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(count.to_string())
+                    .size(super::text::DISPLAY)
+                    .semibold()
+                    .color(p.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(state).size(super::text::S).color(state_color));
+            });
+        });
+        health_bar(ui, counts, p);
+        ui.add_space(space::XS);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::M, space::XXS);
+            for (&health, n) in counts {
+                let text = format!("{} {n}", health_label(key, health));
+                legend(ui, &text, p.health(health), p);
             }
-            let headers = [
-                ("Type", Some(90.0)),
-                ("Object", Some(260.0)),
-                ("Message", None),
-                ("Last Seen", Some(90.0)),
-            ];
-            super::data_table(ui, "recent-events", &headers, events.len(), p, |ui, row, column| {
-                let e = &events[row];
-                match column {
-                    0 => {
-                        let ty = util::str_at(e, "/type");
-                        ui.label(RichText::new(ty).color(if ty == "Warning" { p.warning } else { p.muted }));
-                    }
-                    1 => {
-                        let object = format!(
-                            "{} {}",
-                            util::str_at(e, "/involvedObject/kind"),
-                            util::str_at(e, "/involvedObject/name")
-                        );
-                        if super::link(ui, &object, p) {
-                            actions.push(Action::Select(ObjRef::new("Event", util::namespace(e), util::name(e))));
-                        }
-                    }
-                    2 => {
-                        ui.add(egui::Label::new(util::str_at(e, "/message")).truncate());
-                    }
-                    _ => {
-                        ui.label(RichText::new(util::ago(columns::event_time(e))).color(p.muted));
+        });
+    });
+
+    let rect = frame.response.rect;
+    let response = ui.interact(rect, ui.scope_id().with(("workload-card", key)), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title} ({count})")));
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            super::CARD_RADIUS,
+            egui::Stroke::new(1.0, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// A dot and its label as one piece, so a wrapping legend never parts them.
+fn legend(ui: &mut egui::Ui, text: &str, color: egui::Color32, p: &Palette) {
+    const DOT: f32 = 8.0;
+    let font = egui::FontId::proportional(super::text::S);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.muted);
+    let size = egui::vec2(DOT + space::XS + galley.size().x, galley.size().y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + DOT / 2.0, rect.center().y), DOT / 2.0, color);
+    ui.painter()
+        .galley(egui::pos2(rect.left() + DOT + space::XS, rect.top()), galley, p.muted);
+}
+
+/// The share of each state, as rounded segments. A state with anything in it stays visible however
+/// small its share.
+fn health_bar(ui: &mut egui::Ui, counts: &BTreeMap<Health, usize>, p: &Palette) {
+    const HEIGHT: f32 = 6.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEIGHT), egui::Sense::hover());
+    let total: usize = counts.values().sum();
+    if total == 0 {
+        ui.painter().rect_filled(rect, HEIGHT / 2.0, p.border);
+        return;
+    }
+    let room = rect.width() - space::XXS * counts.len().saturating_sub(1) as f32;
+    let shares: Vec<_> = counts
+        .iter()
+        .map(|(&health, &n)| (health, (room * n as f32 / total as f32).max(HEIGHT)))
+        .collect();
+    let scale = room / shares.iter().map(|(_, w)| w).sum::<f32>();
+    let mut x = rect.left();
+    for (health, width) in shares {
+        let segment = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(width * scale, HEIGHT));
+        ui.painter().rect_filled(segment, HEIGHT / 2.0, p.health(health));
+        x = segment.right() + space::XXS;
+    }
+}
+
+/// Recent events, like the bottom of Lens' workloads overview.
+fn workload_events(ui: &mut egui::Ui, events: &[Arc<DynamicObject>], p: &Palette, actions: &mut Vec<Action>) {
+    card(ui, p, |ui| {
+        ui.set_width(ui.available_width());
+        let warnings = events.iter().filter(|e| util::str_at(e, "/type") == "Warning").count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Events").semibold().size(super::text::L));
+            if warnings > 0 {
+                let noun = if warnings == 1 { "warning" } else { "warnings" };
+                super::pill(ui, &format!("{warnings} {noun}"), p.warning, p);
+            }
+        });
+        ui.add_space(space::S);
+        if events.is_empty() {
+            ui.label(RichText::new("No recent events").color(p.muted));
+            return;
+        }
+        let headers = [
+            ("Type", Some(100.0)),
+            ("Object", Some(280.0)),
+            ("Message", None),
+            ("Last Seen", Some(90.0)),
+        ];
+        super::data_table(ui, "recent-events", &headers, events.len(), p, |ui, row, column| {
+            let e = &events[row];
+            match column {
+                0 => {
+                    let ty = util::str_at(e, "/type");
+                    let color = if ty == "Warning" { p.warning } else { p.muted };
+                    super::pill(ui, ty, color, p);
+                }
+                1 => {
+                    let object = format!(
+                        "{} {}",
+                        util::str_at(e, "/involvedObject/kind"),
+                        util::str_at(e, "/involvedObject/name")
+                    );
+                    if super::link(ui, &object, p) {
+                        actions.push(Action::Select(ObjRef::new("Event", util::namespace(e), util::name(e))));
                     }
                 }
-            });
+                2 => {
+                    let message = util::str_at(e, "/message");
+                    ui.add(egui::Label::new(message).truncate());
+                }
+                _ => {
+                    ui.label(RichText::new(util::ago(columns::event_time(e))).color(p.muted));
+                }
+            }
         });
     });
 }

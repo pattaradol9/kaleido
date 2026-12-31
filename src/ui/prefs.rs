@@ -2309,19 +2309,6 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
         group(ui, p, "Client configuration", |ui| {
             use crate::mcp::install::Client;
             let id = ui.scope_id().with("mcp-client-config-tab");
-            let mut search = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
-            super::search_field(ui, &mut search, "Search clients", ui.available_width(), p);
-            let needle = search.trim().to_lowercase();
-            ui.data_mut(|data| data.insert_temp(id, search));
-            let clients: Vec<_> = Client::ALL
-                .iter()
-                .copied()
-                .filter(|c| c.name().to_lowercase().contains(&needle))
-                .collect();
-            let Some(&first) = clients.first() else {
-                ui.label(RichText::new("No matching clients").color(p.muted));
-                return;
-            };
             let mut selected = ui
                 .data_mut(|data| data.get_temp::<Client>(id))
                 .or_else(|| {
@@ -2329,10 +2316,8 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
                         .default_ai_connection()
                         .and_then(|connection| provider_client(connection.provider))
                 })
-                .filter(|c| clients.contains(c))
-                .unwrap_or(first);
+                .unwrap_or(Client::ALL[0]);
             let tabs_width = ui.available_width();
-            ui.add_space(-space::XS);
             ui.allocate_ui_with_layout(
                 egui::vec2(tabs_width, CLIENT_TAB_BAR_HEIGHT),
                 Layout::left_to_right(Align::Min),
@@ -2347,7 +2332,7 @@ fn mcp_access(ui: &mut egui::Ui, app: &mut App, p: &Palette, actions: &mut Vec<A
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.horizontal(|ui| {
-                                    for client in clients {
+                                    for &client in Client::ALL.iter() {
                                         if client_config_tab(ui, client, selected == client, p).clicked() {
                                             selected = client;
                                         }

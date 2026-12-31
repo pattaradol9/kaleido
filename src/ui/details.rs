@@ -6,15 +6,19 @@ use std::sync::Arc;
 
 use base64::Engine;
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Stroke};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::api::DynamicObject;
+use kube::core::Selector;
 use serde_json::Value;
 
 use super::{chips, kv, space};
 use crate::app::{Action, ClusterView, ObjRef, Op};
 use crate::k8s::columns;
 use crate::k8s::conn::Connection;
+use crate::k8s::logs::LogTarget;
 use crate::k8s::portforward::{Forward, Target};
 use crate::k8s::refs::{self, Reference};
+use crate::k8s::store::StoreVersion;
 use crate::k8s::util::{self, Health, arr_at, str_at, varr, vi64, vstr};
 use crate::settings::Settings;
 use crate::theme::Palette;
@@ -162,7 +166,7 @@ pub fn drawer(
     let opens_dock = actions[before..].iter().any(|a| {
         matches!(
             a,
-            Action::OpenLogs { .. } | Action::OpenDeploymentLogs { .. } | Action::Edit(_)
+            Action::OpenLogs { .. } | Action::OpenWorkloadLogs { .. } | Action::Edit(_)
         )
     });
     if opens_dock {
@@ -432,7 +436,7 @@ fn contents(
     if view.details_view.tab == Tab::Probes {
         let selector = util::get(&obj, "/spec/selector/matchLabels");
         let pods = selector
-            .map(|selector| matching_pods(conn, util::namespace(&obj), selector))
+            .map(|selector| matching_pods(ui, conn, &obj, selector))
             .unwrap_or_default();
         super::probes::show(
             ui,
@@ -495,7 +499,7 @@ fn contents(
                     Tab::ConfigMaps => used_config_maps(ui, conn, &obj, &refs.config_maps, p, actions),
                     Tab::Secrets => used_secrets(ui, view, conn, &obj, &refs.secrets, p, actions),
                     Tab::Yaml => {
-                        let yaml = util::to_yaml(&obj, conn.resource(&target.key).map(|i| i.resource).as_ref());
+                        let yaml = yaml_text(ui, conn, &target.key, &obj);
                         super::yaml::view_with_height(ui, &yaml, (fill - space::S - PAD).max(0.0), p);
                     }
                 });
@@ -513,6 +517,22 @@ fn is_workload(key: &str) -> bool {
             | "ReplicationController"
             | "Job.batch"
     )
+}
+
+/// The combined logs a workload's drawer offers, for the kinds that have them.
+fn workload_logs(key: &str, obj: &DynamicObject) -> Option<LogTarget> {
+    let (name, uid) = (obj.metadata.name.clone()?, obj.metadata.uid.clone()?);
+    // One that cannot be written as a query is left out: the logs then list the whole namespace.
+    let selector = util::get(obj, "/spec/selector")
+        .and_then(|value| serde_json::from_value::<LabelSelector>(value.clone()).ok())
+        .and_then(|selector| Selector::try_from(selector).ok())
+        .map(|selector| selector.to_string())
+        .unwrap_or_default();
+    match key {
+        "Deployment.apps" => Some(LogTarget::Deployment { name, uid, selector }),
+        "StatefulSet.apps" => Some(LogTarget::StatefulSet { name, uid, selector }),
+        _ => None,
+    }
 }
 
 /// Drawer header with object identity, status, and actions.
@@ -586,14 +606,12 @@ fn header(
             // Object operations from the row menu. Those that need a choice open a drop-down.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
-                if target.key == "Deployment.apps"
-                    && let Some(uid) = &obj.metadata.uid
+                if let Some(logs) = workload_logs(&target.key, obj)
                     && super::icon_button(ui, super::Icon::Lines, "Logs", p).clicked()
                 {
-                    actions.push(Action::OpenDeploymentLogs {
+                    actions.push(Action::OpenWorkloadLogs {
                         namespace: target.namespace.clone(),
-                        name: target.name.clone(),
-                        uid: uid.clone(),
+                        target: logs,
                     });
                 }
                 if target.key == "Pod"
@@ -2207,14 +2225,69 @@ fn forward_button(
     }
 }
 
-/// Pods in `ns` whose labels match a workload's selector.
-fn matching_pods(conn: &Connection, ns: &str, selector: &Value) -> Vec<Arc<DynamicObject>> {
-    conn.store("Pod")
-        .map(|s| s.list())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|pod| util::namespace(pod) == ns && util::selector_matches(selector, pod))
-        .collect()
+/// The objects of one kind that belong under the object in the drawer.
+type Related = Arc<Vec<Arc<DynamicObject>>>;
+/// The store and the subject a [`Related`] list was gathered from.
+type RelatedKey = (StoreVersion, [Option<String>; 4]);
+
+/// The `kind` objects `keep` picks for `subject`, in the order `sort` leaves them. A drawer is
+/// drawn every frame, so the store is gone through only when it or the subject has changed.
+fn related(
+    ui: &egui::Ui,
+    conn: &Connection,
+    kind: &'static str,
+    subject: &DynamicObject,
+    keep: impl Fn(&DynamicObject) -> bool,
+    sort: impl FnOnce(&mut Vec<Arc<DynamicObject>>),
+) -> Related {
+    let Some(store) = conn.store(kind) else {
+        return Related::default();
+    };
+    // Which object, and which edit of it: both change what belongs under it.
+    let meta = &subject.metadata;
+    let of = [&meta.uid, &meta.namespace, &meta.name, &meta.resource_version].map(Clone::clone);
+    let now = (store.version(), of);
+    let id = egui::Id::unique(("drawer-related", kind));
+    if let Some((was, objects)) = ui.data(|d| d.get_temp::<(RelatedKey, Related)>(id))
+        && was == now
+    {
+        return objects;
+    }
+    let mut objects: Vec<_> = store.read().items.values().filter(|obj| keep(obj)).cloned().collect();
+    sort(&mut objects);
+    let objects = Arc::new(objects);
+    ui.data_mut(|d| d.insert_temp(id, (now, objects.clone())));
+    objects
+}
+
+fn by_name(objects: &mut [Arc<DynamicObject>]) {
+    objects.sort_by(|a, b| util::name(a).cmp(util::name(b)));
+}
+
+/// Pods beside a workload whose labels match its selector, by name.
+fn matching_pods(ui: &egui::Ui, conn: &Connection, workload: &DynamicObject, selector: &Value) -> Related {
+    let ns = util::namespace(workload);
+    related(
+        ui,
+        conn,
+        "Pod",
+        workload,
+        |pod| util::namespace(pod) == ns && util::selector_matches(selector, pod),
+        |pods| by_name(pods),
+    )
+}
+
+/// The object's YAML, written out again only when the object has changed.
+fn yaml_text(ui: &egui::Ui, conn: &Connection, key: &str, obj: &Arc<DynamicObject>) -> Arc<str> {
+    let id = egui::Id::unique("drawer-yaml");
+    if let Some((of, text)) = ui.data(|d| d.get_temp::<(Arc<DynamicObject>, Arc<str>)>(id))
+        && Arc::ptr_eq(&of, obj)
+    {
+        return text;
+    }
+    let text: Arc<str> = util::to_yaml(obj, conn.resource(key).map(|i| i.resource).as_ref()).into();
+    ui.data_mut(|d| d.insert_temp(id, (obj.clone(), text.clone())));
+    text
 }
 
 fn pod_table(ui: &mut egui::Ui, pods: &[Arc<DynamicObject>], p: &Palette, actions: &mut Vec<Action>) {
@@ -2355,8 +2428,7 @@ fn workload(
         } else {
             selector
         };
-        let mut pods = matching_pods(conn, util::namespace(obj), selector);
-        pods.sort_by(|a, b| util::name(a).cmp(util::name(b)));
+        let pods = matching_pods(ui, conn, obj, selector);
         pod_table(ui, &pods, p, actions);
     }
 }
@@ -2386,21 +2458,21 @@ fn cronjob(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palett
         );
     });
     let uid = util::uid(obj);
-    let mut jobs: Vec<Arc<DynamicObject>> = conn
-        .store("Job.batch")
-        .map(|s| s.list())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|j| j.metadata.owner_references.iter().flatten().any(|o| o.uid == uid))
-        .collect();
-    jobs.sort_by_key(|j| std::cmp::Reverse(j.metadata.creation_timestamp.as_ref().map(|t| t.0)));
+    let jobs = related(
+        ui,
+        conn,
+        "Job.batch",
+        obj,
+        |j| j.metadata.owner_references.iter().flatten().any(|o| o.uid == uid),
+        |jobs| jobs.sort_by_key(|j| std::cmp::Reverse(j.metadata.creation_timestamp.as_ref().map(|t| t.0))),
+    );
     section(ui, &format!("Jobs ({})", jobs.len()), p);
     egui::Grid::new("jobs")
         .num_columns(3)
         .striped(true)
         .spacing([16.0, 4.0])
         .show(ui, |ui| {
-            for job in &jobs {
+            for job in jobs.iter() {
                 if link(ui, util::name(job), p) {
                     actions.push(Action::Select(ObjRef::new(
                         "Job.batch",
@@ -2584,14 +2656,14 @@ fn node(ui: &mut egui::Ui, conn: &Connection, obj: &DynamicObject, p: &Palette, 
             p,
         );
     }
-    let mut pods: Vec<Arc<DynamicObject>> = conn
-        .store("Pod")
-        .map(|s| s.list())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|pod| str_at(pod, "/spec/nodeName") == name)
-        .collect();
-    pods.sort_by(|a, b| util::name(a).cmp(util::name(b)));
+    let pods = related(
+        ui,
+        conn,
+        "Pod",
+        obj,
+        |pod| str_at(pod, "/spec/nodeName") == name,
+        |pods| by_name(pods),
+    );
     pod_table(ui, &pods, p, actions);
 }
 
@@ -3185,13 +3257,14 @@ fn events(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &DynamicObject, 
     if uid.is_empty() || key == "Event" {
         return;
     }
-    let Some(store) = conn.store("Event") else { return };
-    let mut evs: Vec<Arc<DynamicObject>> = store
-        .list()
-        .into_iter()
-        .filter(|e| str_at(e, "/involvedObject/uid") == uid)
-        .collect();
-    evs.sort_by_cached_key(|e| util::newest_first(columns::event_time(e)));
+    let evs = related(
+        ui,
+        conn,
+        "Event",
+        obj,
+        |e| str_at(e, "/involvedObject/uid") == uid,
+        |evs| evs.sort_by_cached_key(|e| util::newest_first(columns::event_time(e))),
+    );
     section(ui, "Events", p);
     if evs.is_empty() {
         ui.label(RichText::new("No events").color(p.muted));
@@ -3237,6 +3310,24 @@ fn events(ui: &mut egui::Ui, conn: &Connection, key: &str, obj: &DynamicObject, 
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn related_objects_are_gathered_again_only_when_the_subject_changes() {
+        let conn = crate::demo::connection(egui::Context::default()).unwrap();
+        let pod = kube::api::ApiResource::erase::<k8s_openapi::api::core::v1::Pod>(&());
+        let mut subject = DynamicObject::new("web", &pod);
+        let ctx = egui::Context::default();
+        let mut gathered = 0;
+        for version in ["1", "1", "2"] {
+            subject.metadata.resource_version = Some(version.into());
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let pods = related(ui, &conn, "Pod", &subject, |_| true, |_| gathered += 1);
+                assert!(!pods.is_empty());
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(gathered, 2);
+    }
+
     use super::*;
 
     /// Runs one frame `dt` seconds after the previous one, and reads the slide if the drawer is open.

@@ -278,7 +278,7 @@ impl ScanReport {
             .iter()
             .filter(|c| matches!(c.status, CisStatus::Pass | CisStatus::Fail | CisStatus::Warn))
             .count();
-        (judged > 0).then(|| pass as f32 / judged as f32)
+        (judged > 0).then_some(pass as f32 / judged as f32)
     }
 }
 

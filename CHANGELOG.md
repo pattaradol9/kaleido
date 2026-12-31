@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.0.1-beta.13 — 2026-12-31
+
+### Added
+- StatefulSet drawers have a Logs button that reads all the set's pods together, with the same pod and container filters as Deployment logs.
+- Dragging a highlight to the edge of an unwrapped log scrolls it along.
+
+### Changed
+- The smart form is wider, lists resource kinds in a grouped side column and arranges its fields in titled cards beside the YAML.
+- Workloads > Overview has new summary cards that fill the page and open their list on a click, and shows event types as coloured labels with a warning count.
+- The namespace picker and the search field in the cluster top bar are the same width.
+- Deployment logs, the details drawer, the YAML tab and saving logs do less work, so they stay responsive in large clusters.
+
+### Removed
+- The client search field in Preferences > MCP.
+
 ## 0.0.1-beta.12 — 2026-12-24
 
 ### Added

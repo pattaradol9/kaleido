@@ -27,6 +27,11 @@ use crate::task::{self, Task};
 use crate::theme::{Palette, Weight as _};
 use crate::ui::dock::DockKind;
 
+/// The narrowest dialog body that still has room for the kinds in a column of their own.
+const RAIL_FROM: f32 = 800.0;
+/// The narrowest a secret type's card can be without its blurb spilling out.
+const TYPE_CARD_MIN: f32 = 240.0;
+
 /// The kinds the form knows how to fill in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormKind {
@@ -983,23 +988,38 @@ pub fn show(
         .backdrop_color(egui::Color32::from_black_alpha(150))
         .show(ctx, |ui| {
             let screen = ui.ctx().content_rect();
-            let width = (screen.width() - 96.0).clamp(560.0, 1080.0) - 2.0 * space::XL;
-            let body = (screen.height() - 330.0).clamp(220.0, 600.0);
+            let chrome = 2.0 * (space::XL + space::XL);
+            let width = (screen.width() - chrome).min(super::width::DIALOG_XL - 2.0 * space::XL);
+            // A zoomed-in window has no room for a third column, so the kinds go above the form.
+            let rail = width >= RAIL_FROM;
+            let below = if rail { 230.0 } else { 330.0 };
+            let body = (screen.height() - below).clamp(220.0, 720.0);
             ui.set_width(width);
-            close |= header(ui, form, conn, p);
+            close |= header(ui, p);
+            if !rail {
+                kind_chips(ui, form, conn, p);
+            }
 
-            let form_width = ((width - space::XL) * 0.56).floor();
-            let preview_width = width - space::XL - form_width;
+            let nav = if rail {
+                super::width::DIALOG_NAV + space::XL
+            } else {
+                0.0
+            };
+            let form_width = ((width - nav - space::XL) * 0.55).floor();
+            let preview_width = width - nav - space::XL - form_width;
             let mut yaml = String::new();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = space::XL;
-                ui.allocate_ui_with_layout(egui::vec2(form_width, body), Layout::top_down(Align::LEFT), |ui| {
-                    ui.set_width(form_width);
-                    ui.set_height(body);
+                if rail {
+                    column(ui, super::width::DIALOG_NAV, body, |ui| {
+                        super::scroll_to_edge(ui, space::M, |ui| kind_rail(ui, form, conn, p));
+                    });
+                }
+                column(ui, form_width, body, |ui| {
                     super::scroll_within(
                         ui,
                         space::XL,
-                        egui::ScrollArea::vertical().id_salt("smart-form-fields"),
+                        egui::ScrollArea::vertical().id_salt(("smart-form-fields", form.draft.kind.key())),
                         |area, ui| {
                             area.show(ui, |ui| {
                                 // Room for the scroll bar, so it never sits on the fields.
@@ -1011,11 +1031,7 @@ pub fn show(
                     );
                 });
                 yaml = form.draft.manifest();
-                ui.allocate_ui_with_layout(egui::vec2(preview_width, body), Layout::top_down(Align::LEFT), |ui| {
-                    ui.set_width(preview_width);
-                    ui.set_height(body);
-                    preview(ui, &yaml, p);
-                });
+                column(ui, preview_width, body, |ui| preview(ui, &yaml, p));
             });
             if footer(ui, form, conn, &yaml, p) {
                 to_editor = Some(yaml);
@@ -1034,11 +1050,25 @@ pub fn show(
     }
 }
 
-/// Title, close button and kind picker. Returns whether the close button was clicked.
-fn header(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palette) -> bool {
+/// A column of the dialog, `width` by `height` whatever is in it.
+fn column(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(egui::vec2(width, height), Layout::top_down(Align::LEFT), |ui| {
+        ui.set_width(width);
+        ui.set_height(height);
+        add(ui);
+    });
+}
+
+/// Title and close button. Returns whether the close button was clicked.
+fn header(ui: &mut egui::Ui, p: &Palette) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("New resource").size(17.0).semibold().color(p.text));
+        ui.label(
+            RichText::new("New resource")
+                .size(super::text::XL)
+                .semibold()
+                .color(p.text),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             close = super::icon_button(ui, Icon::Close, "Close", p).clicked();
         });
@@ -1050,28 +1080,68 @@ fn header(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palett
         )
         .color(p.muted),
     );
-    ui.add_space(space::M);
+    ui.add_space(space::L);
+    close
+}
+
+impl SmartForm {
+    fn pick(&mut self, kind: FormKind) {
+        self.draft.kind = kind;
+        self.tab = 0;
+        self.error = None;
+    }
+}
+
+/// The kind picker down the left side, grouped as the cluster's sidebar groups them.
+fn kind_rail(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palette) {
+    use FormKind::*;
+    const GROUPS: [(&str, &[FormKind]); 4] = [
+        ("Workloads", &[Deployment, Job, CronJob]),
+        ("Network", &[Service, Ingress]),
+        ("Config & storage", &[ConfigMap, Secret, PersistentVolumeClaim]),
+        ("Cluster", &[Namespace]),
+    ];
+    ui.spacing_mut().item_spacing.y = space::XXS;
+    let mut first = true;
+    for (title, kinds) in GROUPS {
+        let served: Vec<_> = kinds.iter().filter(|k| conn.resource(k.key()).is_some()).collect();
+        if served.is_empty() {
+            continue;
+        }
+        if !std::mem::take(&mut first) {
+            ui.add_space(space::M);
+        }
+        super::caption(ui, title, p);
+        ui.add_space(space::XXS);
+        for &kind in served {
+            let size = egui::vec2(ui.available_width(), size::NAV_ROW);
+            if kind_option(ui, kind.short(), size, form.draft.kind == kind, false, p).clicked() {
+                form.pick(kind);
+            }
+        }
+    }
+}
+
+/// The kind picker as a wrapping row, for a window too narrow for the side column.
+fn kind_chips(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(space::XS, space::XS);
         for kind in FormKind::ALL {
             if conn.resource(kind.key()).is_none() {
                 continue;
             }
-            if kind_chip(ui, kind.short(), form.draft.kind == kind, p).clicked() {
-                form.draft.kind = kind;
-                form.tab = 0;
-                form.error = None;
+            let font = egui::FontId::new(super::text::M, crate::theme::medium());
+            let label = ui
+                .painter()
+                .layout_no_wrap(kind.short().to_string(), font, p.text)
+                .size();
+            let size = egui::vec2(label.x + 2.0 * space::M, size::CONTROL);
+            if kind_option(ui, kind.short(), size, form.draft.kind == kind, true, p).clicked() {
+                form.pick(kind);
             }
         }
     });
-    ui.add_space(space::S);
-    ui.label(
-        RichText::new(form.draft.kind.blurb())
-            .size(super::text::S)
-            .color(p.muted),
-    );
     ui.add_space(space::M);
-    close
 }
 
 /// The buttons, and a line on what is wrong or what happened. Returns whether "Edit as YAML" was
@@ -1079,7 +1149,9 @@ fn header(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Connection, p: &Palett
 fn footer(ui: &mut egui::Ui, form: &mut SmartForm, conn: &Arc<Connection>, yaml: &str, p: &Palette) -> bool {
     let problems = form.draft.problems(&form.hints);
     let mut to_editor = false;
-    ui.add_space(space::L);
+    ui.add_space(space::M);
+    ui.separator();
+    ui.add_space(space::S);
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), size::CONTROL),
         Layout::right_to_left(Align::Center),
@@ -1206,21 +1278,32 @@ pub(super) fn preview(ui: &mut egui::Ui, yaml: &str, p: &Palette) {
         });
 }
 
-/// A choice in the kind picker.
-fn kind_chip(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
-    let font = egui::FontId::new(13.0, crate::theme::medium());
+/// A choice in the kind picker: a centred chip, or a full-width row of the side column.
+fn kind_option(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: egui::Vec2,
+    selected: bool,
+    chip: bool,
+    p: &Palette,
+) -> egui::Response {
+    let font = egui::FontId::new(super::text::M, crate::theme::medium());
     let color = if selected { p.accent } else { p.text };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, color);
-    let size = egui::vec2(galley.size().x + 2.0 * space::M, size::CONTROL);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     if ui.is_rect_visible(rect) {
-        let (fill, stroke) = if selected {
-            (p.tint(p.accent, p.panel, 0.14), p.tint(p.accent, p.border, 0.6))
+        let fill = if selected {
+            p.tint(p.accent, p.panel, 0.14)
         } else if response.hovered() {
-            (p.hover(), p.tint(p.text, p.border, 0.25))
+            p.hover()
         } else {
-            (egui::Color32::TRANSPARENT, p.border)
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = match (chip, selected) {
+            (false, _) => egui::Color32::TRANSPARENT,
+            (true, true) => p.tint(p.accent, p.border, 0.6),
+            (true, false) => p.border,
         };
         ui.painter().rect(
             rect,
@@ -1229,7 +1312,11 @@ fn kind_chip(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egu
             Stroke::new(1.0, stroke),
             egui::StrokeKind::Inside,
         );
-        let at = rect.center() - galley.size() / 2.0;
+        let at = if chip {
+            rect.center() - galley.size() / 2.0
+        } else {
+            egui::pos2(rect.left() + space::M, rect.center().y - galley.size().y / 2.0)
+        };
         ui.painter().galley(at, galley, color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1240,9 +1327,93 @@ fn kind_chip(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egu
 fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, tab: &mut usize, p: &Palette) {
     super::config_form::style(ui, p);
     ui.spacing_mut().item_spacing.y = space::S;
-    let width = ui.available_width();
-    let half = ((width - space::S) / 2.0).floor();
 
+    ui.label(
+        RichText::new(d.kind.short())
+            .size(super::text::L)
+            .semibold()
+            .color(p.text),
+    );
+    note(ui, d.kind.blurb(), p);
+    ui.add_space(space::XS);
+    group(ui, "Basics", p, |ui| identity(ui, d, h, focus_name, p));
+
+    let names = tabs(d.kind);
+    *tab = (*tab).min(names.len() - 1);
+    ui.add_space(space::S);
+    tab_bar(ui, names, tab, p);
+    ui.add_space(space::S);
+    let t = names[*tab];
+
+    if t == LABELS {
+        labels_tab(ui, d, p);
+        return;
+    }
+    match d.kind {
+        FormKind::Deployment | FormKind::Job | FormKind::CronJob => workload_fields(ui, d, h, t, p),
+        FormKind::Service => service_fields(ui, d, h, t, p),
+        FormKind::Ingress => ingress_fields(ui, d, h, t, p),
+        FormKind::ConfigMap => group(ui, "Data", p, |ui| {
+            data_rows(ui, "config", &mut d.config, false, p);
+            if add_button(ui, "Add key", p) {
+                d.config.push(Pair::default());
+            }
+        }),
+        FormKind::Secret => secret_fields(ui, d, h, p),
+        FormKind::PersistentVolumeClaim => {
+            let c = &mut d.pvc;
+            group(ui, "Storage", p, |ui| {
+                let (width, half) = widths(ui);
+                row(ui, |ui| {
+                    field(ui, half, "Size", p, |ui| {
+                        combo(ui, "size", &mut c.size, "e.g. 10Gi", half, &fixed(SIZES), true, p);
+                    });
+                    field(ui, half, "Access", p, |ui| {
+                        choice(ui, &mut c.access, ACCESS_MODES, half, p)
+                    });
+                });
+                let class_hint = match &h.default_storage_class {
+                    Some(name) => format!("cluster default ({name})"),
+                    None => "cluster default".into(),
+                };
+                field(ui, width, "Storage class", p, |ui| {
+                    combo(
+                        ui,
+                        "storage-class",
+                        &mut c.class,
+                        &class_hint,
+                        width,
+                        &h.storage_classes,
+                        false,
+                        p,
+                    );
+                });
+            });
+        }
+        FormKind::Namespace => {}
+    }
+}
+
+/// A titled card holding fields that belong together.
+fn group(ui: &mut egui::Ui, title: &str, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
+    super::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = space::S;
+        super::caption(ui, title, p);
+        add(ui);
+    });
+    ui.add_space(space::XS);
+}
+
+/// The width of a field spanning the row, and of one of two side by side.
+fn widths(ui: &egui::Ui) -> (f32, f32) {
+    let width = ui.available_width();
+    (width, ((width - space::S) / 2.0).floor())
+}
+
+/// The name and namespace every object starts with.
+fn identity(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, p: &Palette) {
+    let (width, half) = widths(ui);
     let name_hints = match d.kind {
         FormKind::Service => h.workload_hints(),
         FormKind::Ingress => h.service_hints(),
@@ -1287,100 +1458,41 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, focus_name: &mut bool, ta
             });
         }
     });
-
-    let names = tabs(d.kind);
-    *tab = (*tab).min(names.len() - 1);
-    ui.add_space(space::S);
-    tab_bar(ui, names, tab, p);
-    ui.add_space(space::M);
-    let t = names[*tab];
-
-    if t == LABELS {
-        labels_tab(ui, d, p);
-        return;
-    }
-    match d.kind {
-        FormKind::Deployment | FormKind::Job | FormKind::CronJob => workload_fields(ui, d, h, t, width, half, p),
-        FormKind::Service => service_fields(ui, d, h, t, width, half, p),
-        FormKind::Ingress => ingress_fields(ui, d, h, t, width, half, p),
-        FormKind::ConfigMap => {
-            data_rows(ui, "config", &mut d.config, false, p);
-            if add_button(ui, "Add key", p) {
-                d.config.push(Pair::default());
-            }
-        }
-        FormKind::Secret => secret_fields(ui, d, h, t, width, half, p),
-        FormKind::PersistentVolumeClaim => {
-            let c = &mut d.pvc;
-            row(ui, |ui| {
-                field(ui, half, "Size", p, |ui| {
-                    combo(ui, "size", &mut c.size, "e.g. 10Gi", half, &fixed(SIZES), true, p);
-                });
-                field(ui, half, "Access", p, |ui| {
-                    choice(ui, &mut c.access, ACCESS_MODES, half, p)
-                });
-            });
-            let class_hint = match &h.default_storage_class {
-                Some(name) => format!("cluster default ({name})"),
-                None => "cluster default".into(),
-            };
-            field(ui, width, "Storage class", p, |ui| {
-                combo(
-                    ui,
-                    "storage-class",
-                    &mut c.class,
-                    &class_hint,
-                    width,
-                    &h.storage_classes,
-                    false,
-                    p,
-                );
-            });
-        }
-        FormKind::Namespace => {}
-    }
 }
 
 /// Rancher's "Labels & Annotations" tab: the two key/value lists every object carries.
 fn labels_tab(ui: &mut egui::Ui, d: &mut Draft, p: &Palette) {
-    ui.label(RichText::new("Labels").size(13.0).semibold().color(p.text));
-    ui.add_space(space::XS);
-    if d.kind.runs_a_container() {
-        note(
-            ui,
-            &format!(
-                "Pods also get app: {}, which is what the selector matches.",
-                if d.name.trim().is_empty() {
-                    "<name>"
-                } else {
-                    d.name.trim()
-                }
-            ),
-            p,
-        );
-        ui.add_space(space::XS);
-    }
-    if !d.labels.is_empty() {
-        columns(ui, "Key", "Value", p);
-    }
-    let key_hints = label_key_hints(d.kind);
-    pair_rows(ui, "labels", &mut d.labels, ("key", "value"), &key_hints, false, p);
-    if add_button(ui, "Add label", p) {
-        d.labels.push(Pair::default());
-    }
-
-    ui.add_space(space::XL);
-    ui.label(RichText::new("Annotations").size(13.0).semibold().color(p.text));
-    ui.add_space(space::XS);
-    note(ui, "Notes for people and tools; they don't select anything.", p);
-    ui.add_space(space::XS);
-    if !d.annotations.is_empty() {
-        columns(ui, "Key", "Value", p);
-    }
-    pair_rows(ui, "annotations", &mut d.annotations, ("key", "value"), &[], false, p);
-    if add_button(ui, "Add annotation", p) {
-        d.annotations.push(Pair::default());
-    }
+    group(ui, "Labels", p, |ui| {
+        if d.kind.runs_a_container() {
+            let app = match d.name.trim() {
+                "" => "<name>",
+                name => name,
+            };
+            note(
+                ui,
+                &format!("Pods also get app: {app}, which is what the selector matches."),
+                p,
+            );
+        }
+        if !d.labels.is_empty() {
+            columns(ui, "Key", "Value", p);
+        }
+        let key_hints = label_key_hints(d.kind);
+        pair_rows(ui, "labels", &mut d.labels, ("key", "value"), &key_hints, false, p);
+        if add_button(ui, "Add label", p) {
+            d.labels.push(Pair::default());
+        }
+    });
+    group(ui, "Annotations", p, |ui| {
+        note(ui, "Notes for people and tools; they don't select anything.", p);
+        if !d.annotations.is_empty() {
+            columns(ui, "Key", "Value", p);
+        }
+        pair_rows(ui, "annotations", &mut d.annotations, ("key", "value"), &[], false, p);
+        if add_button(ui, "Add annotation", p) {
+            d.annotations.push(Pair::default());
+        }
+    });
 }
 
 const LABELS: &str = "Labels & Annotations";
@@ -1491,346 +1603,386 @@ fn columns(ui: &mut egui::Ui, key: &str, value: &str, p: &Palette) {
     });
 }
 
-fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
+fn workload_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, p: &Palette) {
     let kind = d.kind;
     let w = &mut d.workload;
     if t == "General" {
-        field(ui, width, "Image", p, |ui| {
-            combo(ui, "image", &mut w.image, "e.g. nginx:1.27", width, &h.images, true, p);
-        });
-        if kind == FormKind::Deployment {
-            row(ui, |ui| {
-                field(ui, half, "Replicas", p, |ui| {
-                    super::number_field(ui, &mut w.replicas, 0..=1000, 0.1, half, p);
+        group(ui, "Container", p, |ui| {
+            let (width, half) = widths(ui);
+            field(ui, width, "Image", p, |ui| {
+                combo(ui, "image", &mut w.image, "e.g. nginx:1.27", width, &h.images, true, p);
+            });
+            if kind == FormKind::Deployment {
+                row(ui, |ui| {
+                    field(ui, half, "Replicas", p, |ui| {
+                        super::number_field(ui, &mut w.replicas, 0..=1000, 0.1, half, p);
+                    });
+                    field(ui, half, "Container port", p, |ui| {
+                        combo(ui, "port", &mut w.port, "none", half, &fixed(PORTS), true, p);
+                    });
                 });
-                field(ui, half, "Container port", p, |ui| {
-                    combo(ui, "port", &mut w.port, "none", half, &fixed(PORTS), true, p);
+            } else {
+                field(ui, width, "Command", p, |ui| {
+                    text(
+                        ui,
+                        "command",
+                        &mut w.command,
+                        "run with sh -c, e.g. echo hello",
+                        width,
+                        true,
+                    );
+                });
+            }
+        });
+        if kind == FormKind::CronJob {
+            group(ui, "Schedule", p, |ui| {
+                let (_, half) = widths(ui);
+                row(ui, |ui| {
+                    field(ui, half, "Schedule", p, |ui| {
+                        combo(
+                            ui,
+                            "schedule",
+                            &mut w.schedule,
+                            "0 * * * *",
+                            half,
+                            &fixed(SCHEDULES),
+                            true,
+                            p,
+                        );
+                    });
+                    field(ui, half, "If the last run is still going", p, |ui| {
+                        choice(ui, &mut w.concurrency, CONCURRENCY, half, p);
+                    });
+                });
+                if let Some((_, said)) = SCHEDULES.iter().find(|(s, _)| *s == w.schedule.trim()) {
+                    note(ui, &format!("Runs {}", said.to_lowercase()), p);
+                }
+            });
+        }
+        if kind != FormKind::Deployment {
+            group(ui, "Failures", p, |ui| {
+                let (_, half) = widths(ui);
+                row(ui, |ui| {
+                    field(ui, half, "When it fails", p, |ui| {
+                        choice(ui, &mut w.restart, RESTART, half, p)
+                    });
+                    field(ui, half, "Retries", p, |ui| {
+                        super::number_field(ui, &mut w.backoff, 0..=100, 0.1, half, p);
+                    });
                 });
             });
         } else {
-            field(ui, width, "Command", p, |ui| {
-                text(
-                    ui,
-                    "command",
-                    &mut w.command,
-                    "run with sh -c, e.g. echo hello",
-                    width,
-                    true,
-                );
-            });
-        }
-        if kind == FormKind::CronJob {
-            row(ui, |ui| {
-                field(ui, half, "Schedule", p, |ui| {
-                    combo(
-                        ui,
-                        "schedule",
-                        &mut w.schedule,
-                        "0 * * * *",
-                        half,
-                        &fixed(SCHEDULES),
-                        true,
-                        p,
+            group(ui, "Service", p, |ui| {
+                let (_, half) = widths(ui);
+                row(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(half, size::CONTROL),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(half);
+                            super::checkbox(ui, &mut w.expose, "Also create a Service", p);
+                        },
                     );
+                    ui.add_enabled_ui(w.expose, |ui| choice(ui, &mut w.expose_type, SERVICE_TYPES, half, p));
                 });
-                field(ui, half, "If the last run is still going", p, |ui| {
-                    choice(ui, &mut w.concurrency, CONCURRENCY, half, p);
-                });
-            });
-            if let Some((_, said)) = SCHEDULES.iter().find(|(s, _)| *s == w.schedule.trim()) {
-                note(ui, &format!("Runs {}", said.to_lowercase()), p);
-            }
-        }
-        if kind != FormKind::Deployment {
-            row(ui, |ui| {
-                field(ui, half, "When it fails", p, |ui| {
-                    choice(ui, &mut w.restart, RESTART, half, p)
-                });
-                field(ui, half, "Retries", p, |ui| {
-                    super::number_field(ui, &mut w.backoff, 0..=100, 0.1, half, p);
-                });
+                if w.expose && port(&w.port).is_none() {
+                    note(ui, "Set the container port above; the Service sends traffic to it.", p);
+                }
             });
         }
     }
     if t == "Resources" {
-        row(ui, |ui| {
-            field(ui, half, "CPU request", p, |ui| {
-                combo(ui, "cpu", &mut w.cpu, "e.g. 100m", half, &fixed(CPUS), true, p);
-            });
-            field(ui, half, "Memory request", p, |ui| {
-                combo(ui, "memory", &mut w.memory, "e.g. 128Mi", half, &fixed(MEMORY), true, p);
+        group(ui, "Requests", p, |ui| {
+            let (_, half) = widths(ui);
+            row(ui, |ui| {
+                field(ui, half, "CPU request", p, |ui| {
+                    combo(ui, "cpu", &mut w.cpu, "e.g. 100m", half, &fixed(CPUS), true, p);
+                });
+                field(ui, half, "Memory request", p, |ui| {
+                    combo(ui, "memory", &mut w.memory, "e.g. 128Mi", half, &fixed(MEMORY), true, p);
+                });
             });
         });
-        row(ui, |ui| {
-            field(ui, half, "CPU limit", p, |ui| {
-                combo(ui, "cpu-limit", &mut w.cpu_limit, "none", half, &fixed(CPUS), true, p);
-            });
-            field(ui, half, "Memory limit", p, |ui| {
-                combo(
-                    ui,
-                    "memory-limit",
-                    &mut w.memory_limit,
-                    "none",
-                    half,
-                    &fixed(MEMORY),
-                    true,
-                    p,
-                );
+        group(ui, "Limits", p, |ui| {
+            let (_, half) = widths(ui);
+            row(ui, |ui| {
+                field(ui, half, "CPU limit", p, |ui| {
+                    combo(ui, "cpu-limit", &mut w.cpu_limit, "none", half, &fixed(CPUS), true, p);
+                });
+                field(ui, half, "Memory limit", p, |ui| {
+                    combo(
+                        ui,
+                        "memory-limit",
+                        &mut w.memory_limit,
+                        "none",
+                        half,
+                        &fixed(MEMORY),
+                        true,
+                        p,
+                    );
+                });
             });
         });
     }
     if t == "Environment" {
-        pair_rows(ui, "env", &mut w.env, ("NAME", "value"), &[], true, p);
-        let config_maps = h.config_maps.clone();
-        let secrets = h.secret_hints(|ty| ty == "Opaque");
-        let mut remove = None;
-        for (i, from) in w.env_from.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S;
-                let source = if from.secret {
-                    "All keys of secret"
-                } else {
-                    "All keys of config map"
-                };
-                let lead = 150.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(lead, size::CONTROL),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_width(lead);
-                        ui.label(RichText::new(source).size(super::text::S).color(p.muted));
-                    },
-                );
-                let room = (ui.available_width() - size::CONTROL - space::S).max(80.0);
-                let hints = if from.secret { &secrets } else { &config_maps };
-                combo(ui, ("env-from", i), &mut from.name, "name", room, hints, false, p);
-                if super::icon_button(ui, Icon::Close, "Remove", p).clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = remove {
-            w.env_from.remove(i);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S;
+        group(ui, "Variables", p, |ui| {
+            pair_rows(ui, "env", &mut w.env, ("NAME", "value"), &[], true, p);
             if add_button(ui, "Add variable", p) {
                 w.env.push(Pair::default());
             }
-            if add_button(ui, "Load a config map", p) {
-                w.env_from.push(EnvFrom::default());
-            }
-            if add_button(ui, "Load a secret", p) {
-                w.env_from.push(EnvFrom {
-                    secret: true,
-                    name: String::new(),
+        });
+        group(ui, "From config maps and secrets", p, |ui| {
+            let config_maps = h.config_maps.clone();
+            let secrets = h.secret_hints(|ty| ty == "Opaque");
+            let mut remove = None;
+            for (i, from) in w.env_from.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    let source = if from.secret {
+                        "All keys of secret"
+                    } else {
+                        "All keys of config map"
+                    };
+                    let lead = 150.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(lead, size::CONTROL),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(lead);
+                            ui.label(RichText::new(source).size(super::text::S).color(p.muted));
+                        },
+                    );
+                    let room = (ui.available_width() - size::CONTROL - space::S).max(80.0);
+                    let hints = if from.secret { &secrets } else { &config_maps };
+                    combo(ui, ("env-from", i), &mut from.name, "name", room, hints, false, p);
+                    if super::icon_button(ui, Icon::Close, "Remove", p).clicked() {
+                        remove = Some(i);
+                    }
                 });
             }
+            if let Some(i) = remove {
+                w.env_from.remove(i);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                if add_button(ui, "Load a config map", p) {
+                    w.env_from.push(EnvFrom::default());
+                }
+                if add_button(ui, "Load a secret", p) {
+                    w.env_from.push(EnvFrom {
+                        secret: true,
+                        name: String::new(),
+                    });
+                }
+            });
         });
     }
     if t == "Pod" {
-        let pull_secrets =
-            h.secret_hints(|ty| ty == "kubernetes.io/dockerconfigjson" || ty == "kubernetes.io/dockercfg");
-        row(ui, |ui| {
-            field(ui, half, "Service account", p, |ui| {
-                combo(
-                    ui,
-                    "service-account",
-                    &mut w.service_account,
-                    "default",
-                    half,
-                    &h.service_accounts,
-                    false,
-                    p,
-                );
-            });
-            field(ui, half, "Image pull secret", p, |ui| {
-                combo(
-                    ui,
-                    "pull-secret",
-                    &mut w.pull_secret,
-                    "none",
-                    half,
-                    &pull_secrets,
-                    false,
-                    p,
-                );
+        group(ui, "Identity and registry", p, |ui| {
+            let (_, half) = widths(ui);
+            let pull_secrets =
+                h.secret_hints(|ty| ty == "kubernetes.io/dockerconfigjson" || ty == "kubernetes.io/dockercfg");
+            row(ui, |ui| {
+                field(ui, half, "Service account", p, |ui| {
+                    combo(
+                        ui,
+                        "service-account",
+                        &mut w.service_account,
+                        "default",
+                        half,
+                        &h.service_accounts,
+                        false,
+                        p,
+                    );
+                });
+                field(ui, half, "Image pull secret", p, |ui| {
+                    combo(
+                        ui,
+                        "pull-secret",
+                        &mut w.pull_secret,
+                        "none",
+                        half,
+                        &pull_secrets,
+                        false,
+                        p,
+                    );
+                });
             });
         });
-    }
-    if kind == FormKind::Deployment && t == "General" {
-        ui.add_space(space::M);
-        row(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(half, size::CONTROL),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(half);
-                    super::checkbox(ui, &mut w.expose, "Also create a Service", p);
-                },
-            );
-            ui.add_enabled_ui(w.expose, |ui| choice(ui, &mut w.expose_type, SERVICE_TYPES, half, p));
-        });
-        if w.expose && port(&w.port).is_none() {
-            note(ui, "Set the container port above; the Service sends traffic to it.", p);
-        }
     }
 }
 
-fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
+fn service_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, p: &Palette) {
     let s = &mut d.service;
     if t == "Traffic" {
-        let workloads = h.workload_hints();
-        row(ui, |ui| {
-            field(ui, half, "Send to the pods of", p, |ui| {
-                let picked = combo(ui, "target", &mut s.target, "a workload", half, &workloads, false, p).picked;
-                if let Some(i) = picked {
-                    use_workload(s, &h.workloads[i]);
-                    if d.name.trim().is_empty() {
-                        d.name = h.workloads[i].name.clone();
+        group(ui, "Target", p, |ui| {
+            let (_, half) = widths(ui);
+            let workloads = h.workload_hints();
+            row(ui, |ui| {
+                field(ui, half, "Send to the pods of", p, |ui| {
+                    let picked = combo(ui, "target", &mut s.target, "a workload", half, &workloads, false, p).picked;
+                    if let Some(i) = picked {
+                        use_workload(s, &h.workloads[i]);
+                        if d.name.trim().is_empty() {
+                            d.name = h.workloads[i].name.clone();
+                        }
                     }
-                }
-            });
-            field(ui, half, "Type", p, |ui| {
-                choice(ui, &mut s.kind, SERVICE_TYPES, half, p)
+                });
+                field(ui, half, "Type", p, |ui| {
+                    choice(ui, &mut s.kind, SERVICE_TYPES, half, p)
+                });
             });
         });
-        ui.add_space(space::XS);
-        caption(ui, "Selector", p);
-        pair_rows(ui, "selector", &mut s.selector, ("label", "value"), &[], true, p);
-        if add_button(ui, "Add label", p) {
-            s.selector.push(Pair::default());
-        }
-    }
-    if t == "Ports" {
-        let target_ports = h
-            .workloads
-            .iter()
-            .find(|w| w.name == s.target.trim())
-            .map(|w| w.port_hints())
-            .unwrap_or_default();
-        let remove_width = size::CONTROL;
-        let column = ((width - remove_width - 3.0 * space::S) / 3.0).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S;
-            for title in ["Name", "Port", "Sends to container port"] {
-                ui.allocate_ui_with_layout(egui::vec2(column, 16.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.set_width(column);
-                    caption(ui, title, p);
-                });
+        group(ui, "Selector", p, |ui| {
+            pair_rows(ui, "selector", &mut s.selector, ("label", "value"), &[], true, p);
+            if add_button(ui, "Add label", p) {
+                s.selector.push(Pair::default());
             }
         });
-        let mut remove = None;
-        for (i, port_row) in s.ports.iter_mut().enumerate() {
+    }
+    if t == "Ports" {
+        group(ui, "Ports", p, |ui| {
+            let (width, _) = widths(ui);
+            let target_ports = h
+                .workloads
+                .iter()
+                .find(|w| w.name == s.target.trim())
+                .map(|w| w.port_hints())
+                .unwrap_or_default();
+            let remove_width = size::CONTROL;
+            let column = ((width - remove_width - 3.0 * space::S) / 3.0).floor();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
-                text(ui, ("port-name", i), &mut port_row.name, "http", column, true);
-                text(ui, ("port", i), &mut port_row.port, "80", column, true);
-                let hint = if port_row.port.trim().is_empty() {
-                    "same as port"
-                } else {
-                    port_row.port.trim()
-                };
-                combo(
-                    ui,
-                    ("target-port", i),
-                    &mut port_row.target,
-                    hint,
-                    column,
-                    &target_ports,
-                    true,
-                    p,
-                );
-                if super::icon_button(ui, Icon::Close, "Remove this port", p).clicked() {
-                    remove = Some(i);
+                for title in ["Name", "Port", "Sends to container port"] {
+                    ui.allocate_ui_with_layout(egui::vec2(column, 16.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(column);
+                        caption(ui, title, p);
+                    });
                 }
             });
-        }
-        if let Some(i) = remove {
-            s.ports.remove(i);
-        }
-        if add_button(ui, "Add port", p) {
-            s.ports.push(PortRow::default());
-        }
+            let mut remove = None;
+            for (i, port_row) in s.ports.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    text(ui, ("port-name", i), &mut port_row.name, "http", column, true);
+                    text(ui, ("port", i), &mut port_row.port, "80", column, true);
+                    let hint = if port_row.port.trim().is_empty() {
+                        "same as port"
+                    } else {
+                        port_row.port.trim()
+                    };
+                    combo(
+                        ui,
+                        ("target-port", i),
+                        &mut port_row.target,
+                        hint,
+                        column,
+                        &target_ports,
+                        true,
+                        p,
+                    );
+                    if super::icon_button(ui, Icon::Close, "Remove this port", p).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                s.ports.remove(i);
+            }
+            if add_button(ui, "Add port", p) {
+                s.ports.push(PortRow::default());
+            }
+        });
     }
 }
 
-fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
+fn ingress_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, p: &Palette) {
     let i = &mut d.ingress;
     if t == "Route" {
-        row(ui, |ui| {
-            field(ui, half, "Host", p, |ui| {
-                text(ui, "host", &mut i.host, "any host, or app.example.com", half, true);
+        group(ui, "Match", p, |ui| {
+            let (_, half) = widths(ui);
+            row(ui, |ui| {
+                field(ui, half, "Host", p, |ui| {
+                    text(ui, "host", &mut i.host, "any host, or app.example.com", half, true);
+                });
+                let class_hint = match &h.default_ingress_class {
+                    Some(name) => format!("cluster default ({name})"),
+                    None => "cluster default".into(),
+                };
+                field(ui, half, "Ingress class", p, |ui| {
+                    combo(
+                        ui,
+                        "ingress-class",
+                        &mut i.class,
+                        &class_hint,
+                        half,
+                        &h.ingress_classes,
+                        false,
+                        p,
+                    );
+                });
             });
-            let class_hint = match &h.default_ingress_class {
-                Some(name) => format!("cluster default ({name})"),
-                None => "cluster default".into(),
-            };
-            field(ui, half, "Ingress class", p, |ui| {
-                combo(
-                    ui,
-                    "ingress-class",
-                    &mut i.class,
-                    &class_hint,
-                    half,
-                    &h.ingress_classes,
-                    false,
-                    p,
-                );
+            row(ui, |ui| {
+                field(ui, half, "Path", p, |ui| text(ui, "path", &mut i.path, "/", half, true));
+                field(ui, half, "Path matches", p, |ui| {
+                    choice(ui, &mut i.path_type, PATH_TYPES, half, p)
+                });
             });
         });
-        row(ui, |ui| {
-            field(ui, half, "Path", p, |ui| text(ui, "path", &mut i.path, "/", half, true));
-            field(ui, half, "Path matches", p, |ui| {
-                choice(ui, &mut i.path_type, PATH_TYPES, half, p)
-            });
-        });
-        let services = h.service_hints();
-        let ports = h
-            .services
-            .iter()
-            .find(|s| s.name == i.service.trim())
-            .map(|s| s.port_hints())
-            .unwrap_or_default();
-        row(ui, |ui| {
-            field(ui, half, "Service", p, |ui| {
-                let picked = combo(ui, "backend", &mut i.service, "a service", half, &services, false, p).picked;
-                if let Some(n) = picked {
-                    use_service(i, &h.services[n]);
-                    if d.name.trim().is_empty() {
-                        d.name = h.services[n].name.clone();
+        group(ui, "Backend", p, |ui| {
+            let (_, half) = widths(ui);
+            let services = h.service_hints();
+            let ports = h
+                .services
+                .iter()
+                .find(|s| s.name == i.service.trim())
+                .map(|s| s.port_hints())
+                .unwrap_or_default();
+            row(ui, |ui| {
+                field(ui, half, "Service", p, |ui| {
+                    let picked = combo(ui, "backend", &mut i.service, "a service", half, &services, false, p).picked;
+                    if let Some(n) = picked {
+                        use_service(i, &h.services[n]);
+                        if d.name.trim().is_empty() {
+                            d.name = h.services[n].name.clone();
+                        }
                     }
-                }
-            });
-            field(ui, half, "Service port", p, |ui| {
-                combo(ui, "backend-port", &mut i.port, "80", half, &ports, true, p);
+                });
+                field(ui, half, "Service port", p, |ui| {
+                    combo(ui, "backend-port", &mut i.port, "80", half, &ports, true, p);
+                });
             });
         });
     }
     if t == "TLS" {
-        let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
-        field(ui, width, "Certificate secret", p, |ui| {
-            combo(
-                ui,
-                "tls-secret",
-                &mut i.tls_secret,
-                "none: plain HTTP",
-                width,
-                &tls,
-                false,
-                p,
-            );
+        group(ui, "TLS", p, |ui| {
+            let (width, _) = widths(ui);
+            let tls = h.secret_hints(|ty| ty == "kubernetes.io/tls");
+            field(ui, width, "Certificate secret", p, |ui| {
+                combo(
+                    ui,
+                    "tls-secret",
+                    &mut i.tls_secret,
+                    "none: plain HTTP",
+                    width,
+                    &tls,
+                    false,
+                    p,
+                );
+            });
         });
     }
 }
 
-fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f32, half: f32, p: &Palette) {
+fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, p: &Palette) {
     let s = &mut d.secret;
-    if t == "Contents" {
-        caption(ui, "Type", p);
+    group(ui, "Type", p, |ui| {
+        let (width, _) = widths(ui);
+        // Two cards a row while their blurbs fit, one below that.
         let gap = space::S;
-        let card = ((width - gap) / 2.0).floor();
-        for pair in SecretType::ALL.chunks(2) {
+        let per_row = if width >= 2.0 * TYPE_CARD_MIN + gap { 2 } else { 1 };
+        let card = ((width - gap * (per_row - 1) as f32) / per_row as f32).floor();
+        for pair in SecretType::ALL.chunks(per_row) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for ty in pair {
@@ -1839,9 +1991,16 @@ fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f3
                     }
                 }
             });
-            ui.add_space(gap - space::XS);
         }
-        ui.add_space(space::S);
+    });
+    let title = match s.ty {
+        SecretType::Opaque => "Data",
+        SecretType::Registry => "Registry login",
+        SecretType::Tls => "Certificate",
+        SecretType::BasicAuth => "Login",
+    };
+    group(ui, title, p, |ui| {
+        let (width, half) = widths(ui);
         match s.ty {
             SecretType::Opaque => {
                 data_rows(ui, "secret", &mut s.data, true, p);
@@ -1903,7 +2062,7 @@ fn secret_fields(ui: &mut egui::Ui, d: &mut Draft, h: &Hints, t: &str, width: f3
                 });
             }
         }
-    }
+    });
 }
 
 /// Points a service at a workload's pods: its selector, and its ports when none are set yet.

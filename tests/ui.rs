@@ -3311,19 +3311,6 @@ fn mcp_preferences_tabs_are_accessible_at_small_window_sizes() {
 }
 
 #[test]
-fn mcp_client_search_filters_installable_and_manual_clients() {
-    let mut h = harness(1024.0, 640.0);
-    open_prefs_section(&mut h, "MCP");
-    let input = field(&h, "Search clients");
-    input.click();
-    input.type_text("Antigravity");
-    settle(&mut h);
-    assert!(h.query_by_label("Copy Google Antigravity configuration").is_some());
-    assert!(h.query_by_label("Install Google Antigravity").is_some());
-    assert!(h.query_by_label("Copy Claude Code configuration").is_none());
-}
-
-#[test]
 fn mcp_permissions_keep_long_cluster_names_inside_the_window() {
     let mut h = harness(1024.0, 640.0);
     let name = "gke_example-development_asia-southeast1_example-development-standard-istio-cluster";

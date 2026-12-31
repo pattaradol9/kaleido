@@ -139,7 +139,7 @@ pub fn from_k6(report: &mut Report, figures: &Aggregator, summary: Option<&Value
         requests,
         iterations: Some(iterations),
         iterations_per_second: metric("iterations", "rate")
-            .or_else(|| (report.duration_secs > 0.0).then(|| iterations as f64 / report.duration_secs)),
+            .or_else(|| (report.duration_secs > 0.0).then_some(iterations as f64 / report.duration_secs)),
         rps: metric("http_reqs", "rate").unwrap_or_else(|| requests as f64 / figures.span_secs().max(1.0)),
         p50: metric("http_req_duration", "med").or_else(|| h.quantile(0.50)),
         p95: metric("http_req_duration", "p(95)").or_else(|| h.quantile(0.95)),

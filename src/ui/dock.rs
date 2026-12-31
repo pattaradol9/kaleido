@@ -2,8 +2,11 @@
 
 use super::{margin_xy, size, space};
 use std::collections::{BTreeSet, VecDeque};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
 use eframe::egui::{self, Align, Layout, Margin, RichText};
 use kube::api::DynamicObject;
 
@@ -38,6 +41,8 @@ pub struct LogsTab {
     wrap: bool,
     /// The query the current stream was started with; a change restarts the stream.
     started: LogQuery,
+    /// The file being written by Save.
+    saving: Option<Task<PathBuf>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -340,6 +345,7 @@ impl DockKind {
             selected_containers: BTreeSet::new(),
             search: LogSearch::default(),
             wrap: false,
+            saving: None,
         }))
     }
 
@@ -686,6 +692,23 @@ fn unused_path(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathB
         .unwrap_or(first)
 }
 
+/// Writes `lines` to a new `.log` file in `dir`.
+fn save_log(dir: &Path, stem: &str, lines: &VecDeque<Arc<LogLine>>) -> anyhow::Result<PathBuf> {
+    let path = unused_path(dir, stem, "log");
+    let write = || -> std::io::Result<()> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        for line in lines {
+            writeln!(file, "{}", line.text)?;
+        }
+        if lines.is_empty() {
+            writeln!(file)?;
+        }
+        file.flush()
+    };
+    write().with_context(|| path.display().to_string())?;
+    Ok(path)
+}
+
 fn logs_tab(
     ui: &mut egui::Ui,
     l: &mut LogsTab,
@@ -694,40 +717,38 @@ fn logs_tab(
     p: &Palette,
     actions: &mut Vec<Action>,
 ) {
+    match crate::task::poll(&mut l.saving) {
+        Some(Ok(path)) => {
+            actions.push(Action::Toast(format!("Saved the logs to {}", path.display()), false));
+            if let Some(dir) = path.parent() {
+                let _ = open::that_detached(dir);
+            }
+        }
+        Some(Err(e)) => actions.push(Action::Toast(format!("Couldn't save the logs: {e:#}"), true)),
+        None => {}
+    }
     let back_to_bottom = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(super::Button::new("", p).icon(super::Icon::Save).square().name("Save"))
+                    .add_enabled(
+                        l.saving.is_none(),
+                        super::Button::new("", p).icon(super::Icon::Save).square().name("Save"),
+                    )
                     .on_hover_text("Save the loaded lines to ~/Downloads")
                     .clicked()
                 {
                     let lines = l.stream.buffer.lock().unwrap().lines.clone();
-                    let mut text = String::new();
-                    for line in lines {
-                        text.push_str(&line.text);
-                        text.push('\n');
-                    }
-                    if text.is_empty() {
-                        text.push('\n');
-                    }
                     let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
                     let stem = match &l.query.target {
                         LogTarget::Pod { name, container } if !container.is_empty() => format!("{name}-{container}"),
                         target => target.name().to_owned(),
                     };
-                    let path = unused_path(&dir, &stem, "log");
-                    match std::fs::write(&path, text) {
-                        Ok(()) => {
-                            actions.push(Action::Toast(format!("Saved the logs to {}", path.display()), false));
-                            let _ = open::that_detached(&dir);
-                        }
-                        Err(e) => actions.push(Action::Toast(
-                            format!("Couldn't save the logs to {}: {e}", path.display()),
-                            true,
-                        )),
-                    }
+                    // Tens of megabytes can take a while to write, so off the drawing thread.
+                    l.saving = Some(Task::spawn(ui.ctx(), async move {
+                        tokio::task::spawn_blocking(move || save_log(&dir, &stem, &lines)).await?
+                    }));
                 }
                 let back_to_bottom = ui
                     .add(
@@ -764,7 +785,7 @@ fn logs_tab(
                             }
                         });
                     }
-                    LogTarget::Deployment { .. } => {
+                    LogTarget::Deployment { .. } | LogTarget::StatefulSet { .. } => {
                         let (pods, containers, pod_containers) = {
                             let buf = l.stream.buffer.lock().unwrap();
                             (buf.pods.clone(), buf.containers.clone(), buf.pod_containers.clone())
@@ -1334,6 +1355,7 @@ fn log_rows(ui: &mut egui::Ui, index: &mut LogIndex, options: LogRowsOptions<'_>
                         for index in range {
                             draw(ui, index, &rows[index]);
                         }
+                        super::selection::scroll_along(ui);
                     })
                 });
             }
@@ -1912,6 +1934,118 @@ mod tests {
         for wrap in [false, true] {
             check_log_jump(wrap, false);
         }
+    }
+
+    #[test]
+    fn saved_logs_are_written_line_by_line_beside_earlier_saves() {
+        let dir = std::env::temp_dir().join(format!("kaleido-save-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines: VecDeque<_> = ["one", "สอง"]
+            .into_iter()
+            .map(|text| {
+                Arc::new(LogLine {
+                    text: text.into(),
+                    pod: None,
+                    container: None,
+                })
+            })
+            .collect();
+        let first = save_log(&dir, "web", &lines).unwrap();
+        let second = save_log(&dir, "web", &VecDeque::new()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one\nสอง\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(save_log(&dir, "web", &lines).is_err());
+    }
+
+    #[test]
+    fn a_highlight_dragged_to_the_edge_scrolls_the_log_along() {
+        let text = "0123456789 ".repeat(100);
+        let mut index = LogIndex {
+            rows: VecDeque::from([LogRow {
+                id: 0,
+                line: Arc::new(LogLine {
+                    text: text.clone(),
+                    pod: None,
+                    container: None,
+                }),
+                through: 0,
+                matches: 0,
+            }]),
+            ..Default::default()
+        };
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(720.0, 360.0))
+            .with_step_dt(0.05)
+            .build_ui(|ui| {
+                log_rows(
+                    ui,
+                    &mut index,
+                    LogRowsOptions {
+                        jump: None,
+                        bottom: false,
+                        active: None,
+                        pattern: None,
+                        follow: false,
+                        wrap: false,
+                        font_size: 12.0,
+                        empty: false,
+                    },
+                    &crate::theme::THEMES[0].palette,
+                );
+            });
+        h.run();
+        let line = |h: &Harness<'_>| {
+            h.output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some((t.pos, shape.clip_rect)),
+                    _ => None,
+                })
+                .expect("the line is painted")
+        };
+        let (start, view) = line(&h);
+        let y = start.y + 4.0;
+
+        h.drag_at(egui::pos2(start.x + 2.0, y));
+        h.step();
+        h.hover_at(egui::pos2(view.center().x, y));
+        h.step();
+        // Well past the right edge, and held there.
+        h.hover_at(egui::pos2(view.right() + 200.0, y));
+        for _ in 0..80 {
+            h.step();
+        }
+        let (scrolled, _) = line(&h);
+        assert!(scrolled.x < start.x - 500.0, "{start:?} -> {scrolled:?}");
+        // The highlight went along: it holds far more than the box can show at once.
+        h.event(egui::Event::Copy);
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(copied) => Some(copied.clone()),
+                _ => None,
+            })
+            .expect("the highlight is copied");
+        assert!(copied.len() > 300, "{}", copied.len());
+
+        // Back past the left edge, it scrolls back.
+        h.drop_at(egui::pos2(view.center().x, y));
+        h.step();
+        h.drag_at(egui::pos2(view.center().x, y));
+        h.step();
+        h.hover_at(egui::pos2(view.left() - 100.0, y));
+        for _ in 0..200 {
+            h.step();
+        }
+        let (back, _) = line(&h);
+        assert_eq!(back.x, start.x);
     }
 
     #[test]

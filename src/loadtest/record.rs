@@ -400,7 +400,7 @@ impl Recording {
                 .any(|c| util::vstr(c, "/type") == "Ready" && util::vstr(c, "/status") == "True");
             entry.became_unready |= !ready;
             if let Some(used) = reading.node_usage.as_ref().and_then(|m| m.get(&name)) {
-                let share = |used: f64, whole: f64| (whole > 0.0).then(|| used * 100.0 / whole);
+                let share = |used: f64, whole: f64| (whole > 0.0).then_some(used * 100.0 / whole);
                 let cpu = share(
                     used.cpu,
                     util::cpu_millis(util::str_at(node, "/status/allocatable/cpu")),

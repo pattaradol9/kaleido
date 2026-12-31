@@ -30,14 +30,28 @@ const CONCURRENT_LOG_REQUESTS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogTarget {
-    Pod { name: String, container: String },
-    Deployment { name: String, uid: String },
+    Pod {
+        name: String,
+        container: String,
+    },
+    /// `selector` is the workload's label selector, so that only its own objects are listed; empty
+    /// lists the whole namespace. Ownership is checked by `uid` either way.
+    Deployment {
+        name: String,
+        uid: String,
+        selector: String,
+    },
+    StatefulSet {
+        name: String,
+        uid: String,
+        selector: String,
+    },
 }
 
 impl LogTarget {
     pub fn name(&self) -> &str {
         match self {
-            Self::Pod { name, .. } | Self::Deployment { name, .. } => name,
+            Self::Pod { name, .. } | Self::Deployment { name, .. } | Self::StatefulSet { name, .. } => name,
         }
     }
 }
@@ -141,8 +155,17 @@ async fn read_logs(
             let stream = api.log_stream(name, &params).await?;
             pump(lossy_lines(Box::pin(stream)), out, None, None, repaint).await
         }
-        LogTarget::Deployment { uid, .. } => {
-            let sources = deployment_sources(client, &api, &query.namespace, uid).await?;
+        LogTarget::Deployment { uid, selector, .. } | LogTarget::StatefulSet { uid, selector, .. } => {
+            let list = ListParams {
+                label_selector: Some(selector.clone()).filter(|s| !s.is_empty()),
+                ..Default::default()
+            };
+            let sources = if matches!(query.target, LogTarget::StatefulSet { .. }) {
+                // A StatefulSet controls its pods itself; a Deployment does so through ReplicaSets.
+                pod_sources(&api, &list, "StatefulSet", &HashSet::from([uid.clone()])).await?
+            } else {
+                deployment_sources(client, &api, &query.namespace, &list, uid).await?
+            };
             let mut pods = BTreeSet::new();
             let mut containers = BTreeSet::new();
             let mut pod_containers: std::collections::BTreeMap<String, BTreeSet<String>> =
@@ -212,11 +235,11 @@ async fn deployment_sources(
     client: Client,
     pods: &Api<Pod>,
     namespace: &str,
+    list: &ListParams,
     deployment_uid: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let replica_sets: Api<ReplicaSet> = Api::namespaced(client, namespace);
-    let list = ListParams::default();
-    let owned: HashSet<String> = timeout(REQUEST_TIMEOUT, replica_sets.list(&list))
+    let owned: HashSet<String> = timeout(REQUEST_TIMEOUT, replica_sets.list(list))
         .await
         .context("timed out listing ReplicaSets")?
         .context("listing ReplicaSets")?
@@ -228,16 +251,26 @@ async fn deployment_sources(
     if owned.is_empty() {
         return Ok(Vec::new());
     }
-    let pods = timeout(REQUEST_TIMEOUT, pods.list(&list))
+    pod_sources(pods, list, "ReplicaSet", &owned).await
+}
+
+/// Every container of the pods controlled by one of the `kind` objects in `owners`.
+async fn pod_sources(
+    pods: &Api<Pod>,
+    list: &ListParams,
+    kind: &str,
+    owners: &HashSet<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let pods = timeout(REQUEST_TIMEOUT, pods.list(list))
         .await
         .context("timed out listing Pods")?
         .context("listing Pods")?;
     let mut sources = Vec::new();
     for pod in pods.items {
-        let Some(owner) = controller_uid(&pod.metadata, "ReplicaSet") else {
+        let Some(owner) = controller_uid(&pod.metadata, kind) else {
             continue;
         };
-        if !owned.contains(owner) {
+        if !owners.contains(owner) {
             continue;
         }
         if let (Some(name), Some(spec)) = (pod.metadata.name, pod.spec) {
@@ -437,6 +470,8 @@ mod tests {
                 };
                 if path.ends_with("/log") {
                     assert!(params.contains("tailLines=5"), "{uri}");
+                } else {
+                    assert!(params.contains("labelSelector=app%3Dweb"), "{uri}");
                 }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -450,6 +485,7 @@ mod tests {
             target: LogTarget::Deployment {
                 name: "web".into(),
                 uid: "web-uid".into(),
+                selector: "app=web".into(),
             },
             tail_lines: 5,
             timestamps: false,
@@ -488,6 +524,78 @@ mod tests {
                 .iter()
                 .any(|line| line.text.starts_with("[new-pod/sidecar]") && line.text.contains("container is waiting"))
         );
+    }
+
+    #[tokio::test]
+    async fn stateful_set_logs_read_the_pods_it_controls_itself() {
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let pod = |name: &str, uid: &str| {
+            json!({
+                "metadata": {"name": name, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db", "uid": uid, "controller": true}]},
+                "spec": {"containers": [{"name": "app"}]}
+            })
+        };
+        let pods = json!({"metadata": {}, "items": [pod("db-0", "db-uid"), pod("other-0", "different-uid")]});
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut bytes).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                let request = std::str::from_utf8(&request).unwrap();
+                let uri = request.split_whitespace().nth(1).unwrap();
+                if uri.split('?').next().unwrap().ends_with("/pods") {
+                    assert!(uri.contains("labelSelector=app%3Ddb"), "{uri}");
+                }
+                let body = match uri.split('?').next().unwrap() {
+                    "/api/v1/namespaces/shop/pods" => pods.to_string(),
+                    "/api/v1/namespaces/shop/pods/db-0/log" => "ready\n".into(),
+                    _ => panic!("unexpected request: {uri}"),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let query = LogQuery {
+            namespace: "shop".into(),
+            target: LogTarget::StatefulSet {
+                name: "db".into(),
+                uid: "db-uid".into(),
+                selector: "app=db".into(),
+            },
+            tail_lines: 5,
+            timestamps: false,
+            previous: false,
+            follow: false,
+        };
+        let out = Mutex::new(LogBuffer::default());
+        let ctx = egui::Context::default();
+        let looked = Looked::default();
+        let (result, served) = timeout(Duration::from_secs(5), async {
+            tokio::join!(read_logs(client, &query, &out, &looked, &ctx), server)
+        })
+        .await
+        .expect("the pod's log should be requested");
+        result.unwrap();
+        served.unwrap();
+
+        let buf = out.lock().unwrap();
+        assert_eq!(buf.pods.as_deref().unwrap(), ["db-0"]);
+        assert_eq!(buf.lines.len(), 1);
+        assert_eq!(buf.lines[0].text, "[db-0/app] ready");
     }
 
     #[tokio::test]

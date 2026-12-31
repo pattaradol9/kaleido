@@ -50,7 +50,7 @@ impl Histogram {
     }
 
     pub fn mean(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum / self.count as f64)
+        (self.count > 0).then_some(self.sum / self.count as f64)
     }
 
     /// The value that the share `q` (0 to 1) of the durations are at or below.

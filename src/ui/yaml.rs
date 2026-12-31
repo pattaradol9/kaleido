@@ -1382,6 +1382,15 @@ fn paint_lines(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, caret: O
             continue;
         }
         line += 1;
+        // A long document has thousands of lines; only those on screen are laid out.
+        let top = origin.y + row.pos.y;
+        if !ui
+            .clip_rect()
+            .y_range()
+            .intersects(egui::Rangef::new(top, top + row.height()))
+        {
+            continue;
+        }
         let current = caret.is_some_and(|c| (row.pos.y - c.top()).abs() < 1.0);
         painter.text(
             egui::pos2(origin.x - 10.0, origin.y + row.pos.y),

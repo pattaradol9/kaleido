@@ -178,10 +178,10 @@ pub enum Action {
         pod: String,
         container: Option<String>,
     },
-    OpenDeploymentLogs {
+    OpenWorkloadLogs {
         namespace: String,
-        name: String,
-        uid: String,
+        /// The Deployment or StatefulSet whose pods are read together.
+        target: LogTarget,
     },
     OpenShell {
         namespace: String,
@@ -1337,14 +1337,14 @@ impl App {
                     view.dock.open_tab(DockKind::logs(&conn, query, containers, ctx));
                 }
             }
-            Action::OpenDeploymentLogs { namespace, name, uid } => {
+            Action::OpenWorkloadLogs { namespace, target } => {
                 let (tail, timestamps) = (self.settings.log_tail_lines, self.settings.log_timestamps);
                 if let Some(view) = self.active_view()
                     && let Some(conn) = view.conn().cloned()
                 {
                     let query = LogQuery {
                         namespace,
-                        target: LogTarget::Deployment { name, uid },
+                        target,
                         tail_lines: tail,
                         timestamps,
                         previous: false,
